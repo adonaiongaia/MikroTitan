@@ -626,9 +626,9 @@ fn main() {
                 data_dir.join("agent-approvals.json"),
             )));
 
-            // The gateway is a loopback-only HTTP server. It is managed before
-            // the async boot so RunEvent::Exit can always stop it, and it is
-            // started here when the user left it enabled.
+            // The gateway is a local HTTP server that can opt into LAN access.
+            // It is managed before the async boot so RunEvent::Exit can always
+            // stop it, and it is started here when the user left it enabled.
             let gateway_manager = Arc::new(gateway::GatewayManager::new());
             app.manage(gateway_manager.clone());
             let gateway_enabled = store.get().gateway_enabled;

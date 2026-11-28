@@ -277,9 +277,11 @@ export interface AppSettings {
   voice_auto_send: boolean;
   /** Drop annotations such as [BLANK_AUDIO] or (music). */
   voice_strip_non_speech: boolean;
-  /** Expose the loopback OpenAI-compatible gateway. */
+  /** Run the local OpenAI-compatible gateway. */
   gateway_enabled: boolean;
-  /** Loopback port; defaults to 11435. */
+  /** Allow other computers on the local network to reach the gateway. */
+  gateway_expose_lan: boolean;
+  /** Gateway port; defaults to 11435. */
   gateway_port: number;
   /** Let a request's `model` switch the loaded engine and model. */
   gateway_auto_switch_models: boolean;
@@ -289,7 +291,7 @@ export interface AppSettings {
   gateway_default_rag_collections: string[];
 }
 
-/** State of the loopback OpenAI-compatible gateway. */
+/** State of the local OpenAI-compatible gateway. */
 export interface GatewayStatus {
   running: boolean;
   /** Origin of the server, for example http://127.0.0.1:11435. */
@@ -297,6 +299,10 @@ export interface GatewayStatus {
   /** OpenAI base URL external clients paste into their configuration. */
   api_base: string;
   port: number;
+  /** True when the server accepts connections from other machines. */
+  exposed_on_lan: boolean;
+  /** False when the LAN IP lookup failed and the URL is a placeholder. */
+  lan_address_known: boolean;
   active_engine: EngineKind | null;
   active_model: string | null;
   request_count: number;

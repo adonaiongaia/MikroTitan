@@ -139,10 +139,13 @@ pub struct AppSettings {
     pub voice_auto_send: bool,
     /// Drop Whisper annotations such as [BLANK_AUDIO] or (music).
     pub voice_strip_non_speech: bool,
-    /// Expose the loopback OpenAI-compatible gateway to external clients.
+    /// Run the local OpenAI-compatible gateway for external clients.
     pub gateway_enabled: bool,
-    /// The gateway's loopback port. Kept separate from both engine ports so a
-    /// client configuration never follows the engine across a switch.
+    /// Allow other computers on the local network to reach the gateway. The
+    /// gateway refuses network mode unless `api_key` is set.
+    pub gateway_expose_lan: bool,
+    /// The gateway's port. Kept separate from both engine ports so a client
+    /// configuration never follows the engine across a switch.
     pub gateway_port: u16,
     /// Let an incoming `model` name switch the engine and model.
     pub gateway_auto_switch_models: bool,
@@ -214,6 +217,7 @@ impl Default for AppSettings {
             voice_auto_send: false,
             voice_strip_non_speech: true,
             gateway_enabled: false,
+            gateway_expose_lan: false,
             gateway_port: DEFAULT_GATEWAY_PORT,
             gateway_auto_switch_models: true,
             gateway_inject_memory: false,

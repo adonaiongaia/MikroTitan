@@ -9,6 +9,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Terminal,
+  Wifi,
 } from "lucide-react";
 
 import { api, Events } from "../../lib/api";
@@ -30,9 +31,9 @@ interface GatewayPanelProps {
 }
 
 /**
- * Settings card for the loopback OpenAI-compatible gateway. The enable switch
- * applies immediately (persist, then start/stop); the other switches save with
- * the form and are read by the gateway on the next request.
+ * Settings card for the local OpenAI-compatible gateway. The enable and network
+ * switches apply immediately (persist, then restart); the other switches save
+ * with the form and are read by the gateway on the next request.
  */
 export function GatewayPanel({
   form,
@@ -99,6 +100,9 @@ export function GatewayPanel({
   const apiBase = status?.running
     ? status.api_base
     : `http://127.0.0.1:${form.gateway_port}/v1`;
+  const lanAddressMissing = Boolean(
+    status?.running && status.exposed_on_lan && !status.lan_address_known,
+  );
 
   const setEnabled = async (enabled: boolean) => {
     setBusy(true);
@@ -107,6 +111,23 @@ export function GatewayPanel({
       update("gateway_enabled", enabled);
       await save({ ...form, gateway_enabled: enabled });
       setStatus(enabled ? await api.startGateway() : await api.stopGateway());
+    } catch (err) {
+      onError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setExposed = async (exposed: boolean) => {
+    setBusy(true);
+    onError(null);
+    try {
+      update("gateway_expose_lan", exposed);
+      await save({ ...form, gateway_expose_lan: exposed });
+      if (form.gateway_enabled) {
+        await api.stopGateway();
+        setStatus(await api.startGateway());
+      }
     } catch (err) {
       onError(errorMessage(err));
     } finally {
@@ -169,7 +190,7 @@ client = OpenAI(base_url="${apiBase}", api_key="${apiKey}")
           <p className="mt-1 text-[10px] leading-4 text-slate-600">
             One OpenAI-compatible endpoint for external IDEs and scripts. The
             gateway follows whichever engine MikroTitan has running and stays
-            bound to 127.0.0.1.
+            on this machine unless you allow network access.
           </p>
         </div>
         <span
@@ -195,16 +216,27 @@ client = OpenAI(base_url="${apiBase}", api_key="${apiKey}")
           checked={form.gateway_enabled}
           onChange={(value) => void setEnabled(value)}
           label="Enable local API gateway"
-          description="Starts the loopback server now and again on app launch. No traffic leaves this machine."
+          description="Starts the local server now and again on app launch."
           disabled={busy}
+        />
+
+        <Toggle
+          checked={form.gateway_expose_lan}
+          onChange={(value) => void setExposed(value)}
+          label="Allow other computers on this network"
+          description={
+            form.api_key.trim()
+              ? "Exposes the gateway over unencrypted HTTP on all interfaces, so use it only on a trusted network. Requests still require the Local API key."
+              : "Add a Local API key in Settings before exposing the gateway. LAN mode uses unencrypted HTTP and is only for a trusted network."
+          }
+          disabled={busy || (!form.gateway_expose_lan && !form.api_key.trim())}
         />
 
         <div className="grid gap-2 border-t border-white/5 pt-4 md:grid-cols-[180px_minmax(0,1fr)] md:gap-5">
           <div>
             <p className="text-[11px] font-medium text-slate-300">Port</p>
             <p className="mt-0.5 text-[9.5px] leading-4 text-slate-600">
-              Loopback only. Defaults to 11435 so it never collides with an
-              engine port.
+              Defaults to 11435 so it never collides with an engine port.
             </p>
           </div>
           <div className="min-w-0">
@@ -244,25 +276,38 @@ client = OpenAI(base_url="${apiBase}", api_key="${apiKey}")
         <div className="rounded-xl border border-white/5 bg-white/[0.02] px-3 py-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-slate-300">
-              {status?.running
-                ? `Running on ${apiBase}`
-                : "Stopped — enable the gateway to accept external requests"}
+              {lanAddressMissing
+                ? "Running on all network interfaces"
+                : status?.running
+                  ? `Running on ${apiBase}`
+                  : "Stopped — enable the gateway to accept external requests"}
             </span>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => void copyBaseUrl()}
-              icon={
-                copied ? (
-                  <Check className="h-3 w-3" />
-                ) : (
-                  <Copy className="h-3 w-3" />
-                )
-              }
-            >
-              {copied ? "Copied" : "Copy Base URL"}
-            </Button>
+            {lanAddressMissing ? null : (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void copyBaseUrl()}
+                icon={
+                  copied ? (
+                    <Check className="h-3 w-3" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )
+                }
+              >
+                {copied ? "Copied" : "Copy Base URL"}
+              </Button>
+            )}
           </div>
+          {lanAddressMissing ? (
+            <p className="mt-2 text-[9.5px] leading-4 text-amber-300/90">
+              MikroTitan could not determine this machine&apos;s LAN address.
+              Use this machine&apos;s LAN IP with port {status?.port} — find it
+              with <span className="font-mono">ip addr</span> on Linux or{" "}
+              <span className="font-mono">ipconfig</span> on Windows. The
+              gateway is listening on every IPv4 interface.
+            </p>
+          ) : null}
           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[9px] text-slate-600">
             <span className="inline-flex items-center gap-1">
               <ShieldCheck className="h-3 w-3" />
@@ -270,6 +315,12 @@ client = OpenAI(base_url="${apiBase}", api_key="${apiKey}")
                 ? "Bearer key required"
                 : "No API key configured"}
             </span>
+            {status?.exposed_on_lan ? (
+              <span className="inline-flex items-center gap-1 text-amber-300/80">
+                <Wifi className="h-3 w-3" />
+                Reachable on your network
+              </span>
+            ) : null}
             {status?.active_engine ? (
               <span>
                 Engine: {status.active_engine === "llama" ? "llama.cpp" : "Janas"}
@@ -280,6 +331,12 @@ client = OpenAI(base_url="${apiBase}", api_key="${apiKey}")
             ) : null}
             {status ? <span>{status.request_count} request(s)</span> : null}
           </div>
+          {status?.exposed_on_lan ? (
+            <p className="mt-1.5 text-[9px] leading-4 text-amber-300/80">
+              LAN mode uses unencrypted HTTP. Enable it only on a trusted
+              network.
+            </p>
+          ) : null}
           {status?.last_error ? (
             <p className="mt-2 flex items-start gap-1.5 text-[9.5px] leading-4 text-rose-300/90">
               <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />

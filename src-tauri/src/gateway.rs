@@ -1,4 +1,4 @@
-//! A loopback, OpenAI-compatible API gateway.
+//! A local, OpenAI-compatible API gateway.
 //!
 //! External clients (Cline, Continue.dev, Cursor, Open WebUI, plain scripts)
 //! point at one stable base URL, `http://127.0.0.1:<port>/v1`, while the studio
@@ -7,9 +7,10 @@
 //! library scan the Models view uses, and forwards to whatever
 //! `llama-server`/`janas-server` is already listening on.
 //!
-//! The server is bound to `127.0.0.1` unconditionally. There is deliberately no
-//! "expose on the LAN" switch: this endpoint can read the document vault and
-//! the memory bank, so it stays on the machine.
+//! The server binds to loopback unless the user opts into network access, which
+//! serves the same endpoint on every IPv4 interface. Because that endpoint can
+//! read the document vault and the memory bank, network mode requires a Local
+//! API key and never accepts anonymous requests.
 //!
 //! Forwarding keeps two protections the in-app chat already relies on:
 //!
@@ -21,7 +22,7 @@
 //!   real context window.
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
@@ -55,8 +56,10 @@ use crate::{
 /// error or context warning changes. The Settings card listens for it.
 pub const GATEWAY_STATUS_EVENT: &str = "gateway://status";
 
-/// The gateway binds here, never to a wildcard address.
-const GATEWAY_HOST: &str = "127.0.0.1";
+/// The default bind address. Network exposure is opt-in per settings.
+const LOOPBACK: &str = "127.0.0.1";
+/// Shown instead of a wildcard when network mode cannot detect the LAN IP.
+const LAN_PLACEHOLDER: &str = "<this machine's LAN IP>";
 /// A model load can be a long disk read on a spinning drive; this is the same
 /// order of magnitude the in-app start button tolerates.
 const SWITCH_TIMEOUT: Duration = Duration::from_secs(180);
@@ -76,11 +79,17 @@ const MAX_RAG_COLLECTIONS: usize = 64;
 #[derive(Debug, Clone, Serialize)]
 pub struct GatewayStatus {
     pub running: bool,
-    /// Origin of the server, `http://127.0.0.1:<port>`.
+    /// Origin of the server. Network mode advertises this machine's LAN
+    /// address so another computer can paste it unchanged.
     pub url: String,
     /// OpenAI base URL clients paste into their configuration.
     pub api_base: String,
     pub port: u16,
+    /// True when the server accepts connections from other machines.
+    pub exposed_on_lan: bool,
+    /// True when `url` names a detected LAN address. False when network mode
+    /// is on but the lookup failed and `url` is a placeholder.
+    pub lan_address_known: bool,
     pub active_engine: Option<EngineKind>,
     pub active_model: Option<String>,
     pub request_count: u64,
@@ -94,12 +103,14 @@ pub struct GatewayStatus {
 
 impl Default for GatewayStatus {
     fn default() -> Self {
-        let url = format!("http://{GATEWAY_HOST}:{DEFAULT_GATEWAY_PORT}");
+        let url = origin(LOOPBACK, DEFAULT_GATEWAY_PORT);
         Self {
             running: false,
             api_base: format!("{url}/v1"),
             url,
             port: DEFAULT_GATEWAY_PORT,
+            exposed_on_lan: false,
+            lan_address_known: true,
             active_engine: None,
             active_model: None,
             request_count: 0,
@@ -281,11 +292,19 @@ impl GatewayShared {
         }
     }
 
-    fn mark_running(&self, port: u16) {
+    fn mark_running(
+        &self,
+        port: u16,
+        host: &str,
+        exposed_on_lan: bool,
+        lan_address_known: bool,
+    ) {
         if let Ok(mut guard) = self.status.lock() {
-            let url = format!("http://{GATEWAY_HOST}:{port}");
+            let url = origin(host, port);
             guard.running = true;
             guard.port = port;
+            guard.exposed_on_lan = exposed_on_lan;
+            guard.lan_address_known = lan_address_known;
             guard.url = url.clone();
             guard.api_base = format!("{url}/v1");
             guard.started_at_ms = Some(crate::util::now_ms());
@@ -299,6 +318,8 @@ impl GatewayShared {
         if let Ok(mut guard) = self.status.lock() {
             guard.running = false;
             guard.started_at_ms = None;
+            guard.exposed_on_lan = false;
+            guard.lan_address_known = true;
             guard.active_engine = None;
             guard.active_model = None;
         }
@@ -342,13 +363,11 @@ impl GatewayShared {
         }
     }
 
-    fn record_request(&self) -> GatewayStatus {
+    fn record_request(&self) {
         if let Ok(mut guard) = self.status.lock() {
             guard.request_count = guard.request_count.saturating_add(1);
         }
-        let status = self.snapshot();
         self.publish();
-        status
     }
 }
 
@@ -356,8 +375,46 @@ impl GatewayShared {
 // Lifecycle manager
 // ---------------------------------------------------------------------------
 
+fn origin(host: &str, port: u16) -> String {
+    format!("http://{host}:{port}")
+}
+
+fn bind_ip(expose_lan: bool) -> Ipv4Addr {
+    if expose_lan {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    }
+}
+
+/// The host clients should use, and whether it names a detected LAN address.
+/// Network mode advertises this machine's outbound IPv4 address; a failed
+/// lookup gets a placeholder so the wildcard bind address is never mistaken
+/// for a reachable URL.
+fn advertised_host(expose_lan: bool, lan_ip: Option<Ipv4Addr>) -> (String, bool) {
+    if !expose_lan {
+        return (Ipv4Addr::LOCALHOST.to_string(), true);
+    }
+    match lan_ip {
+        Some(ip) => (ip.to_string(), true),
+        None => (LAN_PLACEHOLDER.to_string(), false),
+    }
+}
+
+/// A connected UDP socket sends no packets; it only asks the routing table
+/// which local address would reach the outside world.
+fn lan_ipv4() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
 struct RunningGateway {
     port: u16,
+    host: String,
     shutdown: oneshot::Sender<()>,
     task: tauri::async_runtime::JoinHandle<()>,
 }
@@ -386,8 +443,9 @@ impl GatewayManager {
         self.shared.snapshot()
     }
 
-    /// Start (or move) the server to the port saved in settings. A running
-    /// server on the requested port is left untouched and its status returned.
+    /// Start (or move) the server to the port and address saved in settings. A
+    /// running server already on that endpoint is left untouched and its status
+    /// returned.
     pub async fn start(
         &self,
         app: &AppHandle,
@@ -398,14 +456,30 @@ impl GatewayManager {
     ) -> AppResult<GatewayStatus> {
         let settings = store.get();
         let port = if settings.gateway_port == 0 {
-            crate::settings::DEFAULT_GATEWAY_PORT
+            DEFAULT_GATEWAY_PORT
         } else {
             settings.gateway_port
         };
+        let expose_lan = settings.gateway_expose_lan;
+        let lan_ip = if expose_lan { lan_ipv4() } else { None };
+        let (advertised, lan_address_known) = advertised_host(expose_lan, lan_ip);
+
+        // Network mode can read the vault and the memory bank, so it never
+        // starts without a key. The handlers enforce the same rule if the key
+        // is cleared while the server is already exposed.
+        if expose_lan && settings.api_key.trim().is_empty() {
+            let message = "The gateway cannot be exposed on the local network without a Local API key. Add one in Settings, then enable network access again.";
+            self.shared.note_error(message);
+            return Err(AppError::message(message));
+        }
+
         let mut guard = self.inner.lock().await;
 
         if let Some(running) = guard.as_ref() {
-            if running.port == port && self.shared.snapshot().running {
+            if running.port == port
+                && running.host == advertised
+                && self.shared.snapshot().running
+            {
                 self.shared.attach_app(app);
                 return Ok(self.shared.snapshot());
             }
@@ -415,12 +489,12 @@ impl GatewayManager {
             let _ = tokio::time::timeout(STOP_TIMEOUT, running.task).await;
         }
 
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let address = SocketAddr::from((bind_ip(expose_lan), port));
         let listener = match tokio::net::TcpListener::bind(address).await {
             Ok(listener) => listener,
             Err(err) => {
                 let message = format!(
-                    "The gateway could not bind {GATEWAY_HOST}:{port}: {err}. Choose another port in Settings → Local API Gateway."
+                    "The gateway could not bind {address}: {err}. Choose another port in Settings → Local API Gateway."
                 );
                 self.shared.mark_stopped();
                 self.shared.note_error(message.clone());
@@ -442,7 +516,12 @@ impl GatewayManager {
         ));
         let router = build_router(host, self.shared.clone());
         let shared = self.shared.clone();
-        self.shared.mark_running(bound_port);
+        self.shared.mark_running(
+            bound_port,
+            &advertised,
+            expose_lan,
+            lan_address_known,
+        );
         let (shutdown, shutdown_rx) = oneshot::channel();
         let task = tauri::async_runtime::spawn(async move {
             let served = axum::serve(listener, router)
@@ -458,6 +537,7 @@ impl GatewayManager {
 
         *guard = Some(RunningGateway {
             port: bound_port,
+            host: advertised,
             shutdown,
             task,
         });
@@ -525,6 +605,8 @@ async fn health(State(state): State<GatewayState>) -> Response {
         "running": status.running,
         "url": status.url,
         "api_base": status.api_base,
+        "exposed_on_lan": status.exposed_on_lan,
+        "lan_address_known": status.lan_address_known,
         "active_engine": active_engine,
         "active_model": backend.as_ref().and_then(|backend| backend.model.clone()),
         "context_window": backend.as_ref().map(|backend| backend.context_window).unwrap_or(0),
@@ -538,7 +620,7 @@ async fn health(State(state): State<GatewayState>) -> Response {
 
 async fn list_models(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let options = state.host.options();
-    if let Some(response) = check_auth(&options, &headers) {
+    if let Some(response) = check_auth(&state, &options, &headers) {
         return response;
     }
     let created = crate::util::now_ms() / 1_000;
@@ -570,7 +652,7 @@ async fn chat_completions(
     body: Bytes,
 ) -> Response {
     let options = state.host.options();
-    if let Some(response) = check_auth(&options, &headers) {
+    if let Some(response) = check_auth(&state, &options, &headers) {
         return response;
     }
     let mut payload: Value = match serde_json::from_slice::<Value>(&body) {
@@ -622,11 +704,7 @@ async fn chat_completions(
         prepend_system_block(&mut payload, &block);
     }
 
-    let max_tokens = payload
-        .get("max_tokens")
-        .or_else(|| payload.get("max_completion_tokens"))
-        .and_then(Value::as_u64)
-        .map(|value| value.min(u32::MAX as u64) as u32);
+    let max_tokens = max_tokens_from(&payload);
     let result = match send_upstream(&state, &backend, &options, &mut payload, max_tokens).await {
         Ok(result) => result,
         Err(failure) => {
@@ -638,15 +716,7 @@ async fn chat_completions(
 
     match result {
         Upstream::Response(response) => {
-            if response.status().is_success() {
-                state.shared.clear_error();
-            } else {
-                state.shared.note_error(format!(
-                    "The {} engine returned HTTP {}.",
-                    backend.engine.label(),
-                    response.status()
-                ));
-            }
+            state.shared.clear_error();
             passthrough(response, wants_stream).await
         }
         Upstream::Error { status, body } => {
@@ -662,7 +732,7 @@ async fn chat_completions(
                 None => format!("The {} engine returned HTTP {status}.", backend.engine.label()),
             };
             state.shared.note_error(message);
-            raw_response(status, Some("application/json".to_string()), body)
+            raw_response(status, "application/json", body)
         }
     }
 }
@@ -671,21 +741,28 @@ async fn chat_completions(
 // Authentication
 // ---------------------------------------------------------------------------
 
-fn check_auth(options: &GatewayOptions, headers: &HeaderMap) -> Option<Response> {
+fn check_auth(
+    state: &GatewayState,
+    options: &GatewayOptions,
+    headers: &HeaderMap,
+) -> Option<Response> {
     let api_key = options.api_key.trim();
     if api_key.is_empty() {
-        return None;
+        return state.shared.snapshot().exposed_on_lan.then(|| {
+            failure_response(GatewayFailure::unauthorized(
+                "This gateway is exposed on the local network but has no Local API key. Add one in Settings.",
+            ))
+        });
     }
     let provided = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .map(str::trim)
         .unwrap_or_default();
     let token = provided
-        .strip_prefix("Bearer ")
-        .or_else(|| provided.strip_prefix("bearer "))
-        .unwrap_or_default()
-        .trim();
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim())
+        .unwrap_or_default();
     if !token.is_empty() && constant_time_eq(token, api_key) {
         return None;
     }
@@ -774,12 +851,7 @@ async fn build_context_block(
 /// block, so this is the budget that keeps enrichment from causing a 400.
 fn rag_budget(payload: &Value, backend: &GatewayBackend) -> usize {
     let context_window = backend.context_window.max(512) as usize;
-    let max_tokens = payload
-        .get("max_tokens")
-        .or_else(|| payload.get("max_completion_tokens"))
-        .and_then(Value::as_u64)
-        .map(|value| value.min(u32::MAX as u64) as u32);
-    let prompt_budget = engine::request_prompt_budget(context_window, max_tokens);
+    let prompt_budget = engine::request_prompt_budget(context_window, max_tokens_from(payload));
     let message_cost: usize = payload
         .get("messages")
         .and_then(Value::as_array)
@@ -795,6 +867,15 @@ fn rag_budget(payload: &Value, backend: &GatewayBackend) -> usize {
         .saturating_sub(rag::prompt_reserve_tokens())
         .saturating_sub(64)
         .min(rag::MAX_MAX_TOKENS)
+}
+
+/// `max_tokens`, with OpenAI's newer `max_completion_tokens` alias.
+fn max_tokens_from(payload: &Value) -> Option<u32> {
+    payload
+        .get("max_tokens")
+        .or_else(|| payload.get("max_completion_tokens"))
+        .and_then(Value::as_u64)
+        .map(|value| value.min(u32::MAX as u64) as u32)
 }
 
 fn message_tokens(message: &Value) -> usize {
@@ -977,7 +1058,7 @@ async fn passthrough(response: reqwest::Response, wants_stream: bool) -> Respons
     match response.bytes().await {
         Ok(bytes) => raw_response(
             status,
-            Some(content_type.unwrap_or_else(|| "application/json".into())),
+            content_type.as_deref().unwrap_or("application/json"),
             bytes.to_vec(),
         ),
         Err(err) => failure_response(GatewayFailure::bad_gateway(format!(
@@ -986,33 +1067,21 @@ async fn passthrough(response: reqwest::Response, wants_stream: bool) -> Respons
     }
 }
 
-/// Extract the human-readable message from an engine's JSON error body. Some
-/// engines use OpenAI's `error.message`; accept a flat `message` or string
-/// `error` too so a compatible server's reason is not hidden behind a status.
+/// Extract the message from the OpenAI-style error body both engines return:
+/// `{"error":{"message":"…"}}`.
 fn engine_error_detail(body: &[u8]) -> Option<String> {
     let payload: Value = serde_json::from_slice(body).ok()?;
-    let detail = payload
-        .pointer("/error/message")
-        .and_then(Value::as_str)
-        .or_else(|| payload.get("message").and_then(Value::as_str))
-        .or_else(|| payload.get("error").and_then(Value::as_str))?
-        .trim();
-    if detail.is_empty() {
-        None
-    } else {
-        Some(detail.chars().take(600).collect())
-    }
+    let detail = payload.pointer("/error/message")?.as_str()?.trim();
+    (!detail.is_empty()).then(|| detail.chars().take(600).collect())
 }
 
-fn raw_response(status: StatusCode, content_type: Option<String>, body: Vec<u8>) -> Response {
+fn raw_response(status: StatusCode, content_type: &str, body: Vec<u8>) -> Response {
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
-    if let Some(content_type) = content_type {
-        if let Ok(value) = HeaderValue::from_str(&content_type) {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, value);
-        }
+    if let Ok(value) = HeaderValue::from_str(content_type) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, value);
     }
     response
 }
@@ -1290,7 +1359,7 @@ impl GatewayHost for AppHost {
         query: &str,
         budget: usize,
     ) -> Result<Option<String>, String> {
-        if collections.is_empty() || budget < rag::MIN_MAX_TOKENS {
+        if collections.is_empty() {
             return Ok(None);
         }
         let store = self.knowledge.clone();
@@ -1333,17 +1402,11 @@ fn model_matches_path(path: &str, requested: &str) -> bool {
         return false;
     }
     let path = Path::new(path);
-    if path.to_string_lossy().eq_ignore_ascii_case(requested) {
-        return true;
-    }
-    if let Some(name) = path.file_name() {
-        if name.to_string_lossy().eq_ignore_ascii_case(requested) {
-            return true;
-        }
-    }
-    path.file_stem()
-        .map(|stem| stem.to_string_lossy().eq_ignore_ascii_case(requested))
-        .unwrap_or(false)
+    path.to_string_lossy().eq_ignore_ascii_case(requested)
+        || path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().eq_ignore_ascii_case(requested))
+            .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1616,6 +1679,26 @@ mod tests {
         spawn_router(build_router(host, shared)).await
     }
 
+    fn auth_state(exposed_on_lan: bool) -> GatewayState {
+        let shared = Arc::new(GatewayShared::new());
+        shared.mark_running(1, "0.0.0.0", exposed_on_lan, true);
+        GatewayState {
+            host: Arc::new(TestHost {
+                backend: GatewayBackend {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    engine: EngineKind::Llama,
+                    model: None,
+                    context_window: 2_048,
+                },
+                models: Vec::new(),
+                options: GatewayOptions::default(),
+            }),
+            shared,
+            http: reqwest::Client::new(),
+        }
+    }
+
     async fn chat_request(address: SocketAddr, api_key: Option<&str>, stream: bool) -> reqwest::Response {
         let mut builder = reqwest::Client::new()
             .post(format!("http://{address}/v1/chat/completions"))
@@ -1794,13 +1877,121 @@ mod tests {
 
     #[test]
     fn model_aliases_resolve_against_paths() {
-        assert!(model_matches_path("/models/qwen.gguf", "qwen"));
-        assert!(model_matches_path("/models/qwen.gguf", "qwen.gguf"));
-        assert!(model_matches_path(
-            "/models/qwen.gguf",
-            "QWEN.GGUF"
-        ));
+        assert!(model_matches_path("/models/qwen.gguf", "/models/qwen.gguf"));
+        assert!(model_matches_path("/models/qwen.gguf", "QWEN"));
         assert!(!model_matches_path("/models/qwen.gguf", "other"));
+    }
+
+    #[test]
+    fn network_exposure_rejects_anonymous_requests() {
+        assert_eq!(bind_ip(false), Ipv4Addr::LOCALHOST);
+        assert_eq!(bind_ip(true), Ipv4Addr::UNSPECIFIED);
+        assert_eq!(
+            advertised_host(false, None),
+            (Ipv4Addr::LOCALHOST.to_string(), true)
+        );
+
+        let loopback = auth_state(false);
+        assert!(
+            check_auth(&loopback, &GatewayOptions::default(), &HeaderMap::new()).is_none(),
+            "a loopback gateway without a key stays open"
+        );
+
+        let exposed = auth_state(true);
+        let response = check_auth(&exposed, &GatewayOptions::default(), &HeaderMap::new())
+            .expect("an exposed gateway must require a key");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn failed_lan_lookup_never_advertises_a_wildcard() {
+        let (unknown, known) = advertised_host(true, None);
+        assert_eq!(unknown, LAN_PLACEHOLDER);
+        assert!(!unknown.contains("0.0.0.0"));
+        assert!(!known);
+
+        let detected = Ipv4Addr::new(192, 168, 1, 42);
+        assert_eq!(
+            advertised_host(true, Some(detected)),
+            ("192.168.1.42".to_string(), true)
+        );
+        assert_eq!(
+            advertised_host(false, None),
+            (Ipv4Addr::LOCALHOST.to_string(), true)
+        );
+    }
+
+    #[tokio::test]
+    async fn lan_url_serves_the_gateway_and_enforces_the_key() {
+        let Some(lan_ip) = lan_ipv4() else {
+            eprintln!("skipping: this host has no detectable LAN address");
+            return;
+        };
+        let (backend, _backend_stop) = start_mock_backend().await;
+        let host = Arc::new(TestHost {
+            backend: GatewayBackend {
+                host: "127.0.0.1".into(),
+                port: backend.port(),
+                engine: EngineKind::Llama,
+                model: Some("mock-model".into()),
+                context_window: 16_384,
+            },
+            models: Vec::new(),
+            options: GatewayOptions {
+                api_key: "lan-secret".into(),
+                ..GatewayOptions::default()
+            },
+        });
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .expect("bind every interface");
+        let port = listener
+            .local_addr()
+            .expect("LAN listener address")
+            .port();
+        let shared = Arc::new(GatewayShared::new());
+        shared.mark_running(port, &lan_ip.to_string(), true, true);
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(host, shared))
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        eprintln!("advertised LAN URL: http://{lan_ip}:{port}");
+        let base = format!("http://{lan_ip}:{port}");
+        let anonymous = reqwest::get(format!("{base}/v1/models"))
+            .await
+            .expect("anonymous LAN request");
+        eprintln!("anonymous /v1/models -> {}", anonymous.status());
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        let keyed = reqwest::Client::new()
+            .get(format!("{base}/v1/models"))
+            .bearer_auth("lan-secret")
+            .send()
+            .await
+            .expect("keyed LAN request");
+        eprintln!("keyed /v1/models -> {}", keyed.status());
+        assert_eq!(keyed.status(), StatusCode::OK);
+
+        let health: Value = reqwest::get(format!("{base}/health"))
+            .await
+            .expect("LAN health request")
+            .json()
+            .await
+            .expect("LAN health JSON");
+        let expected_api_base = format!("{base}/v1");
+        assert_eq!(
+            health["api_base"].as_str(),
+            Some(expected_api_base.as_str())
+        );
+        assert_eq!(health["exposed_on_lan"], true);
+        assert_eq!(health["lan_address_known"], true);
+
+        let _ = shutdown.send(());
     }
 
     #[test]
