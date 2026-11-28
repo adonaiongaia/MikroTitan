@@ -75,6 +75,35 @@ export interface AdapterWarningEvent {
   restored_version?: string | null;
 }
 
+/** Result of checking the public GitHub release list for this app. */
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version: string;
+  available: boolean;
+  tag: string;
+  release_url: string;
+  asset_name: string | null;
+  published_at: string | null;
+  notes: string;
+  /** True only for an AppImage run with a verified https download. */
+  can_install: boolean;
+  message: string;
+}
+
+export interface AppUpdateProgress {
+  phase: string;
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+  message: string;
+}
+
+export interface AppUpdateInstallResult {
+  installed_path: string;
+  backup_path: string | null;
+  message: string;
+}
+
 export interface BinaryProgress {
   engine: EngineKind;
   phase: string;

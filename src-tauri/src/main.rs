@@ -25,6 +25,7 @@ mod provision;
 mod rag;
 mod settings;
 mod system;
+mod updater;
 mod util;
 mod whisper;
 
@@ -612,6 +613,8 @@ fn main() {
             app.manage(supervisor.clone());
             app.manage(binaries.clone());
             app.manage(provisioner.clone());
+            let updater_state = Arc::new(updater::UpdaterState::default());
+            app.manage(updater_state.clone());
             app.manage(Arc::new(ConverterManager::new()));
             app.manage(Arc::new(DownloadManager::new()));
             app.manage(Arc::new(whisper::WhisperManager::new()));
@@ -667,6 +670,15 @@ fn main() {
                         false,
                     )
                     .await;
+            });
+
+            // The update check runs beside provisioning and never blocks boot.
+            // An offline start or a GitHub rate limit stays silent; Settings
+            // can retry on demand and owns the actual install controls.
+            let app_for_update = app.handle().clone();
+            let state_for_update = updater_state.clone();
+            tauri::async_runtime::spawn(async move {
+                updater::check_on_startup(&app_for_update, state_for_update).await;
             });
             Ok(())
         })
@@ -765,6 +777,10 @@ fn main() {
             engines::binary::probe_managed_binary,
             provision::get_engine_setup_status,
             provision::rerun_engine_setup,
+            updater::check_app_update,
+            updater::install_app_update,
+            updater::restart_app,
+            updater::take_app_update_notice,
             fit::get_hardware_profile,
             fit::estimate_quant_fit,
             fit::auto_tune_for_model,
@@ -786,12 +802,10 @@ fn main() {
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            if let Some(gateway) = app_handle.try_state::<Arc<gateway::GatewayManager>>() {
-                gateway.inner().stop_blocking();
-            }
-            if let Some(supervisor) = app_handle.try_state::<Arc<EngineSupervisor>>() {
-                supervisor.inner().shutdown_blocking(app_handle);
-            }
+            // One cleanup path for a normal quit and for `app.restart()`:
+            // MCP servers, a converter child, the gateway and the engines all
+            // stop before the process image goes away.
+            updater::shutdown_children(app_handle);
         }
     });
 }

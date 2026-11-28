@@ -111,7 +111,7 @@ struct McpSession {
     server_name: String,
     server_version: String,
     tools: Vec<McpTool>,
-    child: Child,
+    child: SharedChild,
     stdin: ChildStdin,
     receiver: mpsc::Receiver<String>,
     stderr: Arc<Mutex<Vec<String>>>,
@@ -119,6 +119,52 @@ struct McpSession {
     stderr_logged: usize,
     next_id: u64,
     log: Vec<String>,
+}
+
+/// A child shared with the process-wide registry so a restart can stop every
+/// live stdio server even though each chat or agent run owns its own session.
+type SharedChild = Arc<Mutex<Child>>;
+
+/// Sessions normally kill their child in `Drop`, but `app.restart()` replaces
+/// the process image without unwinding, so the restart path calls
+/// [`shutdown_all_servers`] explicitly.
+static LIVE_SERVERS: Mutex<Vec<SharedChild>> = Mutex::new(Vec::new());
+
+fn track_server(child: &SharedChild) {
+    let mut live = LIVE_SERVERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    live.push(child.clone());
+}
+
+fn untrack_server(child: &SharedChild) {
+    let mut live = LIVE_SERVERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    live.retain(|entry| !Arc::ptr_eq(entry, child));
+}
+
+fn terminate_child(child: &SharedChild) {
+    let mut child = child
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Kill and reap every MCP stdio server this process started. Called before the
+/// app process image is replaced, where `Drop` never runs. Safe to call when no
+/// server is running.
+pub fn shutdown_all_servers() {
+    let children: Vec<SharedChild> = {
+        let mut live = LIVE_SERVERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.drain(..).collect()
+    };
+    for child in children {
+        terminate_child(&child);
+    }
 }
 
 impl McpSession {
@@ -204,6 +250,9 @@ impl McpSession {
             message: format!("{display_name} has no stderr."),
             log: log.clone(),
         })?;
+
+        let child = Arc::new(Mutex::new(child));
+        track_server(&child);
 
         let (sender, receiver) = mpsc::channel::<String>();
         thread::spawn(move || {
@@ -380,24 +429,23 @@ impl McpSession {
         // A child can close stdout a few milliseconds before the process
         // itself is reaped. Give an early exit a brief moment so the error
         // carries its exit status instead of a less useful "closed stdout".
-        let status = self.child.try_wait().ok().flatten().or_else(|| {
+        let status = self.exit_status().or_else(|| {
             if !stdout_closed {
                 return None;
             }
             let deadline = Instant::now() + Duration::from_millis(250);
             loop {
-                match self.child.try_wait() {
-                    Ok(Some(status)) => return Some(status),
-                    Ok(None) if Instant::now() < deadline => {
+                match self.exit_status() {
+                    Some(status) => return Some(status),
+                    None if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    _ => return None,
+                    None => return None,
                 }
             }
         });
         if status.is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            self.terminate();
         }
         let stderr = self.stderr_summary();
         let mut message = if let Some(status) = status {
@@ -477,9 +525,21 @@ impl McpSession {
         }
     }
 
+    fn exit_status(&self) -> Option<std::process::ExitStatus> {
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        child.try_wait().ok().flatten()
+    }
+
+    fn terminate(&self) {
+        terminate_child(&self.child);
+    }
+
     fn stop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate();
+        untrack_server(&self.child);
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }

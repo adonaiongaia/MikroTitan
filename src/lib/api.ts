@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveEngineInfo,
   AgentApprovalReply,
+  AppUpdateInfo,
+  AppUpdateInstallResult,
   AutoTuneResult,
   AgentRunRequest,
   AgentUndoResult,
@@ -91,6 +93,8 @@ export const Events = {
   agentNotice: "agent:notice",
   ragIndexProgress: "rag://index-progress",
   chatRagSources: "chat://rag-sources",
+  appUpdateProgress: "app://update-progress",
+  appUpdateAvailable: "app://update-available",
 } as const;
 
 export const api = {
@@ -128,6 +132,14 @@ export const api = {
     invoke<SetupReport>("get_engine_setup_status"),
   rerunEngineSetup: () =>
     invoke<SetupReport>("rerun_engine_setup"),
+
+  checkAppUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
+  installAppUpdate: () =>
+    invoke<AppUpdateInstallResult>("install_app_update"),
+  restartApp: () => invoke<void>("restart_app"),
+  /** Drain a startup notice queued before the UI listener existed. */
+  takeAppUpdateNotice: () =>
+    invoke<AppUpdateInfo | null>("take_app_update_notice"),
 
   startGateway: () => invoke<GatewayStatus>("start_gateway"),
   stopGateway: () => invoke<GatewayStatus>("stop_gateway"),
