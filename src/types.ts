@@ -1152,6 +1152,12 @@ export interface AgentCompaction {
   estimated_tokens: number;
   context_window: number;
   summary: string;
+  /** True when this compaction pinned a working-state block. */
+  pinned?: boolean;
+  /** Workspace-relative files listed in the pinned block. */
+  pinned_files?: string[];
+  /** Characters in the pinned block. */
+  pinned_chars?: number;
   created_at: number;
 }
 
@@ -1365,6 +1371,9 @@ export interface AgentCompactEvent {
   estimated_tokens: number;
   context_window: number;
   summary: string;
+  pinned?: boolean;
+  pinned_files?: string[];
+  pinned_chars?: number;
 }
 
 export interface AgentDoneEvent {

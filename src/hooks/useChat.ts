@@ -734,6 +734,14 @@ export function useChat() {
                 estimated_tokens: event.payload.estimated_tokens,
                 context_window: event.payload.context_window,
                 summary: event.payload.summary,
+                pinned: Boolean(event.payload.pinned),
+                pinned_files: Array.isArray(event.payload.pinned_files)
+                  ? event.payload.pinned_files
+                  : [],
+                pinned_chars:
+                  typeof event.payload.pinned_chars === "number"
+                    ? event.payload.pinned_chars
+                    : 0,
                 created_at: Date.now(),
               },
             ].slice(-12),
