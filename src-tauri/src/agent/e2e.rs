@@ -161,6 +161,23 @@ fn sse_text(text: &str) -> String {
     ])
 }
 
+/// Number of `[PINNED WORKSPACE STATE]` blocks in a captured chat request.
+/// Compaction keeps the block in the leading system prompt, so count markers
+/// rather than messages.
+fn pinned_blocks_in(request: &Value) -> usize {
+    request
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| message.get("content").and_then(Value::as_str))
+                .map(|content| content.matches("[PINNED WORKSPACE STATE]").count())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 // ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
@@ -256,6 +273,8 @@ fn execute_headless_with_recorder(
             recorder,
             knowledge: None,
             knowledge_sources: Default::default(),
+            run_state: PinnedRunState::default(),
+            guards: AgentGuards::default(),
         };
         execute(&context).await
     })
@@ -346,6 +365,7 @@ fn read_only_calls_skip_approval_and_duplicates_are_blocked() {
         match engine_turns.fetch_add(1, Ordering::SeqCst) {
             0 => sse_tool("read_file", r#"{"path":"note.txt"}"#, "call_1"),
             1 => sse_tool("read_file", r#"{"path":"note.txt"}"#, "call_2"),
+            2 => sse_tool("read_file", r#"{"path":"note.txt"}"#, "call_3"),
             _ => sse_text("The note says hello agent."),
         }
     });
@@ -385,15 +405,15 @@ fn read_only_calls_skip_approval_and_duplicates_are_blocked() {
             .iter()
             .filter(|event| event.name == "agent:tool_start")
             .count(),
-        2,
-        "the duplicate call is announced but never approved or executed"
+        3,
+        "the second call runs, the third is announced but blocked"
     );
 
     let results: Vec<_> = captured
         .iter()
         .filter(|event| event.name == "agent:tool_result")
         .collect();
-    assert_eq!(results.len(), 2);
+    assert_eq!(results.len(), 3);
     assert!(results.iter().any(|event| {
         event.payload["ok"] == true
             && event.payload["output"]
@@ -402,23 +422,94 @@ fn read_only_calls_skip_approval_and_duplicates_are_blocked() {
                 .contains("hello agent")
     }));
     assert!(results.iter().any(|event| {
+        event.payload["ok"] == true
+            && event.payload["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("second identical")
+    }));
+    assert!(results.iter().any(|event| {
         event.payload["blocked"] == true
             && event.payload["output"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("repeated exactly")
+                .contains("third identical call")
     }));
     assert_eq!(
         engine.requests().len(),
-        3,
-        "read, duplicate retry and final answer"
+        4,
+        "read, repeated read, blocked third call and final answer"
     );
+}
+
+#[test]
+fn unread_edit_is_rejected_before_approval() {
+    let root = workspace("read-before-write");
+    std::fs::write(root.join("note.txt"), "before\n").expect("write note");
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| {
+        match engine_turns.fetch_add(1, Ordering::SeqCst) {
+            0 => sse_tool(
+                "edit_file",
+                r#"{"path":"note.txt","old_text":"before","new_text":"after"}"#,
+                "call_1",
+            ),
+            _ => sse_text("I could not edit note.txt."),
+        }
+    });
+
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let _approvals = approve_when_requested(events.clone(), control.clone());
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::All);
+    request.max_iterations = 4;
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.txt")).expect("read note"),
+        "before\n",
+        "the rejected edit must not touch the file"
+    );
+
+    let captured = events.captured();
+    assert!(
+        !captured
+            .iter()
+            .any(|event| event.name == "agent:approval_needed"),
+        "an unread edit must be rejected before an approval card is shown"
+    );
+    let result = captured
+        .iter()
+        .find(|event| event.name == "agent:tool_result")
+        .expect("blocked edit result");
+    let output = result.payload["output"].as_str().unwrap_or_default();
+    assert_eq!(result.payload["blocked"], true);
+    assert!(output.contains("Read-before-write guardrail"), "{output}");
+    assert!(output.contains("read_file"), "{output}");
+    assert_eq!(
+        engine.requests().len(),
+        2,
+        "blocked edit and final answer"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
 fn claimed_change_without_a_tool_is_retried_once() {
     let root = workspace("claim");
-    std::fs::write(root.join("note.txt"), "before\n").expect("write note");
 
     let turns = Arc::new(AtomicUsize::new(0));
     let engine_turns = turns.clone();
@@ -474,7 +565,6 @@ fn claimed_change_without_a_tool_is_retried_once() {
 #[test]
 fn invalid_tool_arguments_are_reported_and_repaired() {
     let root = workspace("schema");
-    std::fs::write(root.join("note.txt"), "before\n").expect("write note");
 
     let turns = Arc::new(AtomicUsize::new(0));
     let engine_turns = turns.clone();
@@ -533,7 +623,7 @@ fn invalid_tool_arguments_are_reported_and_repaired() {
 #[test]
 fn compaction_runs_a_tool_free_summary_turn() {
     let root = workspace("compaction");
-    let big = (1..=80)
+    let big = (1..=400)
         .map(|line| format!("line {line} of the big file"))
         .collect::<Vec<_>>()
         .join("\n");
@@ -547,6 +637,11 @@ fn compaction_runs_a_tool_free_summary_turn() {
                 request.get("tools").is_none(),
                 "the summariser must not receive tool schemas"
             );
+            assert_eq!(
+                request.pointer("/chat_template_kwargs/enable_thinking"),
+                Some(&Value::Bool(false)),
+                "the summariser must not spend its budget on reasoning"
+            );
             assert!(
                 request
                     .get("max_tokens")
@@ -558,7 +653,7 @@ fn compaction_runs_a_tool_free_summary_turn() {
                 .to_string();
         }
         match engine_turns.fetch_add(1, Ordering::SeqCst) {
-            turn @ 0..=3 => {
+            turn @ 0..=7 => {
                 let first = turn * 20 + 1;
                 let last = first + 19;
                 let arguments =
@@ -575,7 +670,7 @@ fn compaction_runs_a_tool_free_summary_turn() {
     let mut request = request_with(&root, ApprovalPolicy::Auto);
     request.auto_compact = true;
     request.compaction_threshold = 0.5;
-    request.max_iterations = 8;
+    request.max_iterations = 12;
 
     let finish = execute_headless(
         request,
@@ -613,9 +708,109 @@ fn compaction_runs_a_tool_free_summary_turn() {
     );
 
     let requests = engine.requests();
+    // Strict chat templates only accept a system message as the first message,
+    // so compaction must fold its state into that one prompt.
+    for request in &requests {
+        let Some(messages) = request.get("messages").and_then(Value::as_array) else {
+            continue;
+        };
+        assert!(
+            messages.iter().enumerate().all(|(index, message)| {
+                index == 0
+                    || message.get("role").and_then(Value::as_str) != Some("system")
+            }),
+            "system messages must stay at the front of the conversation: {request:#?}"
+        );
+    }
     assert!(requests.iter().any(|request| {
         request.get("stream") == Some(&Value::Bool(false)) && request.get("tools").is_none()
     }));
+
+    let summary_requests: Vec<&Value> = requests
+        .iter()
+        .filter(|request| request.get("stream") == Some(&Value::Bool(false)))
+        .collect();
+    assert!(
+        summary_requests.len() >= 2,
+        "expected repeated compactions; captured {} summary turns",
+        summary_requests.len()
+    );
+    let second_summary = summary_requests[1]
+        .pointer("/messages/1/content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        second_summary.contains("Previous memory:")
+            && second_summary.contains("inspected big.txt in slices"),
+        "the second summary must carry the first one forward: {second_summary}"
+    );
+
+    // Every summary turn is followed by the chat request that must carry the
+    // refreshed pinned block exactly once. A second cycle must replace the
+    // block rather than append another copy.
+    let mut checked = 0usize;
+    let mut after_summary = false;
+    for request in &requests {
+        if request.get("stream") == Some(&Value::Bool(false)) {
+            after_summary = true;
+            continue;
+        }
+        if !after_summary {
+            continue;
+        }
+        assert_eq!(
+            pinned_blocks_in(request),
+            1,
+            "the pinned block must reach the request after a compaction exactly once: {request:#?}"
+        );
+        let restates_objective = request
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|messages| {
+                messages.iter().any(|message| {
+                    message
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(|content| {
+                            content.contains("[PINNED WORKSPACE STATE]")
+                                && content
+                                    .contains("Inspect the workspace and report what you find.")
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        assert!(
+            restates_objective,
+            "the pinned block must restate the original objective"
+        );
+        let restates_memory = request
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|messages| {
+                messages.iter().any(|message| {
+                    message
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(|content| {
+                            content.contains("<agent_memory>")
+                                && content.contains("older steps compacted")
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        assert!(
+            restates_memory,
+            "the compacted memory must reach the post-compaction request"
+        );
+        checked += 1;
+        after_summary = false;
+    }
+    assert!(
+        checked >= 2,
+        "expected pinned state after repeated compactions; checked {checked} requests"
+    );
 }
 
 #[test]
@@ -632,15 +827,16 @@ fn file_edits_preview_and_undo() {
             "agent turns must stream"
         );
         match engine_turns.fetch_add(1, Ordering::SeqCst) {
-            0 => sse_tool(
-                "write_file",
-                r#"{"path":"note.txt","content":"after\n"}"#,
-                "call_1",
-            ),
+            0 => sse_tool("read_file", r#"{"path":"note.txt"}"#, "call_1"),
             1 => sse_tool(
                 "write_file",
-                r#"{"path":"new.txt","content":"created\n"}"#,
+                r#"{"path":"note.txt","content":"after\n"}"#,
                 "call_2",
+            ),
+            2 => sse_tool(
+                "write_file",
+                r#"{"path":"new.txt","content":"created\n"}"#,
+                "call_3",
             ),
             _ => sse_text("Wrote both files."),
         }
@@ -725,18 +921,19 @@ fn shell_command_does_not_attribute_concurrent_user_edits() {
     let engine_turns = turns.clone();
     let engine = FakeEngine::start(move |_request| {
         match engine_turns.fetch_add(1, Ordering::SeqCst) {
+            0 => sse_tool("read_file", r#"{"path":"builtin.txt"}"#, "call_1"),
             // The shell step creates agent.txt while the test writes user.txt.
             // Neither path was named by a built-in file tool, so neither may
             // become undoable.
-            0 => sse_tool(
+            1 => sse_tool(
                 "run_command",
                 r#"{"command":"touch started.flag; sleep 1; echo agent > agent.txt"}"#,
-                "call_1",
+                "call_2",
             ),
-            1 => sse_tool(
+            2 => sse_tool(
                 "write_file",
                 r#"{"path":"builtin.txt","content":"after\n"}"#,
-                "call_2",
+                "call_3",
             ),
             _ => sse_text("Finished."),
         }
@@ -1086,9 +1283,117 @@ fn sensitive_files_prompt_and_their_output_is_redacted() {
 }
 
 #[test]
+fn explore_codebase_isolates_its_transcript_and_rejects_writes() {
+    let root = workspace("explore-subagent");
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(root.join("src/lib.rs"), "ORIGINAL_SECRET\n").expect("write source");
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| {
+        match engine_turns.fetch_add(1, Ordering::SeqCst) {
+            0 => sse_tool(
+                "explore_codebase",
+                r#"{"question":"Where is ORIGINAL_SECRET defined?"}"#,
+                "call_explore",
+            ),
+            1 => sse_tool(
+                "write_file",
+                r#"{"path":"src/lib.rs","content":"HACKED\n"}"#,
+                "call_write",
+            ),
+            2 => sse_tool("read_file", r#"{"path":"src/lib.rs"}"#, "call_read"),
+            3 => sse_text(
+                "Findings:\n- ORIGINAL_SECRET is defined at `src/lib.rs:1`.\nRelevant files:\n- `src/lib.rs:1`\nOpen questions:\n- none",
+            ),
+            _ => sse_text("Outer agent received the isolated report."),
+        }
+    });
+
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 6;
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    assert_eq!(finish.final_content, "Outer agent received the isolated report.");
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/lib.rs")).expect("read source"),
+        "ORIGINAL_SECRET\n",
+        "the inner write_file attempt must be rejected"
+    );
+    assert_eq!(journal.pending_count(), 0);
+
+    let captured = events.captured();
+    assert!(
+        !captured
+            .iter()
+            .any(|event| event.name == "agent:approval_needed"),
+        "explore_codebase is read-only and must auto-run"
+    );
+    let result = captured
+        .iter()
+        .find(|event| {
+            event.name == "agent:tool_result" && event.payload["tool"] == "explore_codebase"
+        })
+        .expect("explore tool result");
+    let output = result.payload["output"].as_str().unwrap_or_default();
+    assert!(output.contains("Findings:"), "{output}");
+    assert!(output.contains("src/lib.rs:1"), "{output}");
+    assert!(!output.contains("ORIGINAL_SECRET\n"), "raw file content leaked: {output}");
+    assert_eq!(result.payload["ok"], true);
+
+    let requests = engine.requests();
+    assert_eq!(requests.len(), 5, "outer, three inner turns, outer final");
+    let outer_system = requests[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(outer_system.contains("MikroTitan Agent"));
+    let outer_tools = requests[0]["tools"]
+        .as_array()
+        .expect("outer tools")
+        .iter()
+        .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+        .collect::<Vec<_>>();
+    assert!(outer_tools.contains(&"explore_codebase"));
+    assert!(requests[2].to_string().contains("Read-only sub-agent blocked `write_file`"));
+
+    for inner in &requests[1..4] {
+        let system = inner["messages"][0]["content"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(system.contains("read-only codebase exploration sub-agent"), "{system}");
+        let inner_tools = inner["tools"]
+            .as_array()
+            .expect("inner tools")
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        assert!(inner_tools.contains(&"read_file"));
+        assert!(inner_tools.contains(&"list_directory"));
+        assert!(inner_tools.contains(&"search_files"));
+        assert!(!inner_tools.contains(&"write_file"));
+        assert!(!inner_tools.contains(&"edit_file"));
+        assert!(!inner_tools.contains(&"run_command"));
+        assert!(!inner_tools.contains(&"explore_codebase"));
+        assert!(!inner.to_string().contains("Inspect the workspace and report what you find"));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn abort_stops_a_pending_approval() {
     let root = workspace("abort");
-    std::fs::write(root.join("note.txt"), "hello agent\n").expect("write note");
 
     let engine = FakeEngine::start(|_| {
         sse_tool(

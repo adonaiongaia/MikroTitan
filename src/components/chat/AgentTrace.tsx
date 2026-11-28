@@ -193,7 +193,10 @@ function StepRow({ step }: { step: AgentStep }) {
             </span>
           ) : null}
           {step.truncated ? (
-            <span className="rounded border border-white/10 bg-white/5 px-1 py-px text-[8px] uppercase tracking-wider text-slate-500">
+            <span
+              className="rounded border border-white/10 bg-white/5 px-1 py-px text-[8px] uppercase tracking-wider text-slate-500"
+              title="Output was cut in the middle: the head and tail are kept, the omitted span is marked inline."
+            >
               trimmed
             </span>
           ) : null}
@@ -263,15 +266,27 @@ function buildTimeline(trace: AgentTrace): TimelineItem[] {
 }
 
 function CompactionRow({ event }: { event: AgentCompaction }) {
+  const pinnedFiles = event.pinned_files?.length ?? 0;
+  const pinnedNote = event.pinned
+    ? ` · state pinned${
+        pinnedFiles ? ` (${pinnedFiles} file${pinnedFiles === 1 ? "" : "s"})` : ""
+      }`
+    : "";
+  const title = event.pinned
+    ? `${event.summary}\n\nPinned workspace state: ${pinnedFiles} changed file${
+        pinnedFiles === 1 ? "" : "s"
+      }, ${event.pinned_chars ?? 0} characters.`
+    : event.summary;
   return (
     <li className="flex items-center gap-2 px-3 py-1.5">
       <span className="h-px flex-1 bg-white/5" />
       <span
         className="inline-flex items-center gap-1 rounded-full border border-sky-400/15 bg-sky-400/5 px-2 py-0.5 text-[8.5px] text-sky-200/70"
-        title={event.summary}
+        title={title}
       >
         <Layers className="h-2.5 w-2.5" />
         Context compacted · {event.dropped_messages} messages → memory
+        {pinnedNote}
       </span>
       <span className="h-px flex-1 bg-white/5" />
     </li>

@@ -1443,6 +1443,22 @@ impl RunRecorder {
             .map(|state| state.attribution.values().cloned().collect())
             .unwrap_or_default()
     }
+
+    /// Paths this run has changed so far, excluding deletions, sorted so the
+    /// pinned compaction block is stable across rebuilds. Attribution is
+    /// updated after each built-in file edit; shell-side changes are not
+    /// attributed and therefore not listed here.
+    pub fn changed_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .snapshot()
+            .into_iter()
+            .filter(|entry| entry.mode != 0)
+            .map(|entry| path_label(&entry.path))
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
 }
 
 fn oldest_removable(metadata: &[RunMetadata], keep: Option<&str>) -> Option<usize> {

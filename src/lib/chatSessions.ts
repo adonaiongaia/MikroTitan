@@ -287,6 +287,14 @@ export function normalizeAgentTrace(value: unknown): AgentTrace | undefined {
                 ? event.context_window
                 : 0,
             summary: typeof event.summary === "string" ? event.summary : "",
+            pinned: event.pinned === true,
+            pinned_files: Array.isArray(event.pinned_files)
+              ? event.pinned_files.filter(
+                  (path): path is string => typeof path === "string",
+                )
+              : [],
+            pinned_chars:
+              typeof event.pinned_chars === "number" ? event.pinned_chars : 0,
             created_at:
               typeof event.created_at === "number"
                 ? event.created_at

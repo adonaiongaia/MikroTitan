@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { Loader2, Play, Square, X } from "lucide-react";
 
 import { BenchmarkView } from "./components/benchmark/BenchmarkView";
@@ -20,10 +21,10 @@ import { useConverter } from "./hooks/useConverter";
 import { useDownloads } from "./hooks/useDownloads";
 import { useEngine } from "./hooks/useEngine";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
-import { api } from "./lib/api";
+import { api, Events } from "./lib/api";
 import { engineLabel } from "./lib/engine-controller";
 import { errorMessage } from "./lib/format";
-import type { ViewId } from "./types";
+import type { AppUpdateInfo, ViewId } from "./types";
 
 const HEADINGS: Record<ViewId, { title: string; subtitle: string }> = {
   chat: {
@@ -169,6 +170,48 @@ export default function App() {
     const timer = window.setTimeout(() => setToast(null), 4_000);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  // The startup check runs in Rust and emits only when a newer release exists.
+  // It also queues the notice, because the check can finish before this
+  // webview mounts. Once the listener is attached, drain that queue so the
+  // notification cannot be lost. Settings owns the install controls.
+  useEffect(() => {
+    let disposed = false;
+    let announced: string | null = null;
+    let unlisten: (() => void) | undefined;
+    const announce = (info: AppUpdateInfo | null | undefined) => {
+      if (!info?.available || announced === info.latest_version) return;
+      announced = info.latest_version;
+      setToast(
+        `MikroTitan ${info.latest_version} is available — open Settings to update.`,
+      );
+    };
+    void listen<AppUpdateInfo>(Events.appUpdateAvailable, (event) => {
+      announce(event.payload);
+      // Rust queues the same notice before emitting it. Drain that copy as
+      // soon as the event is delivered, or a webview remount would take it
+      // after listening again and show the toast a second time.
+      void api.takeAppUpdateNotice().catch(() => undefined);
+    })
+      .then(async (stop) => {
+        if (disposed) {
+          stop();
+          return;
+        }
+        unlisten = stop;
+        try {
+          const pending = await api.takeAppUpdateNotice();
+          if (!disposed) announce(pending);
+        } catch {
+          // No queued notice is not an app error.
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   const useModel = async (path: string) => {
     const isGguf = path.toLowerCase().endsWith(".gguf");

@@ -3,6 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveEngineInfo,
   AgentApprovalReply,
+  AppUpdateInfo,
+  AppUpdateInstallResult,
+  AutoTuneResult,
   AgentRunRequest,
   AgentUndoResult,
   AppSettings,
@@ -21,7 +24,10 @@ import type {
   DownloadRequest,
   DownloadStarted,
   EngineSnapshot,
+  GatewayStatus,
   GgufModelInfo,
+  HardwareProfile,
+  ModelFitEstimate,
   HfModel,
   HfQuant,
   HfRepoBundles,
@@ -63,6 +69,7 @@ export const Events = {
   engineBinaryProgress: "engine://binary-progress",
   whisperProgress: "whisper://progress",
   engineSetupStatus: "setup://status",
+  gatewayStatus: "gateway://status",
   chatDelta: "chat://delta",
   chatDone: "chat://done",
   chatError: "chat://error",
@@ -86,6 +93,8 @@ export const Events = {
   agentNotice: "agent:notice",
   ragIndexProgress: "rag://index-progress",
   chatRagSources: "chat://rag-sources",
+  appUpdateProgress: "app://update-progress",
+  appUpdateAvailable: "app://update-available",
 } as const;
 
 export const api = {
@@ -123,6 +132,18 @@ export const api = {
     invoke<SetupReport>("get_engine_setup_status"),
   rerunEngineSetup: () =>
     invoke<SetupReport>("rerun_engine_setup"),
+
+  checkAppUpdate: () => invoke<AppUpdateInfo>("check_app_update"),
+  installAppUpdate: () =>
+    invoke<AppUpdateInstallResult>("install_app_update"),
+  restartApp: () => invoke<void>("restart_app"),
+  /** Drain a startup notice queued before the UI listener existed. */
+  takeAppUpdateNotice: () =>
+    invoke<AppUpdateInfo | null>("take_app_update_notice"),
+
+  startGateway: () => invoke<GatewayStatus>("start_gateway"),
+  stopGateway: () => invoke<GatewayStatus>("stop_gateway"),
+  getGatewayStatus: () => invoke<GatewayStatus>("get_gateway_status"),
 
   streamChat: (request: ChatRequestPayload) =>
     invoke<void>("stream_chat", { request }),
@@ -291,6 +312,28 @@ export const api = {
     invoke<boolean>("cancel_whisper_download"),
   libraryModels: () => invoke<LibraryModel[]>("library_models"),
   libraryDisk: () => invoke<LibraryDisk>("library_disk"),
+  getHardwareProfile: () => invoke<HardwareProfile>("get_hardware_profile"),
+  /**
+   * Estimate one quantization against this machine. `block_count` comes from a
+   * GGUF header when one is available; otherwise the backend infers layers
+   * from `parameters`. `context_size` null keeps the backend default.
+   */
+  estimateQuantFit: (
+    fileSizeBytes: number,
+    blockCount: number | null,
+    contextSize: number | null,
+    parameters: number | null,
+  ) =>
+    invoke<ModelFitEstimate>("estimate_quant_fit", {
+      file_size_bytes: fileSizeBytes,
+      block_count: blockCount,
+      context_size: contextSize,
+      parameters,
+    }),
+  autoTuneForModel: (modelPath: string | null) =>
+    invoke<AutoTuneResult>("auto_tune_for_model", {
+      model_path: modelPath,
+    }),
   verifyLocalModel: (path: string) =>
     invoke<ModelVerification>("verify_local_model", { path }),
   deleteLocalModel: (path: string) =>

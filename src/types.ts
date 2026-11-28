@@ -75,6 +75,35 @@ export interface AdapterWarningEvent {
   restored_version?: string | null;
 }
 
+/** Result of checking the public GitHub release list for this app. */
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version: string;
+  available: boolean;
+  tag: string;
+  release_url: string;
+  asset_name: string | null;
+  published_at: string | null;
+  notes: string;
+  /** True only for an AppImage run with a verified https download. */
+  can_install: boolean;
+  message: string;
+}
+
+export interface AppUpdateProgress {
+  phase: string;
+  downloaded: number;
+  total: number | null;
+  percent: number | null;
+  message: string;
+}
+
+export interface AppUpdateInstallResult {
+  installed_path: string;
+  backup_path: string | null;
+  message: string;
+}
+
 export interface BinaryProgress {
   engine: EngineKind;
   phase: string;
@@ -248,6 +277,39 @@ export interface AppSettings {
   voice_auto_send: boolean;
   /** Drop annotations such as [BLANK_AUDIO] or (music). */
   voice_strip_non_speech: boolean;
+  /** Run the local OpenAI-compatible gateway. */
+  gateway_enabled: boolean;
+  /** Allow other computers on the local network to reach the gateway. */
+  gateway_expose_lan: boolean;
+  /** Gateway port; defaults to 11435. */
+  gateway_port: number;
+  /** Let a request's `model` switch the loaded engine and model. */
+  gateway_auto_switch_models: boolean;
+  /** Add Memory Bank facts to external gateway requests. */
+  gateway_inject_memory: boolean;
+  /** Document Vault collections injected into external gateway requests. */
+  gateway_default_rag_collections: string[];
+}
+
+/** State of the local OpenAI-compatible gateway. */
+export interface GatewayStatus {
+  running: boolean;
+  /** Origin of the server, for example http://127.0.0.1:11435. */
+  url: string;
+  /** OpenAI base URL external clients paste into their configuration. */
+  api_base: string;
+  port: number;
+  /** True when the server accepts connections from other machines. */
+  exposed_on_lan: boolean;
+  /** False when the LAN IP lookup failed and the URL is a placeholder. */
+  lan_address_known: boolean;
+  active_engine: EngineKind | null;
+  active_model: string | null;
+  request_count: number;
+  last_error: string | null;
+  /** Non-fatal warning about the last request's context enrichment. */
+  last_context_warning: string | null;
+  started_at_ms: number | null;
 }
 
 export interface WhisperModelStatus {
@@ -679,6 +741,8 @@ export interface DownloadFile {
 export interface DownloadRequest {
   repo: string;
   files: DownloadFile[];
+  /** Build a .jns copy with the Janas converter when the download finishes. */
+  auto_compile?: boolean;
 }
 
 export interface DownloadStarted {
@@ -824,6 +888,57 @@ export interface ProjectIngest {
   truncated: boolean;
 }
 
+export type GpuBackend = "cuda" | "rocm" | "vulkan" | "metal" | "none";
+
+/** The machine the fit estimator measured, cached by the backend. */
+export interface HardwareProfile {
+  os: string;
+  arch: string;
+  cpu: string;
+  cpu_avx2: boolean;
+  ram_total_bytes: number;
+  /** 0 when the platform does not expose free memory. */
+  ram_available_bytes: number;
+  gpu_backend: GpuBackend;
+  gpu_name: string | null;
+  vram_total_bytes: number;
+  /** 0 when the driver publishes no used-bytes counter. */
+  vram_free_bytes: number;
+  /** Sequential MB/s from the last `benchmark_storage` run, if any. */
+  storage_mb_s: number | null;
+  detected_at_ms: number;
+}
+
+export type FitTier =
+  | "fits_vram"
+  | "ram_gpu_split"
+  | "requires_ssd_streaming"
+  | "tight_or_slow";
+
+export interface ModelFitEstimate {
+  tier: FitTier;
+  /** Short badge text, e.g. "Fits VRAM". */
+  label: string;
+  /** The RAM/VRAM arithmetic behind the badge. */
+  reason: string;
+  file_size_bytes: number;
+  kv_cache_bytes: number;
+  runtime_overhead_bytes: number;
+  total_needed_bytes: number;
+  /** Layer count the estimate used, when the header was readable. */
+  block_count: number | null;
+  recommended_gpu_layers: number;
+  recommended_ctx_size: number;
+  uses_ssd_streaming: boolean;
+}
+
+export interface AutoTuneResult {
+  settings: AppSettings;
+  notice: string;
+  /** True when the model needs janas-server instead of llama.cpp. */
+  requires_engine_switch: boolean;
+}
+
 export interface LibraryModel {
   name: string;
   path: string;
@@ -840,6 +955,8 @@ export interface LibraryModel {
   capabilities_source: string;
   duplicate: boolean;
   same_repo_count: number;
+  /** VRAM/RAM verdict for this file on this machine. */
+  fit: ModelFitEstimate;
 }
 
 export type ModelRole = "main_llm" | "vision_main" | "mmproj" | "draft_candidate";
@@ -1070,6 +1187,12 @@ export interface AgentCompaction {
   estimated_tokens: number;
   context_window: number;
   summary: string;
+  /** True when this compaction pinned a working-state block. */
+  pinned?: boolean;
+  /** Workspace-relative files listed in the pinned block. */
+  pinned_files?: string[];
+  /** Characters in the pinned block. */
+  pinned_chars?: number;
   created_at: number;
 }
 
@@ -1283,6 +1406,9 @@ export interface AgentCompactEvent {
   estimated_tokens: number;
   context_window: number;
   summary: string;
+  pinned?: boolean;
+  pinned_files?: string[];
+  pinned_chars?: number;
 }
 
 export interface AgentDoneEvent {

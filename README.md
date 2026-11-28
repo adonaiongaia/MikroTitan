@@ -22,6 +22,7 @@ MikroTitan is a local AI studio with **agent mode**, a local document vault, **l
 - **Smart model companions** — GGUF header inspection pairs vision projectors and vocabulary-matched speculative draft models, saves them as one-click bundles, and refuses unsafe combinations before llama.cpp starts.
 - **Gated models** — an optional Hugging Face access token unlocks gated and private repositories without affecting public downloads.
 - **Crash-safe history** — one JSON file per chat, schema v2, atomic writes, automatic previous-version backups, image assets on disk, and export/import/restore.
+- **In-app updates** — checks published GitHub releases at startup and in **Settings → Updates**, downloads the unsigned AppImage with progress, verifies it is a non-empty ELF, swaps it in atomically, and keeps the previous copy as a hidden `.bak`. AppImage runs restart into the new build; source runs open the release page instead.
 - **MCP scope controls** — a Tools badge, All/None controls, per-chat server selection, and automatic reconciliation when servers are removed or re-created.
 - **Three themes** — Acid, Ember and Tide.
 
@@ -49,6 +50,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the release history.
 4. **Load it.** Press **Use** in **Library**, or pick the file in the model selector at the top of the chat. A `.gguf` loads with llama.cpp; a `.jns` loads with Janas. To run a GGUF on Janas, compile it first in the **Compiler**. The Janas / llama.cpp switch and runtime flags live in **Engine Settings** on the right.
 5. **Wait for Ready, then chat.** The bottom-left status card and the header pill show **Ready** once the engine is up. **Agent** enables agent mode, and **Tools** opens the per-chat MCP scope.
 6. **Optional: set up voice input.** In **Settings → Voice**, install the managed `whisper-cli`, download a speech model, enable the composer microphone, and save the change. The mic button then records the system-default input; `Ctrl + Space` toggles dictation from the chat view.
+7. **Optional: update.** **Settings → Updates** shows the latest published release. **Download & install** replaces the AppImage in place and **Restart now** launches the new build; the previous copy is kept as a hidden `.bak` beside it.
 
 ## Core features
 
@@ -114,7 +116,7 @@ The process dies with `SIGABRT`, which the app only sees as an immediate exit. U
 
 `-nkvo` is not a free substitute here: it leaves attention on the CPU while the weights stay on the GPU. Measured on a Radeon 660M iGPU with a 4 B Q5_K_M sliding-window model, that split produced 6.7 tok/s against 14.2 tok/s for a full CPU launch and 17.1 tok/s for b12236 with GPU KV offload, so a CPU launch is the safer automatic default. The substitution emits an `engine://adapter-warning` that names the issue and both overrides: `-nkvo` in **Extra llama arguments** keeps the weights on the GPU with a host KV cache (better when the model is larger than RAM), and `-kvo` forces GPU KV offload back on. Any explicit `--device`, `-nkvo` or `-kvo` in the extra arguments disables the fallback. Full-attention models, CPU-only launches, CUDA/ROCm/Metal hosts and b12236 and older are untouched.
 
-#### Updates, backup and rollback
+#### Engine binary updates, backup and rollback
 
 `download_and_extract_binary(engine_type, download_url)` accepts only `https://` URLs (HTTP is allowed for loopback test servers), streams progress on `engine://binary-progress`, and rejects archives that contain absolute paths, parent traversal, symlinks, too many entries or more than 8 GiB extracted. It stages the download under `bin/.staging`, installs companion libraries, sets `0o755`, renames the current binary to `[binary_name].bak`, and runs the new binary's probe. Release archives express SONAME aliases such as `libllama.so.0` as symlinks; safe extraction skips those links, so the installer materializes the aliases as regular library files before probing. A failed probe restores both the `.bak` binary and its library snapshot automatically. `rollback_binary(engine_type)` performs the same verified swap in reverse; the UI exposes both actions in Settings.
 
@@ -161,6 +163,18 @@ src-tauri/binaries/llama-server-aarch64-apple-darwin
 ```
 
 The config path stays unsuffixed; Tauri selects the file matching the build target and names the bundled resource `llama-server`. This fragment is **not** merged into `tauri.conf.json`, and the default build has no `externalBin` entry, so normal AppImage builds never require or ship a llama binary. If you deliberately opt in, merge the fragment with the Tauri CLI's `--config` option. At runtime every path still goes through the managed `bin` folder, including installs and rollbacks.
+
+### In-app updates
+
+MikroTitan updates itself from its own GitHub Releases. It does not use the Tauri updater plugin: there is no signing key, no `latest.json` manifest and no update server. The updater is a small Rust module plus the **Settings → Updates** card.
+
+- **Check:** at startup in the background, and whenever **Check for updates** is pressed, the backend reads `https://api.github.com/repos/adonaiongaia/MikroTitan/releases`, skips drafts and pre-releases, and compares the newest version with `env!("CARGO_PKG_VERSION")`. A semantic `tag_name` (`v0.3.0`) supplies the version; for the rolling `MikroTitan` tag it is parsed from the `MikroTitan_<version>_amd64.AppImage` asset name. The asset filename must carry that exact version and an x86-64 build is required; a mismatched or ARM-only asset is not offered for in-place installation.
+- **Notify once:** a startup hit emits `app://update-available` and queues the notice in Rust until the webview listener is attached, so a check that finishes before the first render is not lost. The mount and the event share a drained queue, and one version is toasted at most once per mount.
+- **Download and verify:** only `https://` assets are accepted. The file streams to a hidden `.<name>.update` beside `$APPIMAGE` with `app://update-progress` events. Before anything is replaced it must be non-empty and start with `\x7fELF`; it is then marked `0o755`.
+- **Swap:** the running AppImage is renamed to `.<name>.bak` (one backup, replaced each time) and the staged file takes its place on the same filesystem. If the second rename fails, the `.bak` is restored. The running process keeps the old inode until it restarts, and the installed file keeps its current filename even when its contents are newer.
+- **Restart:** **Restart now** stops the gateway, the active engine, an in-flight converter and every live MCP stdio server, then calls `app.restart()`, which relaunches the AppImage at the same path. A normal quit uses the same shutdown helper.
+- **No AppImage:** under `npm run tauri dev` or another source run, `$APPIMAGE` is unset. In-place installation is disabled and **Open release page** opens the GitHub release instead.
+- **Trust boundary:** the build is unsigned. HTTPS to GitHub plus the ELF check are the guards; there is no cryptographic signature or checksum comparison.
 
 ### Agent mode
 
@@ -236,13 +250,15 @@ Voice input is local dictation backed by a managed `whisper.cpp` runtime. It is 
 
 ### Privacy and network access
 
-MikroTitan has no accounts, analytics, crash reporting or telemetry upload. Chat history, images, project bundles, document-vault collections and memory facts are written to the local app data directory, and runtime settings to the platform config directory; small UI preferences such as the theme, agent defaults, the saved default system prompt and personas live in local storage. Voice audio is captured and transcribed locally by the managed `whisper-cli`; recordings are not uploaded and are not added to chat history. The transcript becomes a draft or chat message under the same local storage rules. The settings file (which may contain the local API key and Hugging Face token) and the agent approval-rule file are restricted to the owner on Unix. The engine runs locally and binds to loopback by default, and the webview's CSP only permits its own origin, Tauri IPC and the local dev server, so network calls happen in the Rust backend.
+MikroTitan has no accounts, analytics, crash reporting or telemetry upload. Chat history, images, project bundles, document-vault collections and memory facts are written to the local app data directory, and runtime settings to the platform config directory; small UI preferences such as the theme, agent defaults, the saved default system prompt and personas live in local storage. Voice audio is captured and transcribed locally by the managed `whisper-cli`; recordings are not uploaded and are not added to chat history. The transcript becomes a draft or chat message under the same local storage rules. The settings file (which may contain the local API key and Hugging Face token) and the agent approval-rule file are restricted to the owner on Unix. The engine runs locally and binds to loopback by default, and the webview's CSP only permits its own origin, Tauri IPC and the local dev server, so network calls happen in the Rust backend. The optional Local API Gateway also binds to loopback by default. **Allow other computers on this network** serves it over plain, unencrypted HTTP on every IPv4 interface (requests still require the Local API key), so enable it only on a trusted network.
 
-**Engine setup runs automatically at startup**, whether or not you open Settings. On every launch the app detects the host and checks GitHub for the latest llama.cpp release, so one request reaches `api.github.com` even if you never download a model. It looks up Janas releases only when its managed Janas tools are missing or unusable, and it downloads a binary only when one needs installing or you press **Retry setup**. Whisper's runtime and models are downloaded only when you press **Install** or **Download** in Settings → Voice. Apart from those explicit setup actions and the startup check, the remaining network features are user-triggered:
+**Engine setup runs automatically at startup**, whether or not you open Settings. On every launch the app detects the host and checks GitHub for the latest llama.cpp release, so setup alone reaches `api.github.com` even if you never download a model; the app update check adds one more release lookup per startup. It looks up Janas releases only when its managed Janas tools are missing or unusable, and it downloads a binary only when one needs installing or you press **Retry setup**. Whisper's runtime and models are downloaded only when you press **Install** or **Download** in Settings → Voice. Apart from those explicit setup actions and the startup checks, the remaining network features are user-triggered:
 
 | Feature | What is sent | Destination |
-| --- | --- | --- |
+|---|---|---|
+| App update check | An automatic release lookup at every startup and when you press **Check for updates**; an AppImage download when you press **Download & install** | `api.github.com` and GitHub release assets |
 | Engine setup | An automatic release lookup at every startup; binary downloads when an engine needs installing, or when you retry setup | `api.github.com` and GitHub release assets |
+
 | Voice setup and models | A whisper.cpp release lookup and runtime download when you press Install; the selected GGML model from Hugging Face when you press Download. Audio and transcripts are never uploaded | `api.github.com`, GitHub release assets and `huggingface.co` |
 | Model search and download | Search terms, the selected repository/file, and the optional Hugging Face token when one is configured | `huggingface.co` |
 | Web search, with **Internet** on | The search query, then the result pages it reads | DuckDuckGo (Bing fallback) and those result sites |
@@ -311,7 +327,7 @@ src-tauri/target/release/bundle/appimage/MikroTitan_0.2.0_amd64.AppImage
 
 Run it with `chmod +x` and execute directly. The image bundles its WebKitGTK/GTK runtime libraries (verified with `ldd` on the extracted payload); a graphical Linux session with working display and GPU drivers is still required.
 
-For releases, run **Actions → Build AppImage** and set the release tag (for example `MikroTitan`) to replace that release's AppImage asset with the Ubuntu 22.04 build. Leave the tag empty to only produce a workflow artifact.
+For releases, open **Actions → Build AppImage → Run workflow**, choose `main`, and set the release tag (for example `MikroTitan`) to replace that release's AppImage asset with the Ubuntu 22.04 build. Leave the tag empty to only download a workflow artifact. The workflow is manual (`workflow_dispatch`); pushing or merging does not start it, and the tag must already have a GitHub Release because the workflow uploads with `gh release upload`.
 
 ### Build the AppImage with Docker (Ubuntu 22.04)
 
@@ -323,11 +339,25 @@ npm run appimage:docker
 
 This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.2.0_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
 
-Upload the local artifact to an existing release with the GitHub UI or:
+### Publishing an update
+
+The updater compares the release with the version compiled into the app, so **a rebuild under the same version is not offered to existing installs**. To publish an update:
+
+1. Bump `version` in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`.
+2. Update `ARTIFACT` in `scripts/build-appimage.sh` to `MikroTitan_<version>_amd64.AppImage`.
+3. Commit and merge.
+4. Run **Actions → Build AppImage** on `main` with the release tag (`MikroTitan`), or build with Docker and upload it yourself.
+5. Confirm the release is published — not a draft or pre-release — and its asset name carries the new version.
+
+With the rolling `MikroTitan` tag there is no semantic version in the tag, so the updater reads it from the asset filename. A release tag such as `v0.3.0` supplies the version directly. The workflow replaces an asset on an existing release; create the GitHub Release once if it does not exist yet. No manifest or signing step is involved. Older AppImage assets may stay on the rolling release; the updater only offers an x86-64 asset whose filename matches the release version.
+
+Upload a local Docker build with the GitHub UI (**Releases → the release → Edit → Attach binaries**) or:
 
 ```bash
 gh release upload MikroTitan release/MikroTitan_0.2.0_amd64.AppImage --clobber
 ```
+
+Older builds see the release on their next startup check. The artifact details in the [Verification summary](#verification-summary) describe the local Docker build that was inspected; an Actions rebuild uses the same base image but is not byte-identical, so compare the published asset's SHA-256 if you want the README to name it exactly.
 
 ### Dual-engine integration harness
 
@@ -368,7 +398,7 @@ src/
   components/models/       marketplace, library, download dialog/tray
   components/mcp/          server hub
   components/converter/    compiler form and console
-  components/settings/     runtime, theme, voice, and chat-history panels
+  components/settings/     runtime, theme, voice, updates, and chat-history panels
 src-tauri/src/
   main.rs                  Tauri setup, state, command registration
   engine.rs                Janas lifecycle, SSE proxy, knowledge retrieval and tool loop
@@ -382,6 +412,7 @@ src-tauri/src/
   chat_store.rs            schema-v2 chat sessions, assets, backups, export/import
   mcp.rs                   stdio MCP client/runtime and probes
   provision.rs             startup hardware detection and engine provisioning
+  updater.rs               GitHub release checks, AppImage staging/swap and restart cleanup
   companions.rs            GGUF header inspector, projector/draft pairing, saved bundles
   converter.rs             janas-convert job runner
   huggingface.rs           Hub search, quant discovery, downloads
@@ -406,7 +437,7 @@ src-tauri/src/
 - `src-tauri/src/converter.rs` — launches the converter with `--input <gguf> --output <jns>`, or positional arguments when the binary is upstream's `gguf2jns`. Tracks stdout/stderr, parses percentages, emits `convert://log`, `convert://progress`, `convert://started`, and `convert://finished`, and supports cancel.
 - The `save_to_memory_bank` tool runs a bounded tool loop: streamed `tool_calls` are reassembled by index, validated, executed against the on-disk memory bank, and returned to the model for a follow-up reply. Malformed tool arguments become a normal tool error the model can correct instead of terminating the stream. Cancellation drops the HTTP stream promptly.
 
-New UI pieces: `chat/SessionsRail`, `chat/EnginePanel`, `chat/TelemetryPanel`, `chat/TokenTicker`, `chat/Composer` (multimodal), `chat/AgentTrace`, `chat/McpLogDrawer`, `models/ModelLibraryView`, `mcp/McpView`, `settings/ThemePicker`, `settings/VoiceSettings`, and `settings/ChatHistoryPanel`.
+New UI pieces: `chat/SessionsRail`, `chat/EnginePanel`, `chat/TelemetryPanel`, `chat/TokenTicker`, `chat/Composer` (multimodal), `chat/AgentTrace`, `chat/McpLogDrawer`, `models/ModelLibraryView`, `mcp/McpView`, `settings/ThemePicker`, `settings/VoiceSettings`, `settings/UpdatePanel`, and `settings/ChatHistoryPanel`.
 
 Voice capture lives in `hooks/useVoiceRecorder.ts`. On Linux it delegates to the native commands; elsewhere it uses Web Audio and encodes the same canonical WAV before invoking Whisper.
 
@@ -436,6 +467,8 @@ Voice capture lives in `hooks/useVoiceRecorder.ts`. On Linux it delegates to the
 | `probe_managed_binary(engine_type)` | probe the installed binary without launching it |
 | `get_engine_setup_status` | return the latest hardware/provisioning report as JSON |
 | `rerun_engine_setup` | re-run detection and provisioning (forced update/retry) |
+| `check_app_update`, `install_app_update` | check published GitHub releases and download, verify and swap in a newer AppImage |
+| `restart_app`, `take_app_update_notice` | restart into the installed AppImage after stopping children; drain the queued startup update notice |
 | `get_whisper_status`, `install_whisper_binary`, `download_whisper_model`, `cancel_whisper_download` | Whisper runtime/model management and progress |
 | `start_native_capture`, `stop_native_capture`, `cancel_native_capture`, `native_capture_level` | Linux default-source microphone capture and live meter |
 | `chat_sessions_list`, `chat_session_save`, `chat_session_delete`, `chat_asset_data_url` | schema-v2 session store and image assets |
@@ -462,6 +495,8 @@ Voice capture lives in `hooks/useVoiceRecorder.ts`. On Linux it delegates to the
 | `engine://binary-progress` | Download/extract/install phase and percentage |
 | `engine://exited` | Process exited; the UI refreshes the snapshot |
 | `setup://status` | Current `SetupReport` during startup or a manual retry |
+| `app://update-available` | `UpdateInfo` for a newer published release found at startup |
+| `app://update-progress` | update download, verify and install phase, bytes and percentage |
 | `chat://delta` / `chat://done` / `chat://error` | streaming reply lifecycle |
 | `memory://changed` | the full memory list after a model or user write |
 | `convert://log` / `convert://progress` / `convert://finished` | build console |
@@ -482,17 +517,19 @@ The OpenAI-compatible `/v1/chat/completions` SSE proxy is reused for both engine
 
 ### Verification summary
 
-The **0.2.0** AppImage was rebuilt against Tauri 2.12.6 and inspected on Linux x86-64. `npm run build` (TypeScript + Vite), `cargo check`, the full Vitest suite and the full Rust suite pass for this revision; the manual runtime checks further down were recorded during 0.1.1 verification.
+The **0.2.0** AppImage was rebuilt against Tauri 2.12.6 with the in-app updater, using the Ubuntu 22.04 Docker target, and inspected on Linux x86-64. The details below describe that local build; an Actions rebuild uses the same base image but is not byte-identical. `npm run build` (TypeScript + Vite), `cargo check`, the full Vitest suite and the full Rust suite pass for this revision; the manual runtime checks further down were recorded during 0.1.1 verification.
 
-- `npm run appimage` — release build and AppImage bundling completed:
-  - Artifact: `src-tauri/target/release/bundle/appimage/MikroTitan_0.2.0_amd64.AppImage`
-  - Size: 94,923,256 bytes (90.53 MiB)
-  - SHA-256: `1609b82c0c5fa361f12eb6f5e1b8107b7c9ff9a95e8202727b7b0a03a68a962e`
-  - Bundle checks: the desktop entry reports `Name=MikroTitan`, the running app's window title is **MikroTitan**, the bundled icon and `.DirIcon` match `src-tauri/icons/128x128.png` and `src-tauri/icons/128x128@2x.png`, and `usr/share/licenses/mikrotitan/LICENSE` plus `usr/share/doc/mikrotitan/THIRD_PARTY_NOTICES.md` match the repository files byte-for-byte. No `studio-for-janas` paths remain. No Janas binaries are bundled, and the WebKit media framework used by microphone capture is included.
+- `npm run appimage:docker` — release build and AppImage bundling completed:
+  - Artifact: `release/MikroTitan_0.2.0_amd64.AppImage`
+  - Size: 95,635,960 bytes (91.21 MiB)
+  - SHA-256: `7802406dab00738cea1d7040a68d00f34dbaf5d54ec345d399d006dcea3060a6`
+  - glibc: the container and host checks both report a maximum required glibc of 2.35.
+  - Bundle checks: the desktop entry reports `Name=MikroTitan`; `.DirIcon` points at `MikroTitan.png`; `usr/share/licenses/mikrotitan/LICENSE` and `usr/share/doc/mikrotitan/THIRD_PARTY_NOTICES.md` match the repository files byte-for-byte; `fake-llama-server` is absent; and `usr/bin` contains only `janas-studio`. The extracted binary contains the `check_app_update`, `install_app_update`, `restart_app` and `take_app_update_notice` IPC command names.
 - **Screenshots:** regenerated against the 0.2.0 build with the new sidebar mark and the **MikroTitan** assistant reply heading, covering the per-chat draft/MCP badge, the agent run trace, and the Tools scope drawer.
 - `npm run check` / `npm run build` — TypeScript typecheck and production build passed for 0.2.0.
-- `npm test` — 91 Vitest tests pass across 7 files: persistent-store handling, llama.cpp channel and compatibility-manifest normalization, RAG citations and budgets, context budgeting, chat-session normalization/branching, artifacts, and MCP scope/reconciliation.
-- `cargo test` — 263 tests pass, 0 failed, 2 ignored: the local two-target benchmark that needs both engines and models, and the network-dependent live-search smoke test.
+- `npm test` — the full Vitest suite passes across 7 files: persistent-store handling, llama.cpp channel and compatibility-manifest normalization, RAG citations and budgets, context budgeting, chat-session normalization/branching, artifacts, and MCP scope/reconciliation.
+- `cargo test` — the full Rust suite passes, 0 failed; 3 ignored: the local two-target benchmark that needs both engines and models, the live hardware-fit probe, and the network-dependent live-search smoke test.
+- **In-app updater:** 11 unit tests cover semantic and rolling-tag version parsing, exact version and x86-64 asset matching, draft/pre-release filtering, HTTPS-only asset URLs, staging and backup handling, the ELF check, and backup restore after a failed swap. `cargo test updater` passes.
 - **Tauri 2.12.6 smoke test:** the rebuilt AppImage launched, both engines reached Ready, and the window and chat input stayed responsive with no freeze.
 - **Document vault:** Rust tests cover stable chunking, hybrid ranking, incremental re-indexing, restart persistence, collection deletion, source removal, scanned-PDF handling, secret/heavy-directory skipping and index cancellation. Vitest covers `[D#]` linkification, citation lookup and ordering, deleted-collection pruning and retrieval-budget clamping. In the rebuilt AppImage, a collection was created, indexed, attached to a chat, retrieved as `[D1]` with the Docs row and source drawer, and the agent's `search_knowledge_base` answer kept its clickable citation after a reload.
 - **Voice input:** the AppImage opened the USB microphone as the Pulse/PipeWire default through `parec`, and a stop/transcription run against a virtual system default produced the expected transcript. The fallback was exercised with a PATH containing only `pw-record`; it selected `pw-record`, captured the system-default source, stopped cleanly and produced the same transcript. Closing while recording left no capture process or source-output. Rust tests cover WAV normalisation/resampling, transcript cleanup, language validation and backend preference.
@@ -516,7 +553,9 @@ The **0.2.0** AppImage was rebuilt against Tauri 2.12.6 and inspected on Linux x
 - Only GGUF quantizations supported by the installed converter will compile.
 - Voice input is opt-in. The managed `whisper-cli` runtime and curated models are downloaded on demand; on Linux the microphone is the Pulse/PipeWire system default (there is no per-app input picker), and capture needs at least one of `parec` or `pw-record`. Recordings are not persisted as audio; only the resulting transcript is inserted into the draft or chat.
 - The AppImage bundles WebKitGTK's media framework so microphone capture works in the packaged app; this is the main reason the artifact is larger than earlier builds.
-- The AppImage is unsigned.
+- The AppImage is unsigned. The in-app updater accepts only `https://` GitHub assets and checks for a non-empty ELF header, but it does not verify a signature or checksum; trust comes from HTTPS and the project's published release.
+- In-place updates need an AppImage run with a writable `$APPIMAGE` folder. The updater stages `.<current-file>.update`, keeps one previous copy as `.<current-file>.bak`, and does not rename the installed file to the new version; a source run has no `$APPIMAGE`, so Settings offers the release page instead.
+- The startup update check is one anonymous GitHub API request and is subject to its rate limit. A failed check stays silent and can be retried from Settings.
 
 ## License and attribution
 

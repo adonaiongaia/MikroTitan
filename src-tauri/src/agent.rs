@@ -11,7 +11,8 @@
 //! ancestor is canonicalised before anything is created.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque},
+    hash::{Hash, Hasher},
     path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{
@@ -26,6 +27,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 
 mod checkpoint;
+mod syntax;
 
 use checkpoint::{
     CheckpointStore, FileUndoEntry, FileUndoState, RunCheckpoint, RunRecorder, UndoAction,
@@ -58,6 +60,9 @@ const MAX_INSTRUCTIONS_CHARS: usize = 12_000;
 const PRESERVED_TAIL_MESSAGES: usize = 6;
 const MAX_SELF_CORRECTIONS: usize = 3;
 const MAX_CLAIM_RETRIES: usize = 1;
+/// Identical calls allowed in one workspace state. The second is a warning;
+/// the third is blocked before execution.
+const MAX_IDENTICAL_CALLS: u32 = 2;
 const MAX_VERIFY_ATTEMPTS: usize = 2;
 const VERIFY_TIMEOUT_SECS: u64 = 120;
 /// How long the engine may take to answer with response headers. Prompt
@@ -68,11 +73,36 @@ const COMPLETION_FIRST_TOKEN_TIMEOUT_SECS: u64 = 180;
 /// How long an open stream may stay silent before it is treated as stalled.
 const COMPLETION_IDLE_TIMEOUT_SECS: u64 = 90;
 const MAX_VERIFY_COMMAND_CHARS: usize = 500;
+/// Most recent tool calls restated in the pinned compaction block.
+const PINNED_RECENT_TOOLS: usize = 2;
+/// Per-outcome cap in the pinned block, so large reads cannot re-bloat a
+/// small local context window.
+const PINNED_TOOL_OUTCOME_CHARS: usize = 600;
+/// Cap for the original objective restated in the pinned block.
+const PINNED_OBJECTIVE_CHARS: usize = 1_200;
+/// Bounds for the whole pinned block, in characters. The context-window share
+/// is the real limit; these keep it useful on a huge window and readable on a
+/// tiny one.
+const PINNED_STATE_MIN_CHARS: usize = 600;
+const PINNED_STATE_MAX_CHARS: usize = 4_000;
+/// Room for headers, labels, omitted-count markers and the closing tag in the
+/// pinned block; the rest of the budget is shared by its content sections.
+const PINNED_STATE_OVERHEAD: usize = 260;
+const PINNED_MAX_PLAN_ITEMS: usize = 20;
+const PINNED_MAX_FILES: usize = 40;
+/// Share of a truncated output kept from the head; the rest is the tail.
+const HEAD_TRUNCATION_SHARE: usize = 30;
 const MAX_DIFF_LINES: usize = 160;
 const DIFF_CONTEXT_LINES: usize = 3;
 const MAX_UNDO_RUNS: usize = 20;
 const MAX_UNDO_FILES: usize = 200;
 const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SUBAGENT_ITERATIONS: u32 = 5;
+/// Inner-loop observations stay small; only the final report goes back to the
+/// outer conversation. The outer tool-output truncation applies again.
+const MAX_SUBAGENT_TOOL_CHARS: usize = 1_200;
+const MAX_SUBAGENT_TOOL_LINES: usize = 80;
+const MAX_SUBAGENT_SUMMARY_CHARS: usize = 1_800;
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -550,7 +580,7 @@ pub struct AgentToolResultEvent {
     pub rejected: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCompactEvent {
     pub run_id: String,
     pub conversation_id: String,
@@ -558,6 +588,16 @@ pub struct AgentCompactEvent {
     pub estimated_tokens: u64,
     pub context_window: u64,
     pub summary: String,
+    /// True when a `[PINNED WORKSPACE STATE]` block was installed in the
+    /// leading system prompt. Optional so older schema-v2 traces load.
+    #[serde(default)]
+    pub pinned: bool,
+    /// Files listed in the pinned block, workspace-relative and sorted.
+    #[serde(default)]
+    pub pinned_files: Vec<String>,
+    /// Character count of the pinned block.
+    #[serde(default)]
+    pub pinned_chars: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1693,6 +1733,206 @@ impl KnowledgeSources {
     }
 }
 
+/// One recent tool call kept for the pinned compaction block. The output is
+/// already shaped by `truncate_tool_output`; the block caps it again so a
+/// string of large `read_file` results cannot fill a small local window.
+#[derive(Debug, Clone)]
+struct RecentToolCall {
+    tool: String,
+    ok: bool,
+    output: String,
+}
+
+/// Working state that must survive compaction. It is recorded as the run
+/// happens so the pinned block can be rebuilt deterministically instead of
+/// relying on the summariser to remember it.
+#[derive(Default)]
+struct PinnedRunState {
+    plan: Mutex<Vec<String>>,
+    recent_tools: Mutex<Vec<RecentToolCall>>,
+}
+
+impl PinnedRunState {
+    fn set_plan(&self, plan: &[String]) {
+        if let Ok(mut guard) = self.plan.lock() {
+            *guard = plan.to_vec();
+        }
+    }
+
+    fn plan(&self) -> Vec<String> {
+        self.plan.lock().map(|guard| guard.clone()).unwrap_or_default()
+    }
+
+    fn record_tool(&self, tool: &str, ok: bool, output: &str) {
+        let Ok(mut guard) = self.recent_tools.lock() else {
+            return;
+        };
+        guard.push(RecentToolCall {
+            tool: tool.to_string(),
+            ok,
+            output: output.to_string(),
+        });
+        let excess = guard.len().saturating_sub(PINNED_RECENT_TOOLS);
+        if excess > 0 {
+            guard.drain(0..excess);
+        }
+    }
+
+    fn recent_tools(&self) -> Vec<RecentToolCall> {
+        self.recent_tools
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// State installed in the leading system prompt after compaction. Keeping the
+/// cumulative memory here means a later compaction can merge it into the next
+/// summary without reading markers back out of the prompt.
+#[derive(Default)]
+struct CompactionState {
+    pinned: String,
+    memory: String,
+}
+
+/// Per-run loop guards. Nothing here is persisted: a new run starts with a
+/// fresh read set and a fresh duplicate history.
+#[derive(Default)]
+struct AgentGuards {
+    calls: Mutex<CallGuard>,
+    read_paths: Mutex<HashSet<PathBuf>>,
+}
+
+#[derive(Default)]
+struct CallGuard {
+    /// Incremented after write_file, edit_file or run_command. Read-only
+    /// duplicate keys include this so re-reading a file after a mutation is
+    /// never treated as a loop.
+    mutation_epoch: u64,
+    /// Incremented after write_file or edit_file. Shell duplicate keys include
+    /// this so a test can be rerun after a file change, while a no-op shell
+    /// loop still trips.
+    file_revision: u64,
+    attempts: HashMap<DuplicateKey, u32>,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct DuplicateKey {
+    tool: String,
+    arguments: u64,
+    epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DuplicateVerdict {
+    Allow,
+    Warn,
+    Block,
+}
+
+fn normalized_arguments_hash(canonical: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    canonical.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn duplicate_epoch(tool: &str, calls: &CallGuard) -> u64 {
+    match tool {
+        "read_file" | "search_files" | "list_directory" | "search_knowledge_base"
+        | "explore_codebase" => calls.mutation_epoch,
+        // A shell command can change the workspace, but rerunning a test after
+        // an edit is not a loop. File revision distinguishes those cases.
+        "run_command" => calls.file_revision,
+        _ => 0,
+    }
+}
+
+impl AgentGuards {
+    fn check_duplicate(&self, tool: &str, canonical: &str) -> DuplicateVerdict {
+        let Ok(mut calls) = self.calls.lock() else {
+            return DuplicateVerdict::Allow;
+        };
+        let key = DuplicateKey {
+            tool: tool.to_string(),
+            arguments: normalized_arguments_hash(canonical),
+            epoch: duplicate_epoch(tool, &calls),
+        };
+        let count = calls.attempts.entry(key).or_insert(0);
+        *count = (*count).saturating_add(1);
+        if *count <= 1 {
+            DuplicateVerdict::Allow
+        } else if *count == MAX_IDENTICAL_CALLS {
+            DuplicateVerdict::Warn
+        } else {
+            DuplicateVerdict::Block
+        }
+    }
+
+    fn record_mutation(&self, tool: &str) {
+        let Ok(mut calls) = self.calls.lock() else {
+            return;
+        };
+        if matches!(tool, "write_file" | "edit_file" | "run_command") {
+            calls.mutation_epoch = calls.mutation_epoch.wrapping_add(1);
+        }
+        if matches!(tool, "write_file" | "edit_file") {
+            calls.file_revision = calls.file_revision.wrapping_add(1);
+        }
+    }
+
+    /// Records a path that `sandbox_path` already canonicalized. Resolving the
+    /// path once at the tool boundary keeps aliases and symlinks sharing one
+    /// entry without another filesystem lookup here.
+    fn note_read(&self, path: &Path) {
+        if let Ok(mut paths) = self.read_paths.lock() {
+            paths.insert(path.to_path_buf());
+        }
+    }
+
+    fn has_read(&self, path: &Path) -> bool {
+        self.read_paths
+            .lock()
+            .map(|paths| paths.contains(path))
+            .unwrap_or(false)
+    }
+}
+
+/// Resolves a built-in file tool's `path` argument through the workspace
+/// sandbox. Invalid paths are left to the tool itself so its error stays
+/// specific, while valid paths share the same canonical form as the guard set.
+fn guard_path(root: &Path, arguments: &Value) -> Option<PathBuf> {
+    arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .and_then(|raw| sandbox_path(root, raw).ok())
+}
+
+/// Checks the file-edit preflight before approval is requested. A path read in
+/// this run (or created by write_file in this run) is allowed; an existing,
+/// unread path is rejected with an instruction to read it first.
+fn read_before_write_error(
+    guards: &AgentGuards,
+    root: &Path,
+    tool: &str,
+    arguments: &Value,
+) -> Option<String> {
+    if tool != "edit_file" && tool != "write_file" {
+        return None;
+    }
+    let path = guard_path(root, arguments)?;
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    if guards.has_read(&path) {
+        return None;
+    }
+    let label = path.strip_prefix(root).unwrap_or(&path).display();
+    Some(format!(
+        "Read-before-write guardrail rejected this tool call before approval.\nTool: `{tool}`\nPath: `{label}`\nReason: this run has not read this existing file.\nRequired: call read_file on that path first, then retry the edit.\nNote: new files created with write_file do not need a prior read."
+    ))
+}
+
 struct RunContext<'a> {
     events: &'a AgentEvents,
     control: &'a RunControl,
@@ -1708,6 +1948,10 @@ struct RunContext<'a> {
     /// when the chat actually has collections attached.
     knowledge: Option<&'a Arc<KnowledgeStore>>,
     knowledge_sources: KnowledgeSources,
+    /// Objective, checklist and recent observations pinned across compaction.
+    run_state: PinnedRunState,
+    /// Per-run loop and read-before-write guard state.
+    guards: AgentGuards,
 }
 
 /// The payload of a finished tool call, kept separate from the event struct so
@@ -1747,6 +1991,9 @@ impl RunContext<'_> {
     }
 
     fn tool_result(&self, step_id: &str, tool: &str, signal: ToolResultSignal<'_>) {
+        // Record before emitting: the pinned block reads this history even when
+        // no webview is attached (headless runs and e2e tests).
+        self.run_state.record_tool(tool, signal.ok, signal.output);
         self.events.emit(
             "agent:tool_result",
             &AgentToolResultEvent {
@@ -1823,6 +2070,8 @@ impl RunContext<'_> {
         estimated_tokens: usize,
         context_window: usize,
         summary: &str,
+        pinned: &str,
+        pinned_files: &[String],
     ) {
         self.events.emit(
             "agent:context_compacted",
@@ -1833,6 +2082,9 @@ impl RunContext<'_> {
                 estimated_tokens: estimated_tokens as u64,
                 context_window: context_window as u64,
                 summary: summary.to_string(),
+                pinned: true,
+                pinned_files: pinned_files.to_vec(),
+                pinned_chars: pinned.chars().count() as u64,
             },
         );
     }
@@ -1891,6 +2143,8 @@ async fn run_agent(
         recorder: recorder.clone(),
         knowledge: Some(&knowledge),
         knowledge_sources: KnowledgeSources::default(),
+        run_state: PinnedRunState::default(),
+        guards: AgentGuards::default(),
     };
 
     if let Some(note) = note {
@@ -1996,8 +2250,11 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
         }
     }
 
-    let base_system = build_system_prompt(request, workspace.as_deref(), instructions.as_ref());
-    let mut messages: Vec<Value> = vec![json!({ "role": "system", "content": base_system })];
+    let mut base_system =
+        build_system_prompt(request, workspace.as_deref(), instructions.as_ref());
+    let mut messages: Vec<Value> =
+        vec![json!({ "role": "system", "content": base_system.clone() })];
+    let mut compaction = CompactionState::default();
     for message in &request.history {
         if message.role != "user" && message.role != "assistant" {
             continue;
@@ -2025,7 +2282,6 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
 
     let max_iterations = effective_max_iterations(request.max_iterations);
     let mut prompt_tools = false;
-    let mut last_call: Option<(String, String)> = None;
     let mut self_corrections = 0usize;
     let mut mutating_successes = 0usize;
     let mut claim_retries = 0usize;
@@ -2042,7 +2298,14 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
         iterations += 1;
 
         if request.auto_compact {
-            maybe_compact(context, &mut messages, &tools).await;
+            maybe_compact(
+                context,
+                &mut messages,
+                &tools,
+                &base_system,
+                &mut compaction,
+            )
+            .await;
         }
 
         let completion = match complete(
@@ -2060,14 +2323,13 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 // Engine parity: some local templates reject OpenAI tool
                 // schemas outright. Re-run the same iteration in prompt mode.
                 prompt_tools = true;
-                if let Some(system) = messages.first_mut() {
-                    system["content"] = Value::String(system_prompt_for_mode(
-                        &base_system,
-                        &tools,
-                        true,
-                        context.config.context_window,
-                    ));
-                }
+                base_system = system_prompt_for_mode(
+                    &base_system,
+                    &tools,
+                    true,
+                    context.config.context_window,
+                );
+                install_compaction_state(&mut messages, &base_system, &compaction);
                 context.notice(
                     "This model does not accept native tool schemas. Agent Mode switched to prompt-injected tool calls for this run.",
                 );
@@ -2078,6 +2340,10 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
         };
 
         let (plan, content) = split_plan(&completion.content);
+        if !plan.is_empty() {
+            // Keep the latest checklist so a later compaction can restate it.
+            context.run_state.set_plan(&plan);
+        }
         if !plan.is_empty() && !plan_emitted {
             plan_emitted = true;
             context.events.emit(
@@ -2274,7 +2540,6 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
 
             let tool_name = call.name.trim().to_string();
             let risk = classify_risk(&tool_name, mcp_runtime.as_ref());
-            let duplicate = is_duplicate_call(last_call.as_ref(), &tool_name, &canonical);
             let argument_error = argument_error.or_else(|| {
                 validate_tool_arguments(&tool_name, &arguments_value, mcp_runtime.as_ref())
             });
@@ -2307,7 +2572,6 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                     },
                 );
                 messages.push(tool_message(&call.id, &tool_name, &output));
-                last_call = Some((tool_name, canonical));
                 self_corrections += 1;
                 if self_corrections >= MAX_SELF_CORRECTIONS {
                     return Err(AgentFailure::Fatal(
@@ -2317,9 +2581,10 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 continue;
             }
 
-            if duplicate {
+            let duplicate = context.guards.check_duplicate(&tool_name, &canonical);
+            if duplicate == DuplicateVerdict::Block {
                 let hint = format!(
-                    "The call to `{tool_name}` repeated exactly the same arguments as the previous step, so it was not executed. Adjust the arguments (for example a different range, path or query) or try a different tool. Do not repeat this call unchanged."
+                    "Duplicate-call guardrail blocked this tool call before execution.\nTool: `{tool_name}`\nAttempt: 3 (limit {MAX_IDENTICAL_CALLS})\nReason: this is the third identical call with the same normalized arguments in the current workspace state.\nNext: change the arguments, try a different tool, or inspect another file or range before retrying."
                 );
                 context.tool_start(
                     &step_id,
@@ -2344,6 +2609,39 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 messages.push(tool_message(&call.id, &tool_name, &hint));
                 messages.push(json!({ "role": "user", "content": hint }));
                 continue;
+            }
+            let duplicate_warning = duplicate == DuplicateVerdict::Warn;
+
+            // Rejecting an unread file edit before approval keeps users from
+            // approving an edit that is guaranteed to fail. A newly created
+            // file is added to the read set after write_file succeeds.
+            if let Some(root) = workspace.as_deref() {
+                if let Some(hint) =
+                    read_before_write_error(&context.guards, root, &tool_name, &arguments_value)
+                {
+                    context.tool_start(
+                        &step_id,
+                        iterations,
+                        &tool_name,
+                        &call.arguments,
+                        risk,
+                        false,
+                    );
+                    context.tool_result(
+                        &step_id,
+                        &tool_name,
+                        ToolResultSignal {
+                            ok: false,
+                            output: &hint,
+                            duration_ms: 0,
+                            truncated: false,
+                            blocked: true,
+                            rejected: false,
+                        },
+                    );
+                    messages.push(tool_message(&call.id, &tool_name, &hint));
+                    continue;
+                }
             }
 
             let is_mcp = mcp_runtime
@@ -2421,7 +2719,6 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                             },
                         );
                         messages.push(tool_message(&call.id, &tool_name, &output));
-                        last_call = Some((tool_name, canonical));
                         continue;
                     }
                     Resolution::Approved => {}
@@ -2442,19 +2739,37 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 let _ = tauri::async_runtime::spawn_blocking(move || recorder.baseline()).await;
             }
             let started = Instant::now();
+            let remaining_context = context
+                .config
+                .context_window
+                .saturating_sub(account_tokens(&messages, &tools));
             let outcome = execute_tool(
                 context,
                 workspace.as_deref(),
                 mcp_runtime.as_ref(),
                 &tool_name,
                 &arguments_value,
+                remaining_context,
             )
             .await;
             let duration_ms = started.elapsed().as_millis() as u64;
+            // A syntax rejection happens before the file is written. Do not
+            // turn its unchanged tree into a checkpoint attribution entry.
+            let syntax_rejected = outcome
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.starts_with("Syntax gate rejected"));
             if let Some(recorder) = recorder {
-                let paths = trusted_paths;
-                let _ = tauri::async_runtime::spawn_blocking(move || recorder.commit_step(&paths))
-                    .await;
+                if !syntax_rejected {
+                    let paths = trusted_paths;
+                    let _ = tauri::async_runtime::spawn_blocking(move || recorder.commit_step(&paths))
+                        .await;
+                }
+            }
+            // A nested completion observes the same cancellation flag as the
+            // outer run. Do not turn its abort into an ordinary tool error.
+            if context.control.is_cancelled() {
+                return Err(AgentFailure::Aborted);
             }
 
             let (ok, text) = match outcome {
@@ -2464,7 +2779,26 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                     serde_json::json!({ "ok": false, "error": error }).to_string(),
                 ),
             };
-            let text = redact_secrets(&text);
+            if ok && matches!(tool_name.as_str(), "read_file" | "write_file") {
+                if let Some(root) = workspace.as_deref() {
+                    if let Some(path) = guard_path(root, &arguments_value) {
+                        context.guards.note_read(&path);
+                    }
+                }
+            }
+            // Count an executed mutation even if the tool reports a failure:
+            // a timed-out command or a partial write may already have changed
+            // the workspace, so subsequent reads belong to a new state. A
+            // syntax rejection happened before execution and changes nothing.
+            if !syntax_rejected {
+                context.guards.record_mutation(&tool_name);
+            }
+            let mut text = redact_secrets(&text);
+            if duplicate_warning {
+                text.push_str(&format!(
+                    "\n\n[Guardrail] This is the second identical `{tool_name}` call with the same arguments in this workspace state. A third identical call will be blocked before execution; if this result adds nothing, change the arguments or inspect another file."
+                ));
+            }
             if ok && !matches!(risk, Risk::ReadOnly) {
                 mutating_successes += 1;
             }
@@ -2482,7 +2816,6 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 },
             );
             messages.push(tool_message(&call.id, &tool_name, &output));
-            last_call = Some((tool_name, canonical));
         }
 
         // The loop continues so the model can read the observations.
@@ -2570,6 +2903,27 @@ async fn complete(
     tools: &[Value],
     prompt_tools: bool,
 ) -> Result<Completion, CompleteFailure> {
+    complete_with(
+        context,
+        iteration,
+        messages,
+        tools,
+        prompt_tools,
+        true,
+        None,
+    )
+    .await
+}
+
+async fn complete_with(
+    context: &RunContext<'_>,
+    iteration: u32,
+    messages: &[Value],
+    tools: &[Value],
+    prompt_tools: bool,
+    show_thoughts: bool,
+    max_tokens_override: Option<u32>,
+) -> Result<Completion, CompleteFailure> {
     let request = context.request;
     let mut body = json!({
         "model": context.config.model,
@@ -2582,7 +2936,10 @@ async fn complete(
     if let Some(top_k) = request.top_k {
         body["top_k"] = json!(top_k.clamp(1, 100));
     }
-    if let Some(max_tokens) = request.max_tokens.filter(|value| *value > 0) {
+    if let Some(max_tokens) = max_tokens_override
+        .or(request.max_tokens)
+        .filter(|value| *value > 0)
+    {
         body["max_tokens"] = json!(max_tokens);
     }
     if let Some(min_p) = request.min_p.filter(|value| *value > 0.0) {
@@ -2696,7 +3053,9 @@ async fn complete(
             CompleteFailure::Fatal(format!("The inference stream stopped: {error}"))
         })?;
         let batch = drain_payloads(decoder.feed(&chunk), &mut round);
-        emit_thoughts(context, iteration, &batch);
+        if show_thoughts {
+            emit_thoughts(context, iteration, &batch);
+        }
         if let Some(message) = batch.error {
             return Err(CompleteFailure::Fatal(message));
         }
@@ -2707,7 +3066,9 @@ async fn complete(
 
     if !done {
         let batch = drain_payloads(decoder.finish(), &mut round);
-        emit_thoughts(context, iteration, &batch);
+        if show_thoughts {
+            emit_thoughts(context, iteration, &batch);
+        }
         if let Some(message) = batch.error {
             return Err(CompleteFailure::Fatal(message));
         }
@@ -2842,23 +3203,154 @@ fn compaction_budget(context_window: usize) -> (u32, usize) {
     (reserve as u32, input_tokens * 3)
 }
 
-fn agent_memory_index(messages: &[Value], goal_index: usize) -> Option<usize> {
-    messages
-        .iter()
-        .enumerate()
-        .skip(goal_index + 1)
-        .find(|(_, message)| {
-            message.get("role").and_then(Value::as_str) == Some("system")
-                && message
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(|text| text.trim_start().starts_with("<agent_memory>"))
-                    .unwrap_or(false)
-        })
-        .map(|(index, _)| index)
+/// Character budget for the `[PINNED WORKSPACE STATE]` block. It is bounded by
+/// both an eighth of the context window and the summariser's completion budget,
+/// so a small window never spends more on the pinned snapshot than on the
+/// summary that replaced the compacted turns. The same rough 3-chars-per-token
+/// ratio as `compaction_budget` is used here.
+fn pinned_state_char_budget(context_window: usize) -> usize {
+    let (summary_tokens, _) = compaction_budget(context_window);
+    let summary_chars = summary_tokens as usize * 3;
+    let window_share = (context_window / 8).saturating_mul(3);
+    let budget = window_share
+        .min(summary_chars)
+        .min(PINNED_STATE_MAX_CHARS);
+    budget.max(PINNED_STATE_MIN_CHARS.min(summary_chars)).max(1)
 }
 
-async fn maybe_compact(context: &RunContext<'_>, messages: &mut Vec<Value>, tools: &[Value]) {
+/// Build the deterministic working-state block injected after compaction. It
+/// restates the objective, checklist, changed files and the last two tool
+/// outcomes so a long run does not lose the thread when older turns are
+/// replaced by a summary. Every variable-size part is clipped with
+/// `truncate_head_tail`, which keeps multi-byte diagnostics intact.
+fn pinned_state_block(
+    goal: &str,
+    plan: &[String],
+    files: &[String],
+    recent: &[RecentToolCall],
+    max_chars: usize,
+) -> String {
+    // Reserve room for headers, section labels, omitted-count markers and the
+    // closing tag, then share the rest between the variable-size sections.
+    // Giving every section its own slice keeps the plan and file list from
+    // being the middle a whole-block truncation would throw away.
+    let usable = max_chars.saturating_sub(PINNED_STATE_OVERHEAD);
+    let objective_cap = (usable * 20 / 100)
+        .max(48)
+        .min(PINNED_OBJECTIVE_CHARS);
+    let plan_cap = (usable * 25 / 100).max(32);
+    let files_cap = (usable * 25 / 100).max(32);
+    let recent_cap = usable.saturating_sub(objective_cap + plan_cap + files_cap);
+
+    let mut block = String::from("[PINNED WORKSPACE STATE]\nObjective:\n");
+    block.push_str(&truncate_head_tail(goal.trim(), objective_cap));
+    block.push('\n');
+
+    if plan.is_empty() {
+        block.push_str("Checklist: (no <plan> emitted yet)\n");
+    } else {
+        block.push_str("<plan>\n");
+        let start = block.chars().count();
+        let mut listed = 0usize;
+        for item in plan.iter().take(PINNED_MAX_PLAN_ITEMS) {
+            let line = format!("{}. {}\n", listed + 1, truncate_line(item.trim(), 160));
+            if block.chars().count() + line.chars().count() > start + plan_cap {
+                break;
+            }
+            block.push_str(&line);
+            listed += 1;
+        }
+        if listed < plan.len() {
+            block.push_str(&format!(
+                "[... {} checklist items omitted ...]\n",
+                plan.len() - listed
+            ));
+        }
+        block.push_str("</plan>\n");
+    }
+
+    if files.is_empty() {
+        block.push_str("Files changed: (none yet)\n");
+    } else {
+        block.push_str(&format!("Files changed ({}):\n", files.len()));
+        let start = block.chars().count();
+        let mut listed = 0usize;
+        for path in files.iter().take(PINNED_MAX_FILES) {
+            let line = format!("- {}\n", truncate_line(path, 160));
+            if block.chars().count() + line.chars().count() > start + files_cap {
+                break;
+            }
+            block.push_str(&line);
+            listed += 1;
+        }
+        if listed < files.len() {
+            block.push_str(&format!(
+                "[... {} more changed files omitted ...]\n",
+                files.len() - listed
+            ));
+        }
+    }
+
+    if recent.is_empty() {
+        block.push_str("Recent tools: (none yet)\n");
+    } else {
+        block.push_str("Recent tools (oldest first):\n");
+        let per_outcome = (recent_cap / recent.len())
+            .min(PINNED_TOOL_OUTCOME_CHARS)
+            .max(48);
+        for (index, call) in recent.iter().enumerate() {
+            block.push_str(&format!(
+                "{}. {} -> {}\n",
+                index + 1,
+                call.tool,
+                if call.ok { "ok" } else { "failed" }
+            ));
+            block.push_str(&truncate_head_tail(call.output.trim(), per_outcome));
+            block.push('\n');
+        }
+    }
+    block.push_str("[END PINNED WORKSPACE STATE]");
+    // Last line of defence: if the section caps plus their markers still
+    // overflow a tiny window, keep the ends rather than the middle.
+    if block.chars().count() <= max_chars {
+        return block;
+    }
+    truncate_head_tail(&block, max_chars)
+}
+
+/// Install the pinned state and cumulative memory in the leading system
+/// prompt. Chat templates are only required to accept a system message at the
+/// start of the conversation; inserting one after the goal makes strict
+/// templates such as Qwen's abort with "System message must be at the
+/// beginning". Keeping both sections in `messages[0]` is template-safe and
+/// refreshes them in place, so repeated compactions never stack copies.
+fn install_compaction_state(
+    messages: &mut [Value],
+    base_system: &str,
+    state: &CompactionState,
+) {
+    let mut content = base_system.to_string();
+    if !state.pinned.is_empty() {
+        content.push_str("\n\n");
+        content.push_str(&state.pinned);
+    }
+    if !state.memory.is_empty() {
+        content.push_str("\n\n<agent_memory>\n");
+        content.push_str(state.memory.trim());
+        content.push_str("\n</agent_memory>");
+    }
+    if let Some(system) = messages.first_mut() {
+        system["content"] = Value::String(content);
+    }
+}
+
+async fn maybe_compact(
+    context: &RunContext<'_>,
+    messages: &mut Vec<Value>,
+    tools: &[Value],
+    base_system: &str,
+    compaction: &mut CompactionState,
+) {
     let context_window = context.config.context_window;
     let goal_index = messages
         .iter()
@@ -2869,8 +3361,9 @@ async fn maybe_compact(context: &RunContext<'_>, messages: &mut Vec<Value>, tool
         return;
     }
 
-    let memory_index = agent_memory_index(messages, goal_index);
-    let anchor = memory_index.unwrap_or(goal_index + 1);
+    // The summary and pinned state live in the system prompt, so newer turns
+    // start immediately after the current goal.
+    let anchor = goal_index + 1;
     let end = messages.len().saturating_sub(PRESERVED_TAIL_MESSAGES);
     if end <= anchor + 1 {
         return;
@@ -2884,6 +3377,21 @@ async fn maybe_compact(context: &RunContext<'_>, messages: &mut Vec<Value>, tool
     }
 
     let (max_tokens, input_chars) = compaction_budget(context_window);
+    // Merge the previous note into the new one without reading it back out of
+    // the prompt. Reserve a third of the summariser input for it so older
+    // decisions survive repeated compactions.
+    let previous = compaction.memory.trim();
+    let previous_note = if previous.is_empty() {
+        String::new()
+    } else {
+        truncate_head_tail(previous, input_chars / 3)
+    };
+    let header = if previous_note.is_empty() {
+        String::new()
+    } else {
+        format!("Previous memory:\n{previous_note}\n\nNew transcript:\n")
+    };
+    let transcript_budget = input_chars.saturating_sub(header.chars().count());
     let mut transcript = String::new();
     for message in &messages[anchor..cut] {
         let role = message
@@ -2921,7 +3429,7 @@ async fn maybe_compact(context: &RunContext<'_>, messages: &mut Vec<Value>, tool
                 format!(" {calls}")
             }
         );
-        let remaining = input_chars.saturating_sub(transcript.len());
+        let remaining = transcript_budget.saturating_sub(transcript.len());
         if remaining < 64 {
             break;
         }
@@ -2942,7 +3450,7 @@ async fn maybe_compact(context: &RunContext<'_>, messages: &mut Vec<Value>, tool
     if consumed < 2 {
         return;
     }
-    let transcript = clip_chars(&transcript, input_chars);
+    let transcript = format!("{header}{}", clip_chars(&transcript, transcript_budget));
     let summary = match summarize(context, &transcript, max_tokens).await {
         Ok(summary) => summary,
         Err(message) => {
@@ -2952,19 +3460,29 @@ async fn maybe_compact(context: &RunContext<'_>, messages: &mut Vec<Value>, tool
     };
 
     messages.drain(anchor..cut);
-    messages.insert(
-        anchor,
-        json!({
-            "role": "system",
-            "content": format!("<agent_memory>\n{summary}\n</agent_memory>"),
-        }),
+    let files = context
+        .recorder
+        .as_ref()
+        .map(|recorder| recorder.changed_paths())
+        .unwrap_or_default();
+    let pinned = pinned_state_block(
+        &context.request.goal,
+        &context.run_state.plan(),
+        &files,
+        &context.run_state.recent_tools(),
+        pinned_state_char_budget(context_window),
     );
+    compaction.pinned = pinned;
+    compaction.memory = summary;
+    install_compaction_state(messages, base_system, compaction);
 
     context.compacted(
         consumed,
         before,
         context_window,
-        &truncate_line(&summary, 600),
+        &truncate_line(&compaction.memory, 600),
+        &compaction.pinned,
+        &files,
     );
 }
 
@@ -2978,14 +3496,17 @@ async fn summarize(
         "messages": [
             {
                 "role": "system",
-                "content": "You compress an AI coding agent's working memory. Turn the transcript into concise bullet points that preserve decisions, file paths, commands, tool results and unresolved problems. Do not invent facts. Do not repeat raw JSON. Keep it under 400 words."
+                "content": "You maintain an AI coding agent's working memory. Merge the previous memory (when present) with the new transcript into concise bullet points that preserve decisions, file paths, commands, tool results and unresolved problems. Do not invent facts. Do not repeat raw JSON. Keep it under 400 words."
             },
             { "role": "user", "content": transcript }
         ],
         "temperature": 0.2,
         "top_p": 0.9,
         "max_tokens": max_tokens,
-        "stream": false
+        "stream": false,
+        // Some thinking models spend the whole summary budget in reasoning
+        // and return empty content. A memory note does not need that channel.
+        "chat_template_kwargs": { "enable_thinking": false }
     });
     let url = format!("{}/v1/chat/completions", context.config.base_url);
     let mut builder = context
@@ -3159,6 +3680,20 @@ fn workspace_tools(has_workspace: bool, web_search: bool, knowledge: bool) -> Ve
                         "end_line": { "type": "integer", "description": "Last line to return, inclusive." }
                     },
                     "required": ["path"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "explore_codebase",
+                "description": "Delegate a read-only codebase question to a fresh, isolated context. Returns only a concise report with exact file paths and line numbers; raw file reads and grep dumps stay out of this conversation. Use it when locating code would otherwise flood the main context.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string", "description": "A focused question about the codebase, including symbols, files or behavior to locate." }
+                    },
+                    "required": ["question"]
                 }
             }
         }));
@@ -3698,7 +4233,8 @@ fn irreversible_command_text(command: &str) -> Option<&'static str> {
 
 fn classify_risk(tool: &str, mcp: Option<&Arc<Mutex<McpRuntime>>>) -> Risk {
     match tool {
-        "read_file" | "list_directory" | "search_files" | "web_search" => Risk::ReadOnly,
+        "read_file" | "list_directory" | "search_files" | "web_search"
+        | "explore_codebase" => Risk::ReadOnly,
         "write_file" | "edit_file" => Risk::Mutating,
         "run_command" => Risk::Destructive,
         _ => {
@@ -3862,40 +4398,24 @@ fn claims_unmade_change(content: &str) -> bool {
     CLAIMS.iter().any(|claim| lower.contains(claim))
 }
 
-async fn execute_tool(
+/// Dispatches the built-in tools that cannot mutate the workspace. The outer
+/// loop and the read-only sub-agent both use this path; the sub-agent cannot
+/// reach write_file, edit_file, run_command or MCP through it.
+async fn execute_read_only_tool(
     context: &RunContext<'_>,
     workspace: Option<&Path>,
-    mcp: Option<&Arc<Mutex<McpRuntime>>>,
     tool: &str,
     arguments: &Value,
 ) -> Result<String, String> {
     match tool {
-        "read_file" => {
-            let root = require_workspace(workspace)?;
-            read_file(root, arguments).await
-        }
-        "write_file" => {
-            let root = require_workspace(workspace)?;
-            write_file(root, arguments, context.journal).await
-        }
-        "edit_file" => {
-            let root = require_workspace(workspace)?;
-            edit_file(root, arguments, context.journal).await
-        }
-        "list_directory" => {
-            let root = require_workspace(workspace)?;
-            list_directory(root, arguments).await
-        }
+        "read_file" => read_file(require_workspace(workspace)?, arguments).await,
+        "list_directory" => list_directory(require_workspace(workspace)?, arguments).await,
         "search_files" => {
             let root = require_workspace(workspace)?.to_path_buf();
             let arguments = arguments.clone();
             tauri::async_runtime::spawn_blocking(move || search_files(&root, &arguments))
                 .await
                 .map_err(|error| format!("The search task stopped: {error}"))?
-        }
-        "run_command" => {
-            let root = require_workspace(workspace)?;
-            run_command_tool(context, root, arguments).await
         }
         "search_knowledge_base" => {
             let Some(knowledge) = context.knowledge else {
@@ -3929,6 +4449,269 @@ async fn execute_tool(
             .map_err(|error| error.to_string())?;
             context.knowledge_sources.record(&result.chunks);
             Ok(text)
+        }
+        _ => Err(format!(
+            "The read-only tool path cannot call `{tool}`. Only list_directory, search_files, read_file and search_knowledge_base are allowed."
+        )),
+    }
+}
+
+fn subagent_tool_allowed(tool: &str, knowledge_available: bool) -> bool {
+    matches!(tool, "read_file" | "list_directory" | "search_files")
+        || (tool == "search_knowledge_base" && knowledge_available)
+}
+
+fn subagent_tools(knowledge_available: bool) -> Vec<Value> {
+    workspace_tools(true, false, knowledge_available)
+        .into_iter()
+        .filter(|tool| {
+            tool.pointer("/function/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| subagent_tool_allowed(name, knowledge_available))
+        })
+        .collect()
+}
+
+fn subagent_base_prompt() -> String {
+    "You are a read-only codebase exploration sub-agent working inside a pinned workspace. You cannot edit files, write files, run shell commands, call MCP tools, or start another sub-agent. Use only list_directory, search_files, read_file and, when available, search_knowledge_base.\n\n".to_string()
+        + "Answer the outer agent's question by searching narrowly and reading only the ranges you need. Keep raw file contents and grep dumps out of your answer. Return ONLY a concise report in this shape:\nFindings:\n- <concise fact> — `relative/path:line` (and line range when useful)\nRelevant files:\n- `relative/path:line`\nOpen questions:\n- <anything unresolved, or \"none\">\n"
+}
+
+fn subagent_system_prompt(prompt_tools: bool, tools: &[Value], context_window: usize) -> String {
+    let base = subagent_base_prompt();
+    if prompt_tools {
+        system_prompt_for_mode(&base, tools, true, context_window)
+    } else {
+        base
+    }
+}
+
+fn trim_subagent_messages(messages: &mut Vec<Value>, tools: &[Value], budget: usize) {
+    while account_tokens(messages, tools) > budget && messages.len() > 4 {
+        // Preserve the system prompt, the original question, and the newest
+        // observation. Drop the oldest completed assistant/tool group.
+        let mut end = 3;
+        while end < messages.len()
+            && messages[end].get("role").and_then(Value::as_str) == Some("tool")
+        {
+            end += 1;
+        }
+        if end <= 2 {
+            break;
+        }
+        messages.drain(2..end);
+    }
+}
+
+/// Runs a bounded, read-only inner agent loop and returns only its final report.
+/// The inner transcript never enters the outer messages; that is the context
+/// isolation this tool exists for.
+async fn explore_codebase(
+    context: &RunContext<'_>,
+    root: &Path,
+    question: &str,
+    remaining_context: usize,
+) -> Result<String, String> {
+    let question = question.trim();
+    if question.is_empty() {
+        return Err("explore_codebase needs a non-empty question.".into());
+    }
+    if remaining_context < 800 {
+        return Err(
+            "There is not enough remaining context budget for a read-only sub-agent. Inspect the files directly with read_file or search_files, or narrow the question."
+                .into(),
+        );
+    }
+    let knowledge_available = context.knowledge.is_some() && !context.request.rag_collections.is_empty();
+    let tools = subagent_tools(knowledge_available);
+    if tools.is_empty() {
+        return Err("No read-only tools are available for this sub-agent.".into());
+    }
+    let budget = remaining_context.min(8_000);
+    let max_tokens = (budget / 4).clamp(128, 512) as u32;
+    let output_chars = MAX_SUBAGENT_TOOL_CHARS.min((budget / 6).max(400));
+    let summary_chars = MAX_SUBAGENT_SUMMARY_CHARS.min((budget / 2).max(600));
+    let mut prompt_tools = false;
+    let mut system = subagent_system_prompt(false, &tools, context.config.context_window);
+    let mut messages = vec![
+        json!({ "role": "system", "content": system.clone() }),
+        json!({ "role": "user", "content": question }),
+    ];
+    let mut iterations = 0u32;
+    while iterations < MAX_SUBAGENT_ITERATIONS {
+        if context.control.is_cancelled() {
+            return Err("The run was aborted during read-only exploration.".into());
+        }
+        iterations += 1;
+        trim_subagent_messages(&mut messages, &tools, budget);
+        let completion = match complete_with(
+            context,
+            0,
+            &messages,
+            &tools,
+            prompt_tools,
+            false,
+            Some(max_tokens),
+        )
+        .await
+        {
+            Ok(completion) => completion,
+            Err(CompleteFailure::Cancelled) => {
+                return Err("The run was aborted during read-only exploration.".into())
+            }
+            Err(CompleteFailure::ToolsUnsupported) => {
+                prompt_tools = true;
+                system = subagent_system_prompt(true, &tools, context.config.context_window);
+                messages[0] = json!({ "role": "system", "content": system });
+                iterations -= 1;
+                continue;
+            }
+            Err(CompleteFailure::Fatal(error)) => {
+                return Err(format!("Read-only exploration failed: {error}"))
+            }
+        };
+
+        let (content, mut calls, parse_error) = if completion.tool_calls.is_empty() {
+            let (clean, calls, error) = extract_text_tool_calls(&completion.content);
+            (clean, calls, error)
+        } else {
+            (completion.content, completion.tool_calls, None)
+        };
+        if let Some(error) = parse_error {
+            messages.push(json!({ "role": "assistant", "content": content }));
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "Your read-only tool call could not be parsed: {error}. Re-emit one valid JSON tool call and continue."
+                )
+            }));
+            continue;
+        }
+        if calls.is_empty() {
+            let summary = content.trim();
+            if summary.is_empty() {
+                return Err("The read-only sub-agent returned an empty report.".into());
+            }
+            return Ok(truncate_head_tail(summary, summary_chars));
+        }
+
+        for call in calls.iter_mut() {
+            if call.id.trim().is_empty() {
+                call.id = format!("call_{}", uuid::Uuid::new_v4().simple());
+            }
+            if call.arguments.trim().is_empty() {
+                call.arguments = "{}".into();
+            }
+        }
+        let assistant_calls: Vec<Value> = calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    }
+                })
+            })
+            .collect();
+        messages.push(json!({
+            "role": "assistant",
+            "content": content,
+            "tool_calls": assistant_calls,
+        }));
+
+        for call in &calls {
+            if context.control.is_cancelled() {
+                return Err("The run was aborted during read-only exploration.".into());
+            }
+            let tool_name = call.name.trim();
+            let output = if !subagent_tool_allowed(tool_name, knowledge_available) {
+                format!(
+                    "Read-only sub-agent blocked `{tool_name}` before execution. Only list_directory, search_files, read_file and search_knowledge_base are allowed."
+                )
+            } else {
+                match parse_tool_arguments(&call.arguments) {
+                    Ok(arguments) if arguments.is_object() => {
+                        if let Some(reason) =
+                            sensitive_access_reason(tool_name, &arguments, Some(root))
+                        {
+                            format!(
+                                "Read-only sub-agent skipped a sensitive path: {reason}. The outer agent must request it explicitly."
+                            )
+                        } else if let Some(error) =
+                            validate_tool_arguments(tool_name, &arguments, None)
+                        {
+                            format!("Invalid arguments for `{tool_name}`: {error}")
+                        } else {
+                            match execute_read_only_tool(
+                                context,
+                                Some(root),
+                                tool_name,
+                                &arguments,
+                            )
+                            .await
+                            {
+                                Ok(text) => text,
+                                Err(error) => {
+                                    serde_json::json!({ "ok": false, "error": error }).to_string()
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => format!(
+                        "The arguments for `{tool_name}` must be a JSON object."
+                    ),
+                    Err(error) => format!(
+                        "Invalid JSON arguments for `{tool_name}`: {error}"
+                    ),
+                }
+            };
+            if context.control.is_cancelled() {
+                return Err("The run was aborted during read-only exploration.".into());
+            }
+            let output = truncate_head_tail_with_lines(
+                &redact_secrets(&output),
+                output_chars,
+                MAX_SUBAGENT_TOOL_LINES,
+            );
+            messages.push(tool_message(&call.id, tool_name, &output));
+        }
+    }
+    Err(format!(
+        "The read-only sub-agent reached its {MAX_SUBAGENT_ITERATIONS}-step limit without a report. Ask a narrower question."
+    ))
+}
+
+async fn execute_tool(
+    context: &RunContext<'_>,
+    workspace: Option<&Path>,
+    mcp: Option<&Arc<Mutex<McpRuntime>>>,
+    tool: &str,
+    arguments: &Value,
+    remaining_context: usize,
+) -> Result<String, String> {
+    match tool {
+        "read_file" | "list_directory" | "search_files" | "search_knowledge_base" => {
+            execute_read_only_tool(context, workspace, tool, arguments).await
+        }
+        "write_file" => {
+            let root = require_workspace(workspace)?;
+            write_file(root, arguments, context.journal).await
+        }
+        "edit_file" => {
+            let root = require_workspace(workspace)?;
+            edit_file(root, arguments, context.journal).await
+        }
+        "explore_codebase" => {
+            let root = require_workspace(workspace)?;
+            let question = string_arg(arguments, "question")?;
+            explore_codebase(context, root, question, remaining_context).await
+        }
+        "run_command" => {
+            let root = require_workspace(workspace)?;
+            run_command_tool(context, root, arguments).await
         }
         "web_search" => {
             let query = string_arg(arguments, "query")?;
@@ -4363,6 +5146,22 @@ async fn read_file(root: &Path, arguments: &Value) -> Result<String, String> {
         .and_then(Value::as_u64)
         .unwrap_or(1)
         .max(1) as usize;
+    let label = path
+        .strip_prefix(root)
+        .unwrap_or(&path)
+        .display()
+        .to_string();
+    if total == 0 {
+        // An empty file is still a successful read. Without this, the
+        // read-before-write guard could never be satisfied for an existing
+        // empty file, and write_file/edit_file would reject it forever.
+        if start > 1 {
+            return Err(format!(
+                "start_line {start} is past the end of the file (0 lines)."
+            ));
+        }
+        return Ok(format!("{label} (0 lines)\n(empty file)\n"));
+    }
     let end = arguments
         .get("end_line")
         .and_then(Value::as_u64)
@@ -4375,11 +5174,6 @@ async fn read_file(root: &Path, arguments: &Value) -> Result<String, String> {
     }
     let end = end.min(total).max(start);
     let shown = (end - start + 1).min(400);
-    let label = path
-        .strip_prefix(root)
-        .unwrap_or(&path)
-        .display()
-        .to_string();
     let mut output = format!("{label} (lines {start}-{} of {total})\n", start + shown - 1);
     for (offset, line) in lines[start - 1..start - 1 + shown].iter().enumerate() {
         output.push_str(&format!("{:>5}: {line}\n", start + offset));
@@ -4432,6 +5226,13 @@ async fn write_file(
     if before.as_deref() == Some(content.as_bytes()) {
         return Ok(format!("{label} already had that content; nothing changed."));
     }
+    // Validate the complete replacement in memory before the journal or the
+    // disk sees it. A legacy file's existing errors are compared against the
+    // proposal, so a targeted fix is not blocked by unrelated damage.
+    let original_text = before
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok());
+    syntax::validate_file_syntax(&path, original_text, content)?;
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -4442,6 +5243,254 @@ async fn write_file(
         .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
     journal.record(root, &path, before, content.as_bytes().to_vec());
     Ok(format!("Wrote {} bytes to {label}.", content.len()))
+}
+
+struct EditSourceLine<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+    ending: &'a str,
+}
+
+fn edit_source_lines(content: &str) -> Vec<EditSourceLine<'_>> {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for raw in content.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let (text, ending) = if let Some(text) = raw.strip_suffix("\r\n") {
+            (text, "\r\n")
+        } else if let Some(text) = raw.strip_suffix('\n') {
+            (text, "\n")
+        } else {
+            (raw, "")
+        };
+        lines.push(EditSourceLine {
+            start,
+            end: offset,
+            text,
+            ending,
+        });
+    }
+    lines
+}
+
+fn normalized_edit_line(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn leading_indent(line: &str) -> &str {
+    let index = line
+        .char_indices()
+        .find(|(_, character)| *character != ' ' && *character != '\t')
+        .map(|(index, _)| index)
+        .unwrap_or(line.len());
+    &line[..index]
+}
+
+fn edit_line_similarity(left: &str, right: &str) -> usize {
+    left.split_whitespace()
+        .zip(right.split_whitespace())
+        .filter(|(left, right)| left == right)
+        .count()
+}
+
+fn edit_line_snippet(content: &str, first_line: usize, last_line: usize) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return "  (file is empty)".into();
+    }
+    let first = first_line.clamp(1, lines.len());
+    let last = last_line.clamp(first, lines.len());
+    let from = first.saturating_sub(5).max(1);
+    let to = (last + 5).min(lines.len());
+    let mut output = String::new();
+    for number in from..=to {
+        output.push_str(&format!("{:>5}: {}", number, lines[number - 1]));
+        if number < to {
+            output.push('\n');
+        }
+    }
+    output
+}
+
+fn edit_error_with_ranges(
+    path: &Path,
+    content: &str,
+    reason: &str,
+    ranges: &[(usize, usize)],
+) -> String {
+    let mut message = format!(
+        "edit_file could not apply old_text in {}: {reason}",
+        path.display()
+    );
+    if ranges.is_empty() {
+        message.push_str("\nNo file lines were available to show.");
+    } else {
+        message.push_str("\nClosest match in the actual file:");
+        for (start, end) in ranges.iter().take(3) {
+            let label = if start == end {
+                format!("line {start}")
+            } else {
+                format!("lines {start}-{end}")
+            };
+            message.push_str(&format!(
+                "\n{label}:\n{}",
+                edit_line_snippet(content, *start, *end)
+            ));
+        }
+    }
+    message.push_str("\nRead the file again with read_file, then copy an exact snippet (including indentation) or include more surrounding lines.");
+    message
+}
+
+fn exact_edit_ranges(content: &str, old_text: &str) -> Vec<(usize, usize)> {
+    let span = old_text.lines().count().max(1);
+    content
+        .match_indices(old_text)
+        .take(3)
+        .map(|(offset, _)| {
+            let start = content[..offset]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count()
+                + 1;
+            (start, start + span - 1)
+        })
+        .collect()
+}
+
+fn normalized_edit_windows(content: &str, old_lines: &[String]) -> Vec<usize> {
+    let lines = edit_source_lines(content);
+    if old_lines.is_empty() || old_lines.len() > lines.len() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for start in 0..=lines.len() - old_lines.len() {
+        if old_lines.iter().enumerate().all(|(offset, expected)| {
+            normalized_edit_line(lines[start + offset].text) == *expected
+        }) {
+            matches.push(start);
+        }
+    }
+    matches
+}
+
+fn edit_closest_range(content: &str, old_lines: &[String]) -> Option<(usize, usize)> {
+    let lines = edit_source_lines(content);
+    if lines.is_empty() || old_lines.is_empty() {
+        return None;
+    }
+    let width = old_lines.len().min(lines.len());
+    let mut best_score = 0usize;
+    let mut best_start = 0usize;
+    for start in 0..=lines.len() - width {
+        let score: usize = (0..width)
+            .map(|offset| {
+                edit_line_similarity(
+                    &old_lines[offset],
+                    &normalized_edit_line(lines[start + offset].text),
+                )
+            })
+            .sum();
+        if score > best_score {
+            best_score = score;
+            best_start = start;
+        }
+    }
+    Some((best_start + 1, best_start + width))
+}
+
+fn render_normalized_replacement(
+    lines: &[EditSourceLine<'_>],
+    start: usize,
+    old_lines: &[&str],
+    new_text: &str,
+    content: &str,
+) -> String {
+    let anchor = old_lines
+        .iter()
+        .position(|line| !line.trim().is_empty())
+        .unwrap_or(0);
+    let file_indent = leading_indent(lines[start + anchor].text);
+    let old_indent = leading_indent(old_lines[anchor]);
+    let line_ending = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut rendered = Vec::new();
+    for line in new_text.lines() {
+        if line.trim().is_empty() {
+            rendered.push(String::new());
+            continue;
+        }
+        // Shift every nonblank line by the same indentation delta. This
+        // preserves relative indentation inside the replacement even when the
+        // model omitted the file's outer indent from old_text.
+        let shifted = if let Some(rest) = line.strip_prefix(old_indent) {
+            format!("{file_indent}{rest}")
+        } else {
+            format!("{file_indent}{line}")
+        };
+        rendered.push(shifted);
+    }
+    let mut output = rendered.join(line_ending);
+    if !rendered.is_empty() {
+        output.push_str(lines[start + old_lines.len() - 1].ending);
+    }
+    output
+}
+
+fn apply_normalized_edit(
+    path: &Path,
+    content: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<String, String> {
+    let old_raw: Vec<&str> = old_text.lines().collect();
+    let old_lines: Vec<String> = old_raw
+        .iter()
+        .map(|line| normalized_edit_line(line))
+        .collect();
+    if old_lines.is_empty() || old_lines.iter().all(|line| line.is_empty()) {
+        let ranges = edit_closest_range(content, &old_lines)
+            .into_iter()
+            .collect::<Vec<_>>();
+        return Err(edit_error_with_ranges(
+            path,
+            content,
+            "the exact text was not found and the snippet has no non-whitespace line to anchor",
+            &ranges,
+        ));
+    }
+    let windows = normalized_edit_windows(content, &old_lines);
+    if windows.len() == 1 {
+        let lines = edit_source_lines(content);
+        let start = windows[0];
+        let replacement = render_normalized_replacement(&lines, start, &old_raw, new_text, content);
+        let mut output = String::with_capacity(content.len() + new_text.len());
+        output.push_str(&content[..lines[start].start]);
+        output.push_str(&replacement);
+        output.push_str(&content[lines[start + old_raw.len() - 1].end..]);
+        return Ok(output);
+    }
+    let ranges: Vec<(usize, usize)> = if windows.is_empty() {
+        edit_closest_range(content, &old_lines)
+            .into_iter()
+            .collect()
+    } else {
+        windows
+            .iter()
+            .map(|start| (start + 1, start + old_raw.len()))
+            .collect()
+    };
+    let reason = if windows.is_empty() {
+        "the exact text was not found and no whitespace-normalized block matched"
+    } else {
+        "the exact text was not found and the whitespace-normalized text is ambiguous: it matched more than one block"
+    };
+    Err(edit_error_with_ranges(path, content, reason, &ranges))
 }
 
 fn apply_edit(
@@ -4456,18 +5505,23 @@ fn apply_edit(
     }
     let count = content.matches(old_text).count();
     if count == 0 {
-        return Err(format!(
-            "old_text was not found in {}. Read the file again and copy the exact snippet.",
-            path.display()
-        ));
+        return apply_normalized_edit(path, content, old_text, new_text);
     }
     if count > 1 && !replace_all {
-        return Err(format!(
-            "old_text appears {count} times in {}. Include more surrounding text for a unique match, or pass replace_all: true.",
-            path.display()
+        return Err(edit_error_with_ranges(
+            path,
+            content,
+            &format!(
+                "the exact text is ambiguous: it appears {count} times; include more surrounding text for a unique match, or pass replace_all: true"
+            ),
+            &exact_edit_ranges(content, old_text),
         ));
     }
-    Ok(content.replacen(old_text, new_text, if replace_all { count } else { 1 }))
+    Ok(content.replacen(
+        old_text,
+        new_text,
+        if replace_all { count } else { 1 },
+    ))
 }
 
 async fn edit_file(
@@ -4497,13 +5551,21 @@ async fn edit_file(
     let content = tokio::fs::read_to_string(&path)
         .await
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let exact_count = content.matches(old_text).count();
     let next = apply_edit(&path, &content, old_text, new_text, replace_all)?;
     let label = path.strip_prefix(root).unwrap_or(&path).display().to_string();
     if next == content {
         return Ok(format!("{label} already had that text; nothing changed."));
     }
-    let replacements = if replace_all {
-        content.matches(old_text).count()
+    // The edit has been matched and rendered; gate the exact bytes that would
+    // be written, before journaling or touching the file.
+    syntax::validate_file_syntax(&path, Some(&content), &next)?;
+    // A zero exact count means the normalized-whitespace fallback matched one
+    // block; it never replaces more than one occurrence.
+    let replacements = if exact_count == 0 {
+        1
+    } else if replace_all {
+        exact_count
     } else {
         1
     };
@@ -4890,24 +5952,89 @@ async fn run_verification(
     Ok((ok, output))
 }
 
+/// Head and tail of a shell stream, so a log larger than the capture cap still
+/// keeps its opening context and, more importantly, its final error summary.
+/// The dropped middle is replaced by a byte-count marker; the shaped tool
+/// output is capped again later by `truncate_head_tail`.
+struct CaptureBuffer {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    head_cap: usize,
+    tail_cap: usize,
+    dropped: usize,
+}
+
+impl CaptureBuffer {
+    fn new(cap: usize) -> Self {
+        let head_cap = cap / 2;
+        let tail_cap = cap.saturating_sub(head_cap);
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            head_cap,
+            tail_cap,
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let head_room = self.head_cap.saturating_sub(self.head.len());
+        let taken = head_room.min(bytes.len());
+        self.head.extend_from_slice(&bytes[..taken]);
+        let rest = &bytes[taken..];
+        if rest.is_empty() {
+            return;
+        }
+        if self.tail_cap == 0 {
+            self.dropped += rest.len();
+            return;
+        }
+        if rest.len() >= self.tail_cap {
+            self.dropped += self.tail.len() + rest.len() - self.tail_cap;
+            self.tail.clear();
+            self.tail
+                .extend(rest[rest.len() - self.tail_cap..].iter().copied());
+            return;
+        }
+        let overflow = (self.tail.len() + rest.len()).saturating_sub(self.tail_cap);
+        if overflow > 0 {
+            self.tail.drain(0..overflow);
+            self.dropped += overflow;
+        }
+        self.tail.extend(rest.iter().copied());
+    }
+
+    fn finish(self) -> String {
+        let mut bytes = self.head;
+        if self.dropped > 0 {
+            bytes.extend_from_slice(
+                format!(
+                    "\n[... {} bytes of command output omitted ...]\n",
+                    self.dropped
+                )
+                .as_bytes(),
+            );
+        }
+        bytes.extend(self.tail);
+        String::from_utf8_lossy(&bytes).to_string()
+    }
+}
+
 async fn drain_capped<R>(mut reader: R, cap: usize) -> std::io::Result<String>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt;
-    let mut stored = Vec::new();
+    let mut capture = CaptureBuffer::new(cap);
     let mut buffer = [0u8; 8_192];
     loop {
         let read = reader.read(&mut buffer).await?;
         if read == 0 {
             break;
         }
-        if stored.len() < cap {
-            let room = cap - stored.len();
-            stored.extend_from_slice(&buffer[..read.min(room)]);
-        }
+        capture.push(&buffer[..read]);
     }
-    Ok(String::from_utf8_lossy(&stored).to_string())
+    Ok(capture.finish())
 }
 
 fn kill_process_tree(pid: i32) {
@@ -5050,49 +6177,132 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 fn truncate_tool_output(text: &str) -> (String, bool) {
-    let lines: Vec<&str> = text.lines().collect();
     let chars = text.chars().count();
-    if lines.len() <= MAX_TOOL_OUTPUT_LINES && chars <= MAX_TOOL_OUTPUT_CHARS {
+    let lines = text.lines().count();
+    if chars <= MAX_TOOL_OUTPUT_CHARS && lines <= MAX_TOOL_OUTPUT_LINES {
         return (text.to_string(), false);
     }
+    (
+        truncate_head_tail_with_lines(text, MAX_TOOL_OUTPUT_CHARS, MAX_TOOL_OUTPUT_LINES),
+        true,
+    )
+}
 
-    let head_budget = MAX_TOOL_OUTPUT_CHARS * 3 / 5;
-    let tail_budget = MAX_TOOL_OUTPUT_CHARS - head_budget;
-    let mut head = String::new();
-    let mut head_lines = 0usize;
-    for line in &lines {
-        let candidate = if head.is_empty() {
-            line.to_string()
-        } else {
-            format!("\n{line}")
-        };
-        if head.len() + candidate.len() > head_budget {
-            break;
-        }
-        head.push_str(&candidate);
-        head_lines += 1;
+/// Space reserved for the middle marker so the result still fits `max_chars`.
+/// The marker itself is ~40 characters plus the two decimal counts.
+const TRUNCATION_MARKER_RESERVE: usize = 64;
+
+/// Keep the first 30% and last 70% of `max_chars`, drop the middle and say how
+/// much was dropped. Byte offsets are always derived from character counts
+/// and snapped to a char boundary: slicing a `&str` by a raw byte index panics
+/// in the middle of a multi-byte glyph, and `rustc` diagnostics and
+/// box-drawing output are full of them.
+fn truncate_head_tail(text: &str, max_chars: usize) -> String {
+    truncate_head_tail_with_lines(text, max_chars, usize::MAX)
+}
+
+fn truncate_head_tail_with_lines(text: &str, max_chars: usize, max_lines: usize) -> String {
+    let total_chars = text.chars().count();
+    let total_lines = text.lines().count();
+    if max_chars == 0 {
+        return String::new();
     }
-    let mut tail_lines_vec: Vec<&str> = Vec::new();
-    let mut tail_len = 0usize;
-    for line in lines.iter().rev() {
-        if tail_len + line.len() + 1 > tail_budget {
-            break;
-        }
-        tail_len += line.len() + 1;
-        tail_lines_vec.push(line);
+    if total_chars <= max_chars && total_lines <= max_lines {
+        return text.to_string();
     }
-    tail_lines_vec.reverse();
-    let tail = tail_lines_vec.join("\n");
-    let kept_lines = head_lines + tail_lines_vec.len();
-    let dropped = lines.len().saturating_sub(kept_lines);
-    let marker = format!(
-        "\n[...truncated {dropped} lines — use line range params to read more...]\n"
-    );
-    let mut output = String::new();
-    output.push_str(&head);
-    output.push_str(&marker);
-    output.push_str(&tail);
-    (output, true)
+    // A marker cannot fit in a tiny budget; a plain prefix keeps the caller's
+    // cap honest instead of returning a marker longer than the budget.
+    if max_chars < TRUNCATION_MARKER_RESERVE {
+        return text.chars().take(max_chars).collect();
+    }
+
+    let budget = max_chars.saturating_sub(TRUNCATION_MARKER_RESERVE).max(1);
+    let head_budget = budget * HEAD_TRUNCATION_SHARE / 100;
+    let tail_budget = budget.saturating_sub(head_budget);
+
+    let mut head_end = byte_index_of_char(text, head_budget);
+    if let Some(newline) = text[..head_end].rfind('\n') {
+        // Drop back to a line break only when that keeps most of the head;
+        // one enormous minified line should still keep its character cut.
+        if text[..newline].chars().count() >= head_budget * 3 / 4 {
+            head_end = newline + 1;
+        }
+    }
+    let mut tail_start = if tail_budget == 0 {
+        text.len()
+    } else {
+        byte_index_of_char(text, total_chars.saturating_sub(tail_budget))
+    };
+    if let Some(newline) = text[tail_start..].find('\n') {
+        if text[tail_start..tail_start + newline].chars().count() <= tail_budget / 4 {
+            tail_start += newline + 1;
+        }
+    }
+    if total_lines > max_lines {
+        // The marker itself occupies one line, so the retained lines must
+        // leave room for it.
+        let retained_lines = max_lines.saturating_sub(1).max(1);
+        let head_lines = (retained_lines * HEAD_TRUNCATION_SHARE / 100).max(1);
+        let tail_lines = retained_lines.saturating_sub(head_lines);
+        head_end = head_end.min(byte_after_lines(text, head_lines));
+        tail_start = tail_start.max(byte_start_of_last_lines(text, tail_lines));
+    }
+    if tail_start < head_end {
+        tail_start = head_end;
+    }
+
+    let omitted = &text[head_end..tail_start];
+    let omitted_lines = omitted.lines().count();
+    let omitted_chars = omitted.chars().count();
+    // A head that stops on a line break would add an empty line beside the
+    // marker; trim it so the retained line count stays exact.
+    let head_text = text[..head_end].trim_end_matches('\n');
+    format!(
+        "{head_text}\n[... {omitted_lines} lines and {omitted_chars} characters omitted ...]\n{}",
+        &text[tail_start..]
+    )
+}
+
+/// Byte offset of the character at `char_index`; past the end maps to the end
+/// of the string so callers never slice out of range.
+fn byte_index_of_char(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+/// Byte offset just after the first `count` lines.
+fn byte_after_lines(text: &str, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    match text.match_indices('\n').nth(count - 1) {
+        Some((index, _)) => index + 1,
+        None => text.len(),
+    }
+}
+
+/// Byte offset where the last `count` lines begin.
+fn byte_start_of_last_lines(text: &str, count: usize) -> usize {
+    if count == 0 {
+        return text.len();
+    }
+    let mut cursor = text.len();
+    if text.ends_with('\n') {
+        cursor -= 1;
+    }
+    let mut seen = 0usize;
+    while cursor > 0 {
+        if text.as_bytes()[cursor - 1] == b'\n' {
+            seen += 1;
+            if seen == count {
+                return cursor;
+            }
+        }
+        cursor -= 1;
+    }
+    0
 }
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
@@ -5394,11 +6604,6 @@ fn pretty_arguments(value: &Value, raw: &str) -> String {
 
 fn effective_max_iterations(value: u32) -> u32 {
     value.clamp(1, MAX_ITERATIONS_LIMIT)
-}
-
-fn is_duplicate_call(last: Option<&(String, String)>, tool: &str, canonical: &str) -> bool {
-    last.map(|(name, arguments)| name == tool && arguments == canonical)
-        .unwrap_or(false)
 }
 
 fn rejection_observation(tool: &str, feedback: &str) -> String {
@@ -5734,8 +6939,8 @@ mod tests {
             .join("\n");
         let (output, truncated) = truncate_tool_output(&text);
         assert!(truncated);
-        assert!(output.contains("[...truncated"));
-        assert!(output.contains("use line range params to read more"));
+        assert!(output.contains("lines and"));
+        assert!(output.contains("characters omitted"));
         assert!(output.contains("line 1 with"));
         assert!(output.contains("line 800 with"));
         assert!(output.chars().count() < 2_400);
@@ -6128,17 +7333,282 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_calls_are_detected_only_for_identical_arguments() {
-        let previous = (
-            "read_file".to_string(),
-            canonical_json(&json!({ "path": "src/main.rs", "start_line": 1 })),
+    fn duplicate_guard_allows_two_calls_and_blocks_the_third() {
+        let guards = AgentGuards::default();
+        let read = canonical_json(&json!({ "path": "src/main.rs", "start_line": 1 }));
+        assert_eq!(
+            guards.check_duplicate("read_file", &read),
+            DuplicateVerdict::Allow
         );
-        let same = canonical_json(&json!({ "start_line": 1, "path": "src/main.rs" }));
+        assert_eq!(
+            guards.check_duplicate("read_file", &read),
+            DuplicateVerdict::Warn
+        );
+        assert_eq!(
+            guards.check_duplicate("read_file", &read),
+            DuplicateVerdict::Block
+        );
+
+        // Different arguments and a different tool are independent keys.
         let changed = canonical_json(&json!({ "path": "src/main.rs", "start_line": 20 }));
-        assert!(is_duplicate_call(Some(&previous), "read_file", &same));
-        assert!(!is_duplicate_call(Some(&previous), "read_file", &changed));
-        assert!(!is_duplicate_call(Some(&previous), "list_directory", &same));
-        assert!(!is_duplicate_call(None, "read_file", &same));
+        assert_eq!(
+            guards.check_duplicate("read_file", &changed),
+            DuplicateVerdict::Allow
+        );
+        assert_eq!(
+            guards.check_duplicate("list_directory", &read),
+            DuplicateVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn mutation_epoch_resets_reads_and_shell_loops_after_edits() {
+        let guards = AgentGuards::default();
+        let read = canonical_json(&json!({ "path": "src/main.rs" }));
+        assert_eq!(
+            guards.check_duplicate("read_file", &read),
+            DuplicateVerdict::Allow
+        );
+        assert_eq!(
+            guards.check_duplicate("read_file", &read),
+            DuplicateVerdict::Warn
+        );
+        guards.record_mutation("write_file");
+        assert_eq!(
+            guards.check_duplicate("read_file", &read),
+            DuplicateVerdict::Allow,
+            "re-reading after an edit is a new workspace state"
+        );
+
+        // File edits keep a stable duplicate key even though they mutate state.
+        let write = canonical_json(&json!({ "path": "note.txt", "content": "x" }));
+        assert_eq!(
+            guards.check_duplicate("write_file", &write),
+            DuplicateVerdict::Allow
+        );
+        assert_eq!(
+            guards.check_duplicate("write_file", &write),
+            DuplicateVerdict::Warn
+        );
+        guards.record_mutation("run_command");
+        assert_eq!(
+            guards.check_duplicate("write_file", &write),
+            DuplicateVerdict::Block
+        );
+
+        // A shell loop is blocked within one file revision, then allowed after
+        // an edit so tests can be rerun against changed code.
+        let command = canonical_json(&json!({ "command": "cargo test" }));
+        assert_eq!(
+            guards.check_duplicate("run_command", &command),
+            DuplicateVerdict::Allow
+        );
+        assert_eq!(
+            guards.check_duplicate("run_command", &command),
+            DuplicateVerdict::Warn
+        );
+        guards.record_mutation("run_command");
+        assert_eq!(
+            guards.check_duplicate("run_command", &command),
+            DuplicateVerdict::Block
+        );
+        guards.record_mutation("edit_file");
+        assert_eq!(
+            guards.check_duplicate("run_command", &command),
+            DuplicateVerdict::Allow,
+            "a test rerun after an edit is allowed"
+        );
+    }
+
+    #[test]
+    fn read_before_write_guard_requires_existing_files_to_be_read() {
+        let root = temp_workspace("read-before-write");
+        let existing = root.join("existing.txt");
+        std::fs::write(&existing, "before\n").expect("write existing");
+        let guards = AgentGuards::default();
+        let edit = json!({ "path": "existing.txt", "old_text": "before", "new_text": "after" });
+        let overwrite = json!({ "path": "existing.txt", "content": "after\n" });
+
+        let error = read_before_write_error(&guards, &root, "edit_file", &edit)
+            .expect("an unread edit must be rejected");
+        assert!(error.contains("read_file"), "{error}");
+        assert!(error.contains("not read"), "{error}");
+        assert!(
+            read_before_write_error(&guards, &root, "write_file", &overwrite).is_some(),
+            "overwriting an unread existing file must be rejected"
+        );
+
+        guards.note_read(&existing);
+        assert!(read_before_write_error(&guards, &root, "edit_file", &edit).is_none());
+        assert!(read_before_write_error(&guards, &root, "write_file", &overwrite).is_none());
+
+        // A new path is allowed, and write_file's success records it for later
+        // edits without another read.
+        let created = json!({ "path": "created.txt", "content": "created\n" });
+        assert!(read_before_write_error(&guards, &root, "write_file", &created).is_none());
+        std::fs::write(root.join("created.txt"), "created\n").expect("create file");
+        guards.note_read(&root.join("created.txt"));
+        let edit_created = json!({ "path": "created.txt", "old_text": "created", "new_text": "updated" });
+        assert!(read_before_write_error(&guards, &root, "edit_file", &edit_created).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_files_are_readable_so_they_can_be_edited_after_a_read() {
+        let root = temp_workspace("empty-read");
+        let path = root.join("empty.txt");
+        std::fs::write(&path, "").expect("create empty file");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let output = runtime
+            .block_on(read_file(&root, &json!({ "path": "empty.txt" })))
+            .expect("an empty file is still a successful read");
+        assert!(output.contains("0 lines"), "{output}");
+
+        let guards = AgentGuards::default();
+        guards.note_read(&path);
+        let overwrite = json!({ "path": "empty.txt", "content": "created\n" });
+        assert!(read_before_write_error(&guards, &root, "write_file", &overwrite).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn syntax_gate_rejects_file_tools_without_touching_disk_or_journal() {
+        let root = temp_workspace("syntax-tools");
+        let path = root.join("main.rs");
+        let valid = "fn main() {\n    let value = 1;\n}\n";
+        std::fs::write(&path, valid).expect("write valid source");
+        let journal = RunJournal::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        let write_error = runtime
+            .block_on(write_file(
+                &root,
+                &json!({ "path": "main.rs", "content": "fn main() {\n" }),
+                &journal,
+            ))
+            .expect_err("write_file must reject the missing brace");
+        assert!(write_error.contains("Syntax gate"), "{write_error}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read source"), valid);
+        assert_eq!(journal.pending_count(), 0);
+
+        let edit_error = runtime
+            .block_on(edit_file(
+                &root,
+                &json!({
+                    "path": "main.rs",
+                    "old_text": "    let value = 1;",
+                    "new_text": "    let value = ;"
+                }),
+                &journal,
+            ))
+            .expect_err("edit_file must reject the new syntax error");
+        assert!(edit_error.contains("Syntax gate"), "{edit_error}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read source"), valid);
+        assert_eq!(journal.pending_count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn syntax_gate_allows_a_targeted_edit_in_a_legacy_broken_file() {
+        let root = temp_workspace("syntax-legacy");
+        let path = root.join("legacy.rs");
+        std::fs::write(&path, "fn main( {\n    let value = 1;\n}\n").expect("write legacy source");
+        let journal = RunJournal::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        let output = runtime
+            .block_on(edit_file(
+                &root,
+                &json!({
+                    "path": "legacy.rs",
+                    "old_text": "    let value = 1;",
+                    "new_text": "    let value = 2;"
+                }),
+                &journal,
+            ))
+            .expect("a pre-existing syntax error must not block a targeted edit");
+        assert!(output.contains("replaced 1 occurrence"), "{output}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read legacy source"),
+            "fn main( {\n    let value = 2;\n}\n"
+        );
+        assert_eq!(journal.pending_count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_fallback_normalizes_whitespace_and_preserves_crlf() {
+        let root = temp_workspace("edit-fallback");
+        let path = root.join("main.rs");
+        let content = "    fn main() {\r\n        let value = 1;\r\n    }\r\n";
+        let old_text = "fn main() {\n    let value = 1;\n}";
+        let new_text = "fn main() {\n    let value = 2;\n}";
+
+        let next = apply_edit(&path, content, old_text, new_text, false)
+            .expect("normalized whitespace fallback should apply");
+        assert_eq!(
+            next,
+            "    fn main() {\r\n        let value = 2;\r\n    }\r\n"
+        );
+        assert!(
+            !next.replace("\r\n", "").contains('\n'),
+            "the fallback must not introduce bare LF line endings"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_fallback_rejects_ambiguous_normalized_matches() {
+        let root = temp_workspace("edit-ambiguous");
+        let path = root.join("blocks.rs");
+        let content = "if ready {\n    run();\n}\nif ready {\n  run();\n}\n";
+        let old_text = "if ready {\nrun();\n}";
+        let error = apply_edit(&path, content, old_text, "stop();", false)
+            .expect_err("two normalized matches must be ambiguous");
+        assert!(error.contains("matched more than one block"), "{error}");
+        assert!(error.contains("lines 1-3"), "{error}");
+        assert!(error.contains("lines 4-6"), "{error}");
+        assert!(error.contains("run();"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_fallback_reports_the_closest_actual_lines() {
+        let root = temp_workspace("edit-closest");
+        let path = root.join("values.rs");
+        let content = "let alpha = 1;\nlet beta = 2;\nlet gamma = 3;\n";
+        let old_text = "let alpha = 99;\nlet beta = 99;";
+        let error = apply_edit(&path, content, old_text, "let alpha = 0;", false)
+            .expect_err("the edited text is not present");
+        assert!(error.contains("no whitespace-normalized block matched"), "{error}");
+        assert!(error.contains("lines 1-2"), "{error}");
+        assert!(error.contains("let alpha = 1;"), "{error}");
+        assert!(error.contains("let beta = 2;"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edit_uses_exact_replacement_before_the_fallback() {
+        let root = temp_workspace("edit-exact");
+        let path = root.join("exact.txt");
+        let content = "before\r\nafter\r\n";
+        let next = apply_edit(&path, content, "before", "changed", false)
+            .expect("exact replacement should apply");
+        assert_eq!(next, "changed\r\nafter\r\n");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6252,6 +7722,268 @@ mod tests {
     }
 
     #[test]
+    fn head_tail_truncation_keeps_both_ends_and_reports_the_cut() {
+        let head = "src/main.rs:10: error: expected one of `,` or `}`\n";
+        let tail = "error: aborting due to 1 previous error\n";
+        let middle = (0..200)
+            .map(|index| format!("note: candidate {index}\n"))
+            .collect::<String>();
+        let text = format!("{head}{middle}{tail}");
+        let truncated = truncate_head_tail(&text, 400);
+        assert!(truncated.starts_with(head));
+        assert!(truncated.ends_with(tail));
+        assert!(truncated.contains("lines and"));
+        assert!(truncated.contains("characters omitted"));
+        assert!(truncated.chars().count() <= 400);
+        // The marker reports the real omitted span; the middle is gone.
+        assert!(!truncated.contains("note: candidate 100"));
+    }
+
+    #[test]
+    fn head_tail_truncation_never_splits_multi_byte_characters() {
+        // rustc diagnostics and box-drawing output are full of multi-byte
+        // glyphs; every cut must land on a char boundary.
+        let text = format!(
+            "⚠️ warning: unused import\n├──────┐\n{}{}└──────┘\n",
+            "é".repeat(300),
+            "λ".repeat(300)
+        );
+        for budget in [0, 1, 2, 3, 7, 31, 64, 128, 256, 512] {
+            let out = truncate_head_tail(&text, budget);
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+            if budget >= 128 {
+                assert!(
+                    out.chars().count() <= budget,
+                    "budget {budget} produced {} characters",
+                    out.chars().count()
+                );
+            }
+        }
+        let box_text = "┌─────┐\n│ ⚠️  │\n└─────┘\n".repeat(100);
+        let out = truncate_head_tail(&box_text, 96);
+        assert!(out.chars().count() <= 96);
+        assert!(out.contains("omitted"));
+    }
+
+    #[test]
+    fn head_tail_truncation_reserves_thirty_percent_for_the_head() {
+        let text = "#".repeat(1_000);
+        let out = truncate_head_tail(&text, 200);
+        let kept = out.chars().filter(|character| *character == '#').count();
+        // 200 - 64 reserved for the marker, split 30% head and 70% tail.
+        assert_eq!(kept, 136);
+        assert!(out.starts_with("###"));
+        assert!(out.ends_with("###"));
+        assert!(out.contains("864 characters omitted"));
+    }
+
+    #[test]
+    fn tool_output_truncation_caps_lines_as_well_as_characters() {
+        let text = (0..1_000)
+            .map(|index| index.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (output, truncated) = truncate_tool_output(&text);
+        assert!(truncated);
+        assert!(output.chars().count() <= MAX_TOOL_OUTPUT_CHARS);
+        assert!(output.lines().count() <= MAX_TOOL_OUTPUT_LINES);
+        assert!(output.starts_with("0\n1\n2"));
+        assert!(output.contains("characters omitted"));
+        assert!(output.ends_with("999"));
+    }
+
+    #[test]
+    fn pinned_state_block_caps_recent_tool_outcomes() {
+        let long = "x".repeat(5_000);
+        let recent = vec![
+            RecentToolCall {
+                tool: "read_file".into(),
+                ok: true,
+                output: long.clone(),
+            },
+            RecentToolCall {
+                tool: "run_command".into(),
+                ok: false,
+                output: format!("error: {long}"),
+            },
+        ];
+        let block = pinned_state_block(
+            "Fix the failing build",
+            &["Read the parser".into(), "Patch the tokenizer".into()],
+            &["src/parser.rs".into()],
+            &recent,
+            4_000,
+        );
+        assert!(block.starts_with("[PINNED WORKSPACE STATE]"));
+        assert!(block.ends_with("[END PINNED WORKSPACE STATE]"));
+        assert!(block.contains("Fix the failing build"));
+        assert!(block.contains("Patch the tokenizer"));
+        assert!(block.contains("src/parser.rs"));
+        assert!(block.contains("read_file -> ok"));
+        assert!(block.contains("run_command -> failed"));
+        assert!(block.contains("characters omitted"));
+        // Each outcome is capped near 600 characters, so a string of large
+        // reads cannot re-bloat a small context window.
+        let outcomes = block
+            .split("Recent tools (oldest first):")
+            .nth(1)
+            .expect("pinned block has a recent-tools section");
+        assert!(outcomes.chars().count() < 1_500);
+    }
+
+    #[test]
+    fn shell_capture_keeps_both_ends_beyond_the_byte_cap() {
+        let mut capture = CaptureBuffer::new(256);
+        capture.push(b"Compiling janas-studio v0.2.0\n");
+        for _ in 0..1_000 {
+            capture.push(b"warning: a very noisy middle line\n");
+        }
+        capture.push(b"error: final summary: could not compile\n");
+        let text = capture.finish();
+        assert!(text.starts_with("Compiling janas-studio"));
+        assert!(text.ends_with("error: final summary: could not compile\n"));
+        assert!(text.contains("bytes of command output omitted"));
+        assert!(
+            text.len() <= 256 + 96,
+            "capture kept {} bytes",
+            text.len()
+        );
+    }
+
+    #[test]
+    fn drain_capped_keeps_the_final_compiler_summary() {
+        let body = format!(
+            "Compiling janas-studio\n{}error: aborting due to 3 previous errors\n",
+            "warning: noisy middle line\n".repeat(50_000)
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let captured = runtime
+            .block_on(drain_capped(body.as_bytes(), 4_096))
+            .expect("capture should read");
+        assert!(captured.starts_with("Compiling janas-studio"));
+        assert!(captured.ends_with("error: aborting due to 3 previous errors\n"));
+        assert!(captured.contains("bytes of command output omitted"));
+        assert!(
+            captured.len() <= 4_096 + 96,
+            "capture kept {} bytes",
+            captured.len()
+        );
+    }
+
+    #[test]
+    fn pinned_state_block_stays_within_its_window_budget() {
+        let goal = "Investigate the failing release build. ".repeat(100);
+        let plan: Vec<String> = (0..50)
+            .map(|index| format!("step {index}: check the linker"))
+            .collect();
+        let files: Vec<String> = (0..80)
+            .map(|index| format!("src/module_{index}.rs"))
+            .collect();
+        let long = "x".repeat(20_000);
+        let recent = vec![
+            RecentToolCall {
+                tool: "read_file".into(),
+                ok: true,
+                output: long.clone(),
+            },
+            RecentToolCall {
+                tool: "run_command".into(),
+                ok: false,
+                output: long,
+            },
+        ];
+        let budget = pinned_state_char_budget(2_048);
+        let block = pinned_state_block(&goal, &plan, &files, &recent, budget);
+        assert!(
+            block.chars().count() <= budget,
+            "pinned block is {} characters, budget is {budget}",
+            block.chars().count()
+        );
+        assert!(block.starts_with("[PINNED WORKSPACE STATE]"));
+        assert!(block.ends_with("[END PINNED WORKSPACE STATE]"));
+        assert!(block.contains("characters omitted"));
+        // Every section gets its own slice, so a small window still shows the
+        // checklist, the file list and both recent tool labels.
+        assert!(block.contains("checklist items omitted"));
+        assert!(block.contains("more changed files omitted"));
+        assert!(block.contains("read_file -> ok"));
+        assert!(block.contains("run_command -> failed"));
+        // A small window must not spend more on the snapshot than on the
+        // summary it accompanies, and a huge window still gets a readable cap.
+        assert!(pinned_state_char_budget(2_048) < pinned_state_char_budget(16_384));
+        assert!(pinned_state_char_budget(131_072) <= PINNED_STATE_MAX_CHARS);
+    }
+
+    #[test]
+    fn repeated_compaction_refreshes_one_pinned_block() {
+        let mut messages = vec![
+            json!({"role":"system","content":"system"}),
+            json!({"role":"user","content":"the goal"}),
+            json!({"role":"assistant","content":"step 0"}),
+            json!({"role":"tool","content":"observation 0"}),
+        ];
+        for index in 0..6 {
+            messages.push(json!({"role":"assistant","content":format!("tail {index}")}));
+        }
+        let first = pinned_state_block(
+            "the goal",
+            &["first".to_string()],
+            &["src/one.rs".to_string()],
+            &[],
+            4_000,
+        );
+        let base = "system";
+        let mut state = CompactionState::default();
+        state.pinned = first;
+        state.memory = "first summary".into();
+        let original_len = messages.len();
+        install_compaction_state(&mut messages, base, &state);
+        assert_eq!(messages.len(), original_len, "compaction must not add a message");
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.get("role").and_then(Value::as_str)
+                    == Some("system"))
+                .count(),
+            1,
+            "strict chat templates only accept one leading system message"
+        );
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.starts_with("system"));
+        assert_eq!(system.matches("[PINNED WORKSPACE STATE]").count(), 1);
+        assert_eq!(system.matches("<agent_memory>").count(), 1);
+        assert!(system.contains("src/one.rs"));
+        assert!(system.contains("first summary"));
+
+        // A second compaction in the same run must refresh those sections in
+        // place instead of stacking another copy beside them.
+        let second = pinned_state_block(
+            "the goal",
+            &["first".to_string(), "second".to_string()],
+            &["src/one.rs".to_string(), "src/two.rs".to_string()],
+            &[],
+            4_000,
+        );
+        state.pinned = second;
+        state.memory = "second summary".into();
+        install_compaction_state(&mut messages, base, &state);
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.starts_with("system"));
+        assert_eq!(system.matches("[PINNED WORKSPACE STATE]").count(), 1);
+        assert_eq!(system.matches("<agent_memory>").count(), 1);
+        assert!(system.contains("src/two.rs"));
+        assert!(system.contains("second"));
+        assert!(system.contains("second summary"));
+        assert!(!system.contains("first summary"));
+        // The preserved tail is untouched by both compaction cycles.
+        assert_eq!(messages.last().unwrap()["content"], "tail 5");
+    }
+
+    #[test]
     fn pinned_history_survives_the_preflight_trim() {
         let mut messages = vec![
             json!({"role":"system","content":"system"}),
@@ -6297,6 +8029,7 @@ mod tests {
         // A read prefix must not hide a mutation verb.
         assert_eq!(mcp_risk("mcp_1_get_or_create_issue"), Risk::Mutating);
         assert_eq!(mcp_risk("mcp_1_list_and_close_prs"), Risk::Mutating);
+        assert_eq!(classify_risk("explore_codebase", None), Risk::ReadOnly);
     }
 
     #[test]
@@ -6309,6 +8042,7 @@ mod tests {
             .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
             .collect();
         assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"explore_codebase"));
         assert!(names.contains(&"run_command"));
         assert!(!names.contains(&"web_search"));
         let with_web = workspace_tools(true, true, false);
@@ -6324,10 +8058,36 @@ mod tests {
     }
 
     #[test]
+    fn subagent_tools_are_read_only_and_prompt_mode_lists_them() {
+        let tools = subagent_tools(false);
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"list_directory"));
+        assert!(names.contains(&"search_files"));
+        assert!(!names.contains(&"write_file"));
+        assert!(!names.contains(&"edit_file"));
+        assert!(!names.contains(&"run_command"));
+        assert!(!names.contains(&"explore_codebase"));
+        assert!(!names.contains(&"search_knowledge_base"));
+        assert!(!subagent_tool_allowed("write_file", false));
+        assert!(!subagent_tool_allowed("search_knowledge_base", false));
+        assert!(subagent_tool_allowed("search_knowledge_base", true));
+
+        let prompt = subagent_system_prompt(true, &tools, 16_384);
+        assert!(prompt.contains("read_file"), "{prompt}");
+        assert!(prompt.contains("Return ONLY"), "{prompt}");
+        assert!(!prompt.contains("write_file"), "{prompt}");
+    }
+
+    #[test]
     fn prompt_mode_system_prompt_lists_tools() {
         let tools = workspace_tools(true, false, false);
         let prompt = system_prompt_for_mode("base", &tools, true, 16_384);
         assert!(prompt.contains("read_file"));
+        assert!(prompt.contains("explore_codebase"));
         assert!(prompt.contains("\"tool\""));
     }
 
