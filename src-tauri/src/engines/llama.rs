@@ -22,8 +22,8 @@ use crate::{
 
 use super::{
     advertises, apply_library_path, combine_warnings, managed_bin_dir, managed_binary_path,
-    pid_alive, probe_spawn_error, process_counters, run_cli_probe, signal_group,
-    spawn_log_reader, wait_for_exit, write_pidfile, EngineKind, EngineLaunch,
+    pid_alive, probe_spawn_error, process_counters, reports_gpu_device, run_cli_probe,
+    signal_group, spawn_log_reader, wait_for_exit, write_pidfile, EngineKind, EngineLaunch,
     EngineProbe, EngineRunner, EngineSupervisor, EngineTelemetry, FallbackStep, ProbeOutput,
 };
 
@@ -48,6 +48,8 @@ pub struct HelpCapabilities {
     pub model_flag: Option<&'static str>,
     pub ctx_flag: Option<&'static str>,
     pub ngl_flag: Option<&'static str>,
+    /// The ngl flag accepts `auto`, so the build can fit the offload itself.
+    pub ngl_auto: bool,
     pub flash: FlashSyntax,
     pub kv_cache: bool,
     pub metrics: bool,
@@ -74,6 +76,29 @@ pub struct HelpCapabilities {
 /// Token matching avoids the classic `-c` inside `--cache-type-k` mistake.
 fn first_flag(help: &str, flags: &[&'static str]) -> Option<&'static str> {
     flags.iter().copied().find(|flag| advertises(help, flag))
+}
+
+/// The help text that belongs to one flag: from its first mention up to the
+/// next top-level option line. Wrapped descriptions (llama.cpp keeps them well
+/// under 80 columns) stay intact, while a later option's "auto" cannot leak in.
+fn flag_block(help: &str, flag: &str) -> String {
+    let Some(anchor) = help.find(flag) else {
+        return String::new();
+    };
+    let mut block = String::new();
+    for (index, line) in help[anchor..].lines().enumerate() {
+        // Every new option line starts a different flag block, whether the
+        // help indents option lines or not. Continuation text never does.
+        if index > 0 && line.trim_start().starts_with('-') {
+            break;
+        }
+        block.push_str(line);
+        block.push('\n');
+        if block.len() >= 400 {
+            break;
+        }
+    }
+    block
 }
 
 /// Decode a `--help` snapshot. A build that printed no help text gets the
@@ -117,10 +142,20 @@ pub fn help_capabilities(help: &str, build: Option<u64>) -> HelpCapabilities {
         FlashSyntax::None
     };
 
+    let ngl_flag = first_flag(help, &["--n-gpu-layers", "--gpu-layers", "-ngl"]);
+    // b7410 and newer take `auto` (and make it the default) and fit the model
+    // to the free device memory. An explicit number disables that fit, which
+    // is why the adapter only sends one when the user asked for a number.
+    let ngl_auto = ngl_flag
+        .map(|flag| flag_block(help, flag))
+        .map(|block| block.to_ascii_lowercase().contains("auto"))
+        .unwrap_or(false);
+
     HelpCapabilities {
         model_flag: first_flag(help, &["--model", "-m"]),
         ctx_flag: first_flag(help, &["--ctx-size", "-c", "--ctx"]),
-        ngl_flag: first_flag(help, &["--n-gpu-layers", "--gpu-layers", "-ngl"]),
+        ngl_flag,
+        ngl_auto,
         flash,
         kv_cache: advertises(help, "--cache-type-k") && advertises(help, "--cache-type-v"),
         metrics: advertises(help, "--metrics"),
@@ -152,6 +187,9 @@ pub struct LlamaLayout {
     pub model_flag: &'static str,
     pub ctx_flag: Option<&'static str>,
     pub ngl_flag: Option<&'static str>,
+    /// This build accepts `--n-gpu-layers auto` and can fit the offload to the
+    /// free device memory itself.
+    pub ngl_auto: bool,
     pub flash: FlashSyntax,
     pub kv_cache: bool,
     pub metrics: bool,
@@ -267,23 +305,32 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
         let path = Self::binary_path(app)?;
         let bin = managed_bin_dir(app)?;
         let (output, layout, mut probe) = self.probe_full(app, settings).await?;
-        let (mut args, mut build_warnings) = build_args(settings, &layout)?;
-        if let Some(warning) = guard_cpu_only_target(&mut args, settings, &output) {
+        // Auto offload is resolved against this launch's own probe, so a
+        // CPU-only build, a missing GPU device and an extra-argument override
+        // each keep their meaning. The clone never reaches the settings store:
+        // the stored value stays Auto for the next model.
+        let mut effective = settings.clone();
+        let offload_note = resolve_offload(&mut effective, &layout, &output);
+        let (mut args, mut build_warnings) = build_args(&effective, &layout)?;
+        if let Some(note) = offload_note {
+            build_warnings.push(note);
+        }
+        if let Some(warning) = guard_cpu_only_target(&mut args, &effective, &output) {
             build_warnings.push(warning);
         }
         // A known-broken Vulkan KV-cache combination skips straight to the
         // safe rung: spending a crash cycle to rediscover what the model
         // metadata already says would only slow the launch down.
         let mut pinned_to_cpu = false;
-        if let Some(warning) = guard_vulkan_swa_kv_cache(&mut args, settings, &output) {
+        if let Some(warning) = guard_vulkan_swa_kv_cache(&mut args, &effective, &output) {
             pinned_to_cpu = pins_cpu(&args);
             build_warnings.push(warning);
         }
-        apply_launch_step(&mut args, settings, &layout);
+        apply_launch_step(&mut args, &effective, &layout);
         let fallbacks = if pinned_to_cpu {
             Vec::new()
         } else {
-            fallback_steps(settings, &output)
+            fallback_steps(&effective, &output)
         };
         let context_window = if layout.ctx_flag.is_some() {
             settings.llama_ctx_size.clamp(512, 1_048_576)
@@ -460,15 +507,87 @@ fn sets_extra_flag(raw: &str, flags: &[&str]) -> bool {
         })
 }
 
-/// True when `--list-devices` names an accelerator that automatic fitting
-/// could pick. A build that lists no device can only run on the CPU.
-fn reports_gpu_device(devices: &str) -> bool {
-    devices.lines().any(|line| {
-        let line = line.to_ascii_lowercase();
-        ["vulkan", "cuda", "rocm", "metal", "mtl", "sycl", "opencl", "gpu"]
-            .iter()
-            .any(|backend| line.contains(backend))
-    })
+/// How one launch decides its GPU offload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OffloadPlan {
+    /// The setting names a layer count, including 0 for CPU-only.
+    Explicit,
+    /// `Extra llama arguments` choose the layer count; the adapter stays out.
+    ExtraArgs,
+    /// The probed build fits the offload to the free device memory itself.
+    BuildAutoFit,
+    /// An older build: pin the layer count this machine can hold.
+    Estimated,
+    /// No accelerator device was reported, so the CPU is the only target.
+    CpuOnly,
+}
+
+fn offload_plan(layers: i32, extra_args: &str, ngl_auto: bool, gpu_present: bool) -> OffloadPlan {
+    if layers >= 0 {
+        return OffloadPlan::Explicit;
+    }
+    if sets_extra_flag(extra_args, &["-ngl", "--gpu-layers", "--n-gpu-layers"]) {
+        return OffloadPlan::ExtraArgs;
+    }
+    if !gpu_present {
+        return OffloadPlan::CpuOnly;
+    }
+    if ngl_auto {
+        OffloadPlan::BuildAutoFit
+    } else {
+        OffloadPlan::Estimated
+    }
+}
+
+/// The layer count an older build can hold at the configured context, using
+/// the model's real block count and this machine's VRAM. Returns
+/// `(recommended layers, model layers)`.
+fn estimated_offload(settings: &AppSettings) -> (u32, u32) {
+    let path = settings::expand_home(settings.llama_model_path.trim());
+    let file_size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    let block_count = crate::gguf::layer_count(&path.to_string_lossy());
+    let profile = crate::fit::hardware_profile();
+    let estimate = crate::fit::estimate_model_fit(
+        file_size,
+        block_count,
+        settings.llama_ctx_size,
+        &profile,
+    );
+    let layers = estimate.block_count.or(block_count).unwrap_or(32);
+    (estimate.recommended_gpu_layers, layers)
+}
+
+/// Turn the Auto setting into the request this launch will actually send. An
+/// explicit layer count (including 0) and `Extra llama arguments` are left
+/// untouched, so the setting keeps meaning what the user chose.
+fn resolve_offload(
+    settings: &mut AppSettings,
+    layout: &LlamaLayout,
+    output: &ProbeOutput,
+) -> Option<String> {
+    let plan = offload_plan(
+        settings.llama_gpu_layers,
+        &settings.llama_extra_args,
+        layout.ngl_auto,
+        reports_gpu_device(&output.devices),
+    );
+    match plan {
+        OffloadPlan::Explicit | OffloadPlan::ExtraArgs => None,
+        OffloadPlan::CpuOnly => {
+            settings.llama_gpu_layers = 0;
+            None
+        }
+        // The expected default: the build fits itself and the Engine panel
+        // already says "Auto GPU layers", so this is not a warning.
+        OffloadPlan::BuildAutoFit => None,
+        OffloadPlan::Estimated => {
+            let (recommended, layers) = estimated_offload(settings);
+            settings.llama_gpu_layers = recommended as i32;
+            Some(format!(
+                "GPU offload: Auto → {recommended} of {layers} layers, the most this build's VRAM estimate can hold at this context. Set a fixed layer count or update llama.cpp for its own `--fit` pass."
+            ))
+        }
+    }
 }
 
 /// llama.cpp b12728's automatic device fitting can put the KV cache of a
@@ -482,7 +601,9 @@ fn guard_cpu_only_target(
     settings: &AppSettings,
     output: &ProbeOutput,
 ) -> Option<String> {
-    if settings.llama_gpu_layers > 0
+    // Auto (-1) still asks for GPU offload; an explicit 0 — in the setting or
+    // in Extra llama arguments — is CPU-only.
+    if !(settings.llama_gpu_layers == 0 || extra_args_pin_cpu(&settings.llama_extra_args))
         || !reports_gpu_device(&output.devices)
         || !advertises(&output.help_text, "--device")
         || sets_extra_flag(&settings.llama_extra_args, &["-dev", "--device"])
@@ -528,8 +649,9 @@ fn guard_vulkan_swa_kv_cache(
     if !advertises_flag || !super::reports_vulkan(&output.devices) {
         return None;
     }
-    // With no offloaded layers the cache never reaches a GPU buffer.
-    if settings.llama_gpu_layers <= 0 {
+    // With no offloaded layers the cache never reaches a GPU buffer. Auto may
+    // still offload, so it must go through the same guard as a pinned count.
+    if settings.llama_gpu_layers == 0 {
         return None;
     }
     // The limit comes from `compat.json` when it is reachable, so a build that
@@ -575,6 +697,27 @@ fn guard_vulkan_swa_kv_cache(
     })
 }
 
+/// True when Extra llama arguments ask for zero GPU layers. `build_args`
+/// leaves the flag to the user, so the CPU guard has to read it here.
+fn extra_args_pin_cpu(raw: &str) -> bool {
+    let Ok(arguments) = shell_words::split(raw) else {
+        return false;
+    };
+    arguments.windows(2).any(|pair| {
+        matches!(pair[0].as_str(), "-ngl" | "--gpu-layers" | "--n-gpu-layers")
+            && pair[1].trim() == "0"
+    }) || arguments.iter().any(|argument| {
+        ["-ngl=", "--gpu-layers=", "--n-gpu-layers="]
+            .iter()
+            .any(|prefix| {
+                argument
+                    .strip_prefix(prefix)
+                    .map(|value| value.trim() == "0")
+                    .unwrap_or(false)
+            })
+    })
+}
+
 /// True when the argument list already pins the launch to the CPU.
 fn pins_cpu(args: &[String]) -> bool {
     args.windows(2)
@@ -596,7 +739,9 @@ fn fallback_steps(settings: &AppSettings, output: &ProbeOutput) -> Vec<FallbackS
     if step == "cpu" {
         return Vec::new();
     }
-    if settings.llama_gpu_layers <= 0 || !reports_gpu_device(&output.devices) {
+    // A negative value is Auto: the launch still targets the GPU, so it keeps
+    // the same fallback ladder as a pinned layer count.
+    if settings.llama_gpu_layers == 0 || !reports_gpu_device(&output.devices) {
         return Vec::new();
     }
     if sets_extra_flag(
@@ -709,6 +854,7 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
                 model_flag: "--model",
                 ctx_flag: Some("-c"),
                 ngl_flag: Some("-ngl"),
+                ngl_auto: false,
                 flash: FlashSyntax::None,
                 kv_cache: false,
                 metrics: false,
@@ -747,6 +893,7 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
         );
     }
     let ngl_flag = caps.ngl_flag;
+    let ngl_auto = caps.ngl_auto;
     if ngl_flag.is_none() {
         warnings.push(
             "No GPU-layer flag was advertised; GPU offload is disabled for this build."
@@ -847,6 +994,7 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
             model_flag,
             ctx_flag,
             ngl_flag,
+            ngl_auto,
             flash,
             kv_cache,
             metrics,
@@ -990,10 +1138,29 @@ fn build_args(
         args.push(flag.into());
         args.push(ctx.to_string());
     }
+    // An explicit `--n-gpu-layers` opts out of llama.cpp's own `--fit` pass, so
+    // Auto must be sent as the literal `auto` on builds that accept it. Extra
+    // llama arguments that already choose the count are never duplicated.
+    let extra_sets_ngl = extra_has("-ngl")
+        || extra_has("--gpu-layers")
+        || extra_has("--n-gpu-layers");
     if let Some(flag) = layout.ngl_flag {
-        let layers = settings.llama_gpu_layers.clamp(0, 999);
-        args.push(flag.into());
-        args.push(layers.to_string());
+        if !extra_sets_ngl {
+            let layers = settings.llama_gpu_layers;
+            let value = if layers < 0 {
+                if layout.ngl_auto {
+                    "auto".to_string()
+                } else {
+                    // Older builds cannot fit by themselves; 999 is the
+                    // "every layer" sentinel the offload slider uses.
+                    "999".to_string()
+                }
+            } else {
+                layers.clamp(0, 999).to_string()
+            };
+            args.push(flag.into());
+            args.push(value);
+        }
     }
 
     let flash = settings::normalize_flash_attn(&settings.llama_flash_attn);
@@ -1517,6 +1684,36 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    fn test_layout(ngl_auto: bool) -> LlamaLayout {
+        LlamaLayout {
+            adapter: "test".into(),
+            model_flag: "--model",
+            ctx_flag: Some("--ctx-size"),
+            ngl_flag: Some("--n-gpu-layers"),
+            ngl_auto,
+            flash: FlashSyntax::Choice,
+            kv_cache: true,
+            metrics: true,
+            jinja: true,
+            top_k: true,
+            alias: true,
+            mmproj_flag: Some("--mmproj"),
+            moe_cache_cpu_share: false,
+            spec_type: false,
+            draft_model_flag: None,
+            draft_device_flag: None,
+            draft_ngl_flag: None,
+            draft_max_flag: None,
+            draft_min_flag: None,
+            draft_p_min_flag: None,
+        }
+    }
+
+    /// The wrapped `-ngl` block from a real b12236 `llama-server --help`.
+    fn b12236_help() -> &'static str {
+        "usage: llama-server [options]\n\n  -m, --model FILE\n  -c, --ctx-size N\n  -ngl,  --gpu-layers, --n-gpu-layers N   max. number of layers to store in VRAM, either an exact number,\n                                        'auto', or 'all' (default: auto)\n                                        (env: LLAMA_ARG_N_GPU_LAYERS)\n-sm,   --split-mode {none,layer,row,tensor}\n                                        how to split the model across multiple GPUs\n  -fa, --flash-attn [on|off|auto]\n  -nkvo, --no-kv-offload\n  -dev, --device DEVICE\n  --list-devices\n  --metrics\n"
+    }
+
     fn modern_help() -> &'static str {
         // Captured shape of a b12xxx `llama-server --help`.
         "usage: llama-server [options]\n\n  -m, --model FILE\n  -c, --ctx-size N\n  -ngl, --n-gpu-layers N\n  -fa, --flash-attn [on|off|auto]\n  -ctk, --cache-type-k TYPE\n  -ctv, --cache-type-v TYPE\n  -kvo, --kv-offload\n  -nkvo, --no-kv-offload\n  -dev, --device DEVICE\n  --list-devices\n  --spec-type TYPE\n  --spec-draft-model FILE\n  --spec-draft-device DEVICE\n  --spec-draft-ngl N\n  --draft-max N\n  --draft-min N\n  --draft-p-min P\n  --cpu-moe\n  --moe-cache-mib N\n  --moe-cache-cpu-share F\n  --metrics\n  --jinja\n  --top-k N\n  --alias STR\n  -mm, --mmproj FILE\n"
@@ -1583,6 +1780,9 @@ mod tests {
         assert_eq!(modern.device_flag, Some("--device"));
         assert!(modern.kv_offload_off);
         assert!(modern.list_devices);
+        // This snapshot predates `-ngl auto`, so a numeric fit is required.
+        assert!(!modern.ngl_auto);
+        assert!(!legacy.ngl_auto);
 
         // Missing help text still yields a launchable modern layout.
         let blank = help_capabilities("", Some(12_728));
@@ -1697,6 +1897,175 @@ mod tests {
     }
 
     #[test]
+    fn b12236_help_advertises_auto_offload() {
+        let caps = help_capabilities(b12236_help(), Some(12_236));
+        assert_eq!(caps.ngl_flag, Some("--n-gpu-layers"));
+        assert!(caps.ngl_auto, "the wrapped 'auto' continuation must be found");
+
+        // `-ngl` followed by a flag whose own description mentions auto must
+        // not borrow that word: the block ends at the next option line.
+        let old = "usage: llama-server [options]\n  -ngl, --n-gpu-layers N   max. number of layers to store in VRAM\n  -fa, --flash-attn [on|off|auto]\n";
+        assert!(!help_capabilities(old, Some(6_000)).ngl_auto);
+    }
+
+    #[test]
+    fn auto_offload_is_sent_as_auto_on_builds_that_fit_themselves() {
+        let path = std::env::temp_dir().join(format!(
+            "janas-llama-auto-{}.gguf",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"GGUF-test").expect("write test model");
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = path.to_string_lossy().to_string();
+        assert_eq!(settings.llama_gpu_layers, settings::AUTO_GPU_LAYERS);
+
+        let (args, warnings) = build_args(&settings, &test_layout(true)).expect("args");
+        let index = args
+            .iter()
+            .position(|argument| argument == "--n-gpu-layers")
+            .expect("offload flag");
+        assert_eq!(args[index + 1], "auto");
+        assert!(warnings.is_empty());
+
+        // An older build has no `auto`, so the adapter falls back to the
+        // every-layer sentinel instead of dropping the offload flag.
+        let (args, _) = build_args(&settings, &test_layout(false)).expect("args");
+        let index = args
+            .iter()
+            .position(|argument| argument == "--n-gpu-layers")
+            .expect("offload flag");
+        assert_eq!(args[index + 1], "999");
+
+        // An explicit CPU choice still wins.
+        settings.llama_gpu_layers = 0;
+        let (args, _) = build_args(&settings, &test_layout(true)).expect("args");
+        let index = args
+            .iter()
+            .position(|argument| argument == "--n-gpu-layers")
+            .expect("offload flag");
+        assert_eq!(args[index + 1], "0");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn extra_arguments_own_the_gpu_layer_count() {
+        let path = std::env::temp_dir().join(format!(
+            "janas-llama-extra-ngl-{}.gguf",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"GGUF-test").expect("write test model");
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = path.to_string_lossy().to_string();
+        settings.llama_extra_args = "--n-gpu-layers 17".into();
+
+        let (args, _) = build_args(&settings, &test_layout(true)).expect("args");
+        assert_eq!(
+            args.iter()
+                .filter(|argument| *argument == "--n-gpu-layers")
+                .count(),
+            1,
+            "the adapter must not add a second offload flag: {}",
+            args.join(" ")
+        );
+        assert_eq!(args.last().map(String::as_str), Some("17"));
+        let index = args
+            .iter()
+            .position(|argument| argument == "--n-gpu-layers")
+            .expect("offload flag");
+        assert_eq!(args[index + 1], "17");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn extra_arguments_that_pin_zero_layers_still_get_the_cpu_guard() {
+        assert!(extra_args_pin_cpu("-ngl 0"));
+        assert!(extra_args_pin_cpu("--n-gpu-layers=0"));
+        assert!(!extra_args_pin_cpu("-ngl 8"));
+        assert!(!extra_args_pin_cpu(""));
+
+        let output = vulkan_probe(12_728);
+        let mut settings = AppSettings::default();
+        settings.llama_extra_args = "-ngl 0".into();
+        let mut args = Vec::new();
+        let warning = guard_cpu_only_target(&mut args, &settings, &output)
+            .expect("a CPU-only launch on a Vulkan host needs the device pin");
+        assert!(warning.contains("--device none"));
+        assert_eq!(args, vec!["--device".to_string(), "none".to_string()]);
+    }
+
+    #[test]
+    fn auto_offload_plan_covers_every_host_and_override() {
+        assert_eq!(
+            offload_plan(24, "", true, true),
+            OffloadPlan::Explicit
+        );
+        assert_eq!(offload_plan(0, "", true, true), OffloadPlan::Explicit);
+        assert_eq!(
+            offload_plan(-1, "", true, true),
+            OffloadPlan::BuildAutoFit
+        );
+        assert_eq!(
+            offload_plan(-1, "", false, true),
+            OffloadPlan::Estimated
+        );
+        assert_eq!(offload_plan(-1, "", true, false), OffloadPlan::CpuOnly);
+        for extra in ["-ngl 8", "--gpu-layers 8", "--n-gpu-layers=8"] {
+            assert_eq!(
+                offload_plan(-1, extra, true, true),
+                OffloadPlan::ExtraArgs,
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_keeps_the_build_fit_and_the_cpu_guards_agree() {
+        let output = ProbeOutput {
+            version_line: Some("version: 0.9.0-dev (build 12236)".into()),
+            build: Some(12_236),
+            help_text: b12236_help().into(),
+            devices: "Available devices:\n  CUDA0: NVIDIA GeForce RTX 4050 Laptop GPU (6141 MiB, 5226 MiB free)"
+                .into(),
+        };
+        let (layout, _) = layout_for(&output, &AppSettings::default());
+        let path = std::env::temp_dir().join(format!(
+            "janas-llama-auto-guard-{}.gguf",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, b"GGUF-test").expect("write test model");
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = path.to_string_lossy().to_string();
+        assert!(resolve_offload(&mut settings, &layout, &output).is_none());
+        assert_eq!(settings.llama_gpu_layers, settings::AUTO_GPU_LAYERS);
+
+        // The launch sends the literal auto, so the build can fit itself.
+        let (args, _) = build_args(&settings, &layout).expect("args");
+        let index = args
+            .iter()
+            .position(|argument| argument == "--n-gpu-layers")
+            .expect("offload flag");
+        assert_eq!(args[index + 1], "auto");
+
+        // Auto must not be mistaken for the explicit CPU-only pin.
+        let mut args = Vec::new();
+        assert!(guard_cpu_only_target(&mut args, &settings, &output).is_none());
+        assert!(args.is_empty());
+        assert_eq!(
+            fallback_steps(&settings, &output),
+            vec![FallbackStep::HostKv, FallbackStep::Cpu]
+        );
+
+        // A host without an accelerator resolves to a plain CPU launch.
+        let mut cpu_output = output.clone();
+        cpu_output.devices = "Available devices:\n  (none)".into();
+        let mut cpu_settings = AppSettings::default();
+        assert!(resolve_offload(&mut cpu_settings, &layout, &cpu_output).is_none());
+        assert_eq!(cpu_settings.llama_gpu_layers, 0);
+        assert!(fallback_steps(&cpu_settings, &cpu_output).is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn parses_build_from_version_line() {
         assert_eq!(
             crate::engines::parse_build("version: 6640 (b4f4d4e4c)"),
@@ -1748,6 +2117,7 @@ mod tests {
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
             ngl_flag: Some("--n-gpu-layers"),
+            ngl_auto: false,
             flash: FlashSyntax::Choice,
             kv_cache: true,
             metrics: true,
@@ -1789,6 +2159,7 @@ mod tests {
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
             ngl_flag: Some("--n-gpu-layers"),
+            ngl_auto: false,
             flash: FlashSyntax::Choice,
             kv_cache: true,
             metrics: true,
@@ -1836,6 +2207,7 @@ mod tests {
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
             ngl_flag: Some("--n-gpu-layers"),
+            ngl_auto: false,
             flash: FlashSyntax::Choice,
             kv_cache: true,
             metrics: true,
@@ -1877,6 +2249,7 @@ mod tests {
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
             ngl_flag: Some("--n-gpu-layers"),
+            ngl_auto: false,
             flash: FlashSyntax::Choice,
             kv_cache: true,
             metrics: true,
@@ -1965,6 +2338,7 @@ mod tests {
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
             ngl_flag: Some("--n-gpu-layers"),
+            ngl_auto: false,
             flash: FlashSyntax::Choice,
             kv_cache: true,
             metrics: true,
@@ -2009,6 +2383,7 @@ mod tests {
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
             ngl_flag: Some("--n-gpu-layers"),
+            ngl_auto: false,
             flash: FlashSyntax::Choice,
             kv_cache: true,
             metrics: true,
@@ -2053,6 +2428,7 @@ mod tests {
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
             ngl_flag: Some("--n-gpu-layers"),
+            ngl_auto: false,
             flash: FlashSyntax::Choice,
             kv_cache: true,
             metrics: true,

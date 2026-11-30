@@ -36,7 +36,7 @@ export function samplingForRequest(preferences: EnginePreferences) {
 export function llamaRuntimePreview(settings: AppSettings): string[] {
   const args = [
     "--n-gpu-layers",
-    String(settings.llama_gpu_layers),
+    settings.llama_gpu_layers < 0 ? "auto" : String(settings.llama_gpu_layers),
     "--ctx-size",
     String(settings.llama_ctx_size),
     "--cache-type-k",

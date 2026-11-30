@@ -47,7 +47,8 @@ use crate::{
 
 use crate::engines::{
     binary::{self, BinaryManager},
-    managed_bin_dir, managed_binary_path, run_cli_probe, EngineKind, EngineSupervisor,
+    managed_bin_dir, managed_binary_path, reports_gpu_device, run_cli_probe, EngineKind,
+    EngineSupervisor,
 };
 
 pub const SETUP_STATUS_EVENT: &str = "setup://status";
@@ -344,6 +345,42 @@ fn llama_update_channel(app: &AppHandle) -> String {
         .unwrap_or_else(|| "baseline".into())
 }
 
+/// A GPU archive whose install failed its startup check. Setup remembers it so
+/// a driver-only host does not download the same unusable build on every
+/// launch; a new release or an explicit retry tries again.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+struct GpuFallbackMarker {
+    asset: String,
+    at_ms: u64,
+}
+
+fn gpu_fallback_path(bin: &Path) -> PathBuf {
+    bin.join(".runtime").join("llama-gpu-fallback.json")
+}
+
+fn read_gpu_fallback(bin: &Path) -> Option<GpuFallbackMarker> {
+    let raw = fs::read_to_string(gpu_fallback_path(bin)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_gpu_fallback(bin: &Path, asset: &str) {
+    let path = gpu_fallback_path(bin);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let marker = GpuFallbackMarker {
+        asset: asset.to_string(),
+        at_ms: now_ms(),
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&marker) {
+        let _ = fs::write(path, json);
+    }
+}
+
+fn clear_gpu_fallback(bin: &Path) {
+    let _ = fs::remove_file(gpu_fallback_path(bin));
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn provision_llama(
     app: &AppHandle,
@@ -382,8 +419,51 @@ async fn provision_llama(
             }
         }
     }
-    if existing && !force {
+
+    // A GPU host can be running a working CPU-only build. That passes every
+    // health check, so the "already installed" shortcut would keep every token
+    // on the CPU forever. Replace it with the accelerator build once; a GPU
+    // archive that already failed is remembered so setup does not download the
+    // same unusable build on every launch.
+    let wants_gpu = profile.preferred_backend != "cpu";
+    let gpu_candidate = resolution
+        .as_ref()
+        .ok()
+        .and_then(|value| value.candidates.iter().find(|candidate| candidate.backend != "cpu"));
+    let installed_has_gpu = existing_probe
+        .as_ref()
+        .map(|probe| reports_gpu_device(&probe.devices))
+        .unwrap_or(false);
+    let gpu_failure = read_gpu_fallback(&bin);
+    let suppressed = gpu_candidate
+        .zip(gpu_failure.as_ref())
+        .map(|(candidate, marker)| marker.asset == candidate.asset.name)
+        .unwrap_or(false);
+    let gpu_reinstall = existing
+        && !force
+        && wants_gpu
+        && !installed_has_gpu
+        && gpu_candidate.is_some()
+        && !suppressed;
+    if gpu_reinstall {
+        if let Some(candidate) = gpu_candidate {
+            warnings.push(format!(
+                "The installed llama-server reports no {} device, so it can only run on the CPU. Installing the {} build from {}.",
+                profile.preferred_backend, candidate.backend, candidate.asset.name
+            ));
+        }
+    }
+
+    if existing && !force && !gpu_reinstall {
         if let Some(probe) = existing_probe {
+            if suppressed {
+                if let Some(candidate) = gpu_candidate {
+                    warnings.push(format!(
+                        "The {} build ({}) installed on an earlier attempt but reported no {} device, so the installed binary was kept. Run setup again to retry it.",
+                        candidate.backend, candidate.asset.name, profile.preferred_backend
+                    ));
+                }
+            }
             let message = match &resolution {
                 Ok(resolution) => format!(
                     "Already installed. Latest usable release is {} ({}); this binary was left unchanged.",
@@ -443,6 +523,50 @@ async fn provision_llama(
     let candidates = resolution.candidates.clone();
     let mut last_error = String::new();
     for (index, candidate) in candidates.iter().enumerate() {
+        // A GPU build that already failed is skipped without another download.
+        if candidate.backend != "cpu" && !force {
+            if let Some(marker) = read_gpu_fallback(&bin) {
+                if marker.asset == candidate.asset.name {
+                    warnings.push(format!(
+                        "Skipped the {} build ({}): it failed its startup check on an earlier attempt. Run setup again to retry it.",
+                        candidate.backend, candidate.asset.name
+                    ));
+                    continue;
+                }
+            }
+        }
+        // llama.cpp publishes the CUDA user-space libraries as a second
+        // archive. Install them first: the binary's startup check runs
+        // `--version`, which cannot load without libcudart.
+        let mut runtime_note = None;
+        if let Some(runtime) = &candidate.runtime {
+            if let Err(err) = supervisor.ensure_inactive(EngineKind::Llama).await {
+                warnings.push(format!(
+                    "Could not stop the engine before installing the CUDA runtime from {}: {err}",
+                    runtime.name
+                ));
+            } else {
+                match binary::install_runtime_libraries_from_url(
+                    app,
+                    &manager,
+                    EngineKind::Llama,
+                    runtime.browser_download_url.clone(),
+                )
+                .await
+                {
+                    Ok(count) => {
+                        runtime_note = Some(format!(
+                            "Installed {count} CUDA runtime libraries from {}.",
+                            runtime.name
+                        ));
+                    }
+                    Err(err) => warnings.push(format!(
+                        "Could not install the CUDA runtime libraries from {}: {err}. The CUDA build may be rejected by its startup check.",
+                        runtime.name
+                    )),
+                }
+            }
+        }
         let result = binary::install_engine_from_url(
             app,
             &manager,
@@ -453,7 +577,28 @@ async fn provision_llama(
         .await;
         match result {
             Ok(installed) => {
-                let message = if existing {
+                if candidate.backend != "cpu" {
+                    // The install probe only proves the binary starts; a CUDA
+                    // build without its runtime still answers `--version` and
+                    // then reports no device. Ask the new binary which devices
+                    // it can really use so a broken runtime is remembered
+                    // instead of downloaded again on every launch.
+                    let usable = run_cli_probe(Path::new(&installed.installed_path), Some(&bin))
+                        .await
+                        .ok()
+                        .map(|probe| reports_gpu_device(&probe.devices))
+                        .unwrap_or(false);
+                    if usable {
+                        clear_gpu_fallback(&bin);
+                    } else {
+                        write_gpu_fallback(&bin, &candidate.asset.name);
+                        warnings.push(format!(
+                            "The {} build installed but reports no {} device in `--list-devices`; its runtime libraries are missing from the managed bin folder. llama.cpp will run this model on the CPU until that is fixed.",
+                            candidate.backend, profile.preferred_backend
+                        ));
+                    }
+                }
+                let mut message = if existing {
                     format!(
                         "Updated from {} ({}). Previous binary kept as {}.",
                         choice.tag,
@@ -466,6 +611,10 @@ async fn provision_llama(
                         choice.tag, candidate.asset.name
                     )
                 };
+                if let Some(note) = runtime_note {
+                    message.push(' ');
+                    message.push_str(&note);
+                }
                 return (
                     ProvisionedBinary {
                         name: "llama-server".into(),
@@ -480,6 +629,9 @@ async fn provision_llama(
             }
             Err(err) => {
                 last_error = err.to_string();
+                if candidate.backend != "cpu" {
+                    write_gpu_fallback(&bin, &candidate.asset.name);
+                }
                 if index + 1 < candidates.len() {
                     warnings.push(format!(
                         "The {} llama.cpp build was rejected ({}); trying the CPU fallback.",
@@ -1417,6 +1569,12 @@ struct GhRelease {
 struct AssetCandidate {
     backend: String,
     asset: GhAsset,
+    /// The matching CUDA user-space runtime archive for a CUDA build. Upstream
+    /// publishes the CUDA libraries separately from the llama.cpp binaries, so
+    /// without this archive a CUDA build cannot start on a machine that only
+    /// has the NVIDIA driver — and setup would silently fall back to the CPU
+    /// build while the GPU sits idle.
+    runtime: Option<GhAsset>,
 }
 
 #[derive(Debug, Clone)]
@@ -1746,14 +1904,58 @@ fn select_llama_candidates(
     for backend in backends {
         if let Some(asset) = best_llama_asset(&release.assets, profile, &backend) {
             if seen.insert(asset.name.clone()) {
+                let runtime = cudart_asset(&release.assets, profile, &asset);
                 candidates.push(AssetCandidate {
                     backend: backend.clone(),
                     asset,
+                    runtime,
                 });
             }
         }
     }
     (!candidates.is_empty()).then_some(candidates)
+}
+
+/// The CUDA runtime archive that belongs with a chosen CUDA build. The version
+/// has to match exactly: a 12.8 build does not load CUDA 13 libraries.
+fn cudart_asset(
+    assets: &[GhAsset],
+    profile: &PlatformProfile,
+    main: &GhAsset,
+) -> Option<GhAsset> {
+    if asset_backend(&main.name) != "cuda" {
+        return None;
+    }
+    let wanted = cuda_asset_version(&main.name);
+    assets
+        .iter()
+        .find(|asset| {
+            is_cudart_asset(&asset.name, profile) && cuda_asset_version(&asset.name) == wanted
+        })
+        .cloned()
+}
+
+fn is_cudart_asset(name: &str, profile: &PlatformProfile) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !lower.starts_with("cudart-")
+        || !(lower.ends_with(".zip") || lower.ends_with(".tar.gz"))
+        || !lower.contains("cuda-")
+    {
+        return false;
+    }
+    let platform_ok = match profile.os.as_str() {
+        "linux" => lower.contains("ubuntu") || lower.contains("linux"),
+        "windows" => lower.contains("-win-"),
+        _ => false,
+    };
+    if !platform_ok {
+        return false;
+    }
+    match profile.arch.as_str() {
+        "x86_64" => lower.contains("-x64"),
+        "aarch64" => lower.contains("-arm64"),
+        _ => false,
+    }
 }
 
 fn backend_preferences(profile: &PlatformProfile) -> Vec<String> {
@@ -2064,6 +2266,63 @@ mod tests {
         assert_eq!(candidates[0].asset.name, "llama-b1-bin-ubuntu-cuda-12.8-x64.tar.gz");
         assert_eq!(candidates.last().unwrap().asset.name, "llama-b1-bin-ubuntu-x64.tar.gz");
         assert!(!candidates.iter().any(|candidate| candidate.asset.name.contains("cudart")));
+    }
+
+    #[test]
+    fn cuda_builds_pin_the_matching_cudart_runtime() {
+        let release = release(
+            "b1",
+            &[
+                "cudart-llama-b1-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                "cudart-llama-b1-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                "llama-b1-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                "llama-b1-bin-ubuntu-x64.tar.gz",
+            ],
+        );
+        let candidates =
+            select_llama_candidates(&release, &profile("linux", "x86_64", Some("cuda")))
+                .expect("candidate list");
+        assert_eq!(candidates[0].backend, "cuda");
+        assert_eq!(
+            candidates[0]
+                .runtime
+                .as_ref()
+                .map(|asset| asset.name.as_str()),
+            Some("cudart-llama-b1-bin-ubuntu-cuda-12.8-x64.tar.gz"),
+            "the runtime must match the CUDA build's version exactly"
+        );
+        assert!(
+            candidates
+                .iter()
+                .find(|candidate| candidate.backend == "cpu")
+                .expect("CPU fallback")
+                .runtime
+                .is_none(),
+            "a CPU build must not download CUDA libraries"
+        );
+    }
+
+    #[test]
+    fn windows_cudart_archives_pair_without_a_build_number() {
+        let release = release(
+            "b2",
+            &[
+                "cudart-llama-bin-win-cuda-12.4-x64.zip",
+                "cudart-llama-bin-win-cuda-13.5-x64.zip",
+                "llama-b2-bin-win-cuda-12.4-x64.zip",
+                "llama-b2-bin-win-cpu-x64.zip",
+            ],
+        );
+        let candidates =
+            select_llama_candidates(&release, &profile("windows", "x86_64", Some("cuda")))
+                .expect("candidate list");
+        assert_eq!(
+            candidates[0]
+                .runtime
+                .as_ref()
+                .map(|asset| asset.name.as_str()),
+            Some("cudart-llama-bin-win-cuda-12.4-x64.zip")
+        );
     }
 
     #[test]
