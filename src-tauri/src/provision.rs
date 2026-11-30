@@ -363,6 +363,22 @@ fn read_gpu_fallback(bin: &Path) -> Option<GpuFallbackMarker> {
     serde_json::from_str(&raw).ok()
 }
 
+/// A remembered GPU failure skips the download only while a managed binary is
+/// still installed. If the binary was deleted, the marker is stale and setup
+/// must be free to try the GPU build again rather than installing only a CPU
+/// fallback.
+fn skips_remembered_gpu_failure(
+    existing: bool,
+    force: bool,
+    candidate: &AssetCandidate,
+    marker: Option<&GpuFallbackMarker>,
+) -> bool {
+    existing
+        && !force
+        && candidate.backend != "cpu"
+        && marker.is_some_and(|marker| marker.asset == candidate.asset.name)
+}
+
 fn write_gpu_fallback(bin: &Path, asset: &str) {
     let path = gpu_fallback_path(bin);
     if let Some(parent) = path.parent() {
@@ -523,17 +539,19 @@ async fn provision_llama(
     let candidates = resolution.candidates.clone();
     let mut last_error = String::new();
     for (index, candidate) in candidates.iter().enumerate() {
-        // A GPU build that already failed is skipped without another download.
-        if candidate.backend != "cpu" && !force {
-            if let Some(marker) = read_gpu_fallback(&bin) {
-                if marker.asset == candidate.asset.name {
-                    warnings.push(format!(
-                        "Skipped the {} build ({}): it failed its startup check on an earlier attempt. Run setup again to retry it.",
-                        candidate.backend, candidate.asset.name
-                    ));
-                    continue;
-                }
-            }
+        // A GPU build that already failed is skipped without another download,
+        // unless the managed binary is gone and there is nothing to preserve.
+        if skips_remembered_gpu_failure(
+            existing,
+            force,
+            candidate,
+            read_gpu_fallback(&bin).as_ref(),
+        ) {
+            warnings.push(format!(
+                "Skipped the {} build ({}): it failed its startup check on an earlier attempt. Run setup again to retry it.",
+                candidate.backend, candidate.asset.name
+            ));
+            continue;
         }
         // llama.cpp publishes the CUDA user-space libraries as a second
         // archive. Install them first: the binary's startup check runs
@@ -2300,6 +2318,42 @@ mod tests {
                 .is_none(),
             "a CPU build must not download CUDA libraries"
         );
+    }
+
+    #[test]
+    fn a_remembered_gpu_failure_does_not_block_a_missing_binary() {
+        let cuda = AssetCandidate {
+            backend: "cuda".into(),
+            asset: GhAsset {
+                name: "llama-b1-bin-ubuntu-cuda-12.8-x64.tar.gz".into(),
+                browser_download_url: "https://example.test/cuda".into(),
+                size: 1,
+            },
+            runtime: None,
+        };
+        let cpu = AssetCandidate {
+            backend: "cpu".into(),
+            asset: GhAsset {
+                name: "llama-b1-bin-ubuntu-x64.tar.gz".into(),
+                browser_download_url: "https://example.test/cpu".into(),
+                size: 1,
+            },
+            runtime: None,
+        };
+        let marker = GpuFallbackMarker {
+            asset: cuda.asset.name.clone(),
+            at_ms: 0,
+        };
+        assert!(skips_remembered_gpu_failure(true, false, &cuda, Some(&marker)));
+        assert!(
+            !skips_remembered_gpu_failure(false, false, &cuda, Some(&marker)),
+            "a deleted binary must be allowed to retry the GPU build"
+        );
+        assert!(!skips_remembered_gpu_failure(true, true, &cuda, Some(&marker)));
+        assert!(!skips_remembered_gpu_failure(true, false, &cpu, Some(&marker)));
+        let mut other = cuda.clone();
+        other.asset.name = "llama-b1-bin-ubuntu-cuda-13.5-x64.tar.gz".into();
+        assert!(!skips_remembered_gpu_failure(true, false, &other, Some(&marker)));
     }
 
     #[test]
