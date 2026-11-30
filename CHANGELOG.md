@@ -4,7 +4,7 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
-## [Unreleased]
+## [0.2.1] - 2026-11-30
 
 ### Added
 
@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - **GPU hosts were computing on the CPU.** `--n-gpu-layers` now defaults to **Auto** and is sent as the literal `auto` when the probed build advertises it (the pinned b12236 does), so llama.cpp's own `--fit` pass sizes the layers, context and KV cache to the free VRAM. Every previous launch sent an explicit number — `0` on a fresh install — and an explicit value is exactly what disables `--fit`, which is why a 4B GGUF that ran comfortably on a 6 GB card in LM Studio crawled in the app. Older builds without `auto` get a layer count computed from the model header and this machine's VRAM. An explicit `0` is still CPU-only, and `Extra llama arguments` still own the flag. A one-time settings migration moves the untouched `0` default to Auto; a deliberate `0` saved by this build survives.
 - **CUDA builds could never start, so setup silently fell back to the CPU build.** llama.cpp publishes its CUDA binary and the CUDA user-space libraries (`cudart-*`: cudart, cuBLAS, cuBLASLt) as two separate archives. Setup downloaded only the binary, its startup probe failed on the missing `libcudart`/`libcublas`, and the CPU fallback was installed on a machine with a perfectly good GPU. Setup now fetches the version-matched runtime archive first and installs its libraries beside the engine, remembers a GPU archive that still fails so it is not downloaded on every launch, and replaces a working CPU-only build when the detected GPU backend has no matching device in `--list-devices`.
+- **A remembered GPU failure no longer outlives the binary.** Setup skips an asset that failed its startup check only while a managed `llama-server` is still installed; if the binary was removed, it retries the GPU build instead of installing only the CPU fallback.
 - **The Vulkan KV-cache abort on hybrid models.** llama.cpp's Vulkan backend aborts with `SET_ROWS` while reserving the KV cache of sliding-window and recurrent-hybrid models when that cache lives in GPU memory (upstream issue #29082), which is the failure Qwen3.8 hit. The adapter now detects the combination (a Vulkan build newer than the trusted limit plus a model with the risky cache layout) and launches with `--device none`, which measured roughly twice the throughput of an `-nkvo` split on the affected Vulkan-only hosts; a build without `--device` falls back to `-nkvo`. KV-cache and device flags set in Extra llama arguments always win, and the warning tells the user not to add `-kvo`, which reproduces the abort.
 - **Adapter warnings are no longer one message.** `engine://adapter-warning` now carries a kind — adapter adjustment, GPU fallback rung or automatic rollback — and the panel words each one differently instead of presenting a recovery as a launch note.
 - **A lost or duplicated startup update notice.** The startup release check can finish before the webview mounts. The notice is now queued in Rust and drained once after the `app://update-available` listener is attached, and a per-mount version check stops a remount from showing the same toast twice.
@@ -26,26 +27,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Auto-Tune no longer pins a layer count.** It still measures the model against this machine's RAM/VRAM and sets the context and Flash Attention, but leaves `--n-gpu-layers` on Auto so llama.cpp can fit the offload itself instead of being locked to the app's estimate.
+- **Docker AppImage builds can cap Cargo parallelism.** `CARGO_BUILD_JOBS` is passed through to the container, so a small Docker Desktop VM can build the release without an out-of-memory kill.
 - **Automatic engine setup reports the release decisions it made:** the active channel, the baseline tag it requested, whether `compat.json` was applied, the last build whose Vulkan KV offload is trusted, and the blocked tags it skipped, so "why this build?" is answerable from Settings.
 - **Exit cleanup is shared with updates.** `RunEvent::Exit` and the updater's restart both call one shutdown helper, so MCP servers, the converter, the gateway and the engine supervisor stop in the same order whether the window closes or the app relaunches into a new AppImage.
-
-## [Unreleased]
-
-### Added
-
-- **A tested llama.cpp release channel.** Automatic engine setup now resolves a pinned, verified baseline (`b12236`) instead of whatever daily tag upstream published last. Settings → Automatic engine setup offers **Verified baseline** and **Latest upstream** per machine; the choice is saved as `llama_update_channel`, takes effect on the next setup retry, and an older settings file or an unrecognised value resolves to the baseline rather than silently opting into a daily build.
-- **An optional compatibility manifest.** A `compat.json` at the repository root is fetched during setup with a three-second timeout and ignored completely when it is unavailable, so an offline start or a 404 behaves exactly like a release without it. It can recommend a different baseline tag, block release tags the resolver must skip, and move the last build whose Vulkan KV offload is trusted, so a fixed upstream build can be re-enabled without an app update. The setup report records whether the manifest was applied, the tag it recommended, the baseline tag the channel asked for, and which blocked tags were skipped.
-- **A GPU launch fallback ladder.** If `llama-server` exits before `/health` answers, the supervisor relaunches one rung down — full GPU offload, then host KV cache (`-nkvo`, weights on the GPU), then full CPU (`--device none`) — using only the flags the probed build advertises. The engine panel shows the active rung in a dismissible banner.
-- **Probation and automatic rollback for a llama.cpp update.** A newly installed build is marked unverified until a real model reaches `/health`. If it crashes during model load before that, the previous binary is restored once from `.bak` and the banner names the version that came back.
-
-### Fixed
-
-- **The Vulkan KV-cache abort on hybrid models.** llama.cpp's Vulkan backend aborts with `SET_ROWS` while reserving the KV cache of sliding-window and recurrent-hybrid models when that cache lives in GPU memory (upstream issue #29082), which is the failure Qwen3.8 hit. The adapter now detects the combination (a Vulkan build newer than the trusted limit plus a model with the risky cache layout) and launches with `--device none`, which measured roughly twice the throughput of an `-nkvo` split on the affected Vulkan-only hosts; a build without `--device` falls back to `-nkvo`. KV-cache and device flags set in Extra llama arguments always win, and the warning tells the user not to add `-kvo`, which reproduces the abort.
-- **Adapter warnings are no longer one message.** `engine://adapter-warning` now carries a kind — adapter adjustment, GPU fallback rung or automatic rollback — and the panel words each one differently instead of presenting a recovery as a launch note.
-
-### Changed
-
-- **Automatic engine setup reports the release decisions it made:** the active channel, the baseline tag it requested, whether `compat.json` was applied, the last build whose Vulkan KV offload is trusted, and the blocked tags it skipped, so "why this build?" is answerable from Settings.
 
 ## [0.2.0] - 2026-11-25
 

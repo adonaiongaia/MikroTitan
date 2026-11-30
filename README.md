@@ -44,7 +44,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the release history.
 
 ## Quickstart (AppImage)
 
-1. **Launch it.** `chmod +x "MikroTitan_0.2.0_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
+1. **Launch it.** `chmod +x "MikroTitan_0.2.1_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
 2. **Let first-run setup finish.** The window opens immediately while the backend detects the CPU/GPU and downloads `llama-server` plus the current Janas release's `janas-server`, `janas-chat`, `gguf2jns` and `janas-mcp` into its managed `bin` folder. Progress, installed versions and warnings are in **Settings → Automatic engine setup**; **Retry setup** runs it again. The first run needs network access for both engines; later launches reuse the managed tools.
 3. **Get a model.** Open **Models**, search Hugging Face, pick a quantization and download it. The file lands in your models folder and appears in **Library**.
 4. **Load it.** Press **Use** in **Library**, or pick the file in the model selector at the top of the chat. A `.gguf` loads with llama.cpp; a `.jns` loads with Janas. To run a GGUF on Janas, compile it first in the **Compiler**. The Janas / llama.cpp switch and runtime flags live in **Engine Settings** on the right.
@@ -324,12 +324,12 @@ The build ends with `scripts/check-appimage-glibc.sh`, which extracts the AppIma
 The artifact is written to:
 
 ```text
-src-tauri/target/release/bundle/appimage/MikroTitan_0.2.0_amd64.AppImage
+src-tauri/target/release/bundle/appimage/MikroTitan_0.2.1_amd64.AppImage
 ```
 
 Run it with `chmod +x` and execute directly. The image bundles its WebKitGTK/GTK runtime libraries (verified with `ldd` on the extracted payload); a graphical Linux session with working display and GPU drivers is still required.
 
-For releases, open **Actions → Build AppImage → Run workflow**, choose `main`, and set the release tag (for example `MikroTitan`) to replace that release's AppImage asset with the Ubuntu 22.04 build. Leave the tag empty to only download a workflow artifact. The workflow is manual (`workflow_dispatch`); pushing or merging does not start it, and the tag must already have a GitHub Release because the workflow uploads with `gh release upload`.
+For releases, open **Actions → Build AppImage → Run workflow**, choose the branch with the release (or `main` after merging), and set the release tag (for example `MikroTitan`) to replace that release's AppImage asset with the Ubuntu 22.04 build. Leave the tag empty to only download a workflow artifact. The workflow is manual (`workflow_dispatch`); pushing or merging does not start it, and the tag must already have a GitHub Release because the workflow uploads with `gh release upload`.
 
 ### Build the AppImage with Docker (Ubuntu 22.04)
 
@@ -339,16 +339,16 @@ If Docker is installed but the host is not Ubuntu 22.04, build the release artif
 npm run appimage:docker
 ```
 
-This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.2.0_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
+This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.2.1_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
 
 ### Publishing an update
 
 The updater compares the release with the version compiled into the app, so **a rebuild under the same version is not offered to existing installs**. To publish an update:
 
-1. Bump `version` in `package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`.
-2. Update `ARTIFACT` in `scripts/build-appimage.sh` to `MikroTitan_<version>_amd64.AppImage`.
+1. Bump the version with `npm version <version> --no-git-tag-version`, update `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json` to match, then run `cargo check` so `Cargo.lock` picks up the new package version.
+2. The build script reads the version from `src-tauri/tauri.conf.json`, so no artifact filename needs editing.
 3. Commit and merge.
-4. Run **Actions → Build AppImage** on `main` with the release tag (`MikroTitan`), or build with Docker and upload it yourself.
+4. Run **Actions → Build AppImage** on the release branch (or `main` after merging) with the release tag (`MikroTitan`), or build with Docker and upload it yourself.
 5. Confirm the release is published — not a draft or pre-release — and its asset name carries the new version.
 
 With the rolling `MikroTitan` tag there is no semantic version in the tag, so the updater reads it from the asset filename. A release tag such as `v0.3.0` supplies the version directly. The workflow replaces an asset on an existing release; create the GitHub Release once if it does not exist yet. No manifest or signing step is involved. Older AppImage assets may stay on the rolling release; the updater only offers an x86-64 asset whose filename matches the release version.
@@ -356,10 +356,10 @@ With the rolling `MikroTitan` tag there is no semantic version in the tag, so th
 Upload a local Docker build with the GitHub UI (**Releases → the release → Edit → Attach binaries**) or:
 
 ```bash
-gh release upload MikroTitan release/MikroTitan_0.2.0_amd64.AppImage --clobber
+gh release upload MikroTitan release/MikroTitan_0.2.1_amd64.AppImage --clobber
 ```
 
-Older builds see the release on their next startup check. The artifact details in the [Verification summary](#verification-summary) describe the local Docker build that was inspected; an Actions rebuild uses the same base image but is not byte-identical, so compare the published asset's SHA-256 if you want the README to name it exactly.
+Older builds see the release on their next startup check. The artifact details in the [Verification summary](#verification-summary) describe the historical local Docker build that was inspected; an Actions rebuild uses the same base image but is not byte-identical, so compare the published asset's SHA-256 if you want the README to name it exactly.
 
 ### Dual-engine integration harness
 
@@ -519,12 +519,12 @@ The OpenAI-compatible `/v1/chat/completions` SSE proxy is reused for both engine
 
 ### Verification summary
 
-The **0.2.0** AppImage was rebuilt against Tauri 2.12.6 with the in-app updater, using the Ubuntu 22.04 Docker target, and inspected on Linux x86-64. The details below describe that local build; an Actions rebuild uses the same base image but is not byte-identical. `npm run build` (TypeScript + Vite), `cargo check`, the full Vitest suite and the full Rust suite pass for this revision; the manual runtime checks further down were recorded during 0.1.1 verification.
+The **0.2.0** AppImage was rebuilt against Tauri 2.12.6 with the in-app updater, using the Ubuntu 22.04 Docker target, and inspected on Linux x86-64. That local 0.2.0 artifact is not kept in this checkout, and the 0.2.1 artifact will be produced by the **Build AppImage** workflow. The details below describe that historical local build; an Actions rebuild uses the same base image but is not byte-identical. `npm run build` (TypeScript + Vite), `cargo check`, the full Vitest suite and the full Rust suite pass for this revision; the manual runtime checks further down were recorded during 0.1.1 verification.
 
 - `npm run appimage:docker` — release build and AppImage bundling completed:
-  - Artifact: `release/MikroTitan_0.2.0_amd64.AppImage`
-  - Size: 95,635,960 bytes (91.21 MiB)
-  - SHA-256: `7802406dab00738cea1d7040a68d00f34dbaf5d54ec345d399d006dcea3060a6`
+  - Artifact: local 0.2.0 verification build (not kept in this checkout)
+  - Size: 95,644,152 bytes (91.2 MiB)
+  - SHA-256: `785c10ba47238129eec194e739fcf8a2bfdbb3d75c0e7731d4824dc728087d1c` (historical, final 0.2.0 rebuild)
   - glibc: the container and host checks both report a maximum required glibc of 2.35.
   - Bundle checks: the desktop entry reports `Name=MikroTitan`; `.DirIcon` points at `MikroTitan.png`; `usr/share/licenses/mikrotitan/LICENSE` and `usr/share/doc/mikrotitan/THIRD_PARTY_NOTICES.md` match the repository files byte-for-byte; `fake-llama-server` is absent; and `usr/bin` contains only `janas-studio`. The extracted binary contains the `check_app_update`, `install_app_update`, `restart_app` and `take_app_update_notice` IPC command names.
 - **Screenshots:** regenerated against the 0.2.0 build with the new sidebar mark and the **MikroTitan** assistant reply heading, covering the per-chat draft/MCP badge, the agent run trace, and the Tools scope drawer.
