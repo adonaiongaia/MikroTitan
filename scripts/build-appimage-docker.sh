@@ -13,6 +13,13 @@ IMAGE="${APPIMAGE_DOCKER_IMAGE:-mikrotitan-appimage-builder:local}"
 DOCKERFILE="${APPIMAGE_DOCKERFILE:-$ROOT/Dockerfile.appimage}"
 OUT="${1:-$ROOT/release}"
 
+# Docker Desktop's VM can be too small for the release build's LTO link. On
+# such hosts, cap rustc's parallelism with e.g. CARGO_BUILD_JOBS=2.
+BUILD_ARGS=()
+if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
+  BUILD_ARGS+=(--build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
+fi
+
 if ! command -v docker >/dev/null 2>&1; then
   echo "error: docker is required to use this target" >&2
   exit 1
@@ -33,9 +40,10 @@ echo "Building the release AppImage in Ubuntu 22.04 (glibc 2.35)"
 echo "  image:      $IMAGE"
 echo "  Dockerfile: $DOCKERFILE"
 echo "  output:     $OUT"
+echo "  cargo jobs: ${CARGO_BUILD_JOBS:-auto}"
 echo
 
-docker build --file "$DOCKERFILE" --tag "$IMAGE" "$ROOT"
+docker build "${BUILD_ARGS[@]}" --file "$DOCKERFILE" --tag "$IMAGE" "$ROOT"
 
 echo
 echo "Extracting the AppImage from the build image..."
