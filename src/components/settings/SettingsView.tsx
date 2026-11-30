@@ -706,7 +706,7 @@ export function SettingsView({ engine }: SettingsViewProps) {
 
           <Row
             label="GPU offload"
-            hint="--n-gpu-layers: 0 is CPU-only. The maximum follows the selected GGUF's layer count."
+            hint="--n-gpu-layers: Auto fits the offload to this machine's VRAM, 0 is CPU-only, and the maximum follows the selected GGUF's layer count."
           >
             <GpuOffloadControl
               modelPath={form.llama_model_path}

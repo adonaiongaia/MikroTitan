@@ -144,7 +144,7 @@ function formFrom(settings: AppSettings | null): EngineForm {
     engine_mode: settings?.engine_mode ?? "auto",
     janas_attention: settings?.janas_attention ?? "auto",
     janas_kv_cache: settings?.janas_kv_cache ?? "auto",
-    llama_gpu_layers: settings?.llama_gpu_layers ?? 0,
+    llama_gpu_layers: settings?.llama_gpu_layers ?? -1,
     llama_ctx_size: settings?.llama_ctx_size ?? 16384,
     llama_mtp_mode: settings?.llama_mtp_mode ?? "auto",
     llama_mtp_path: settings?.llama_mtp_path ?? "",
@@ -299,9 +299,10 @@ export function EnginePanel({
   };
 
   /**
-   * One click: measure the active model against this machine and write the
-   * GPU layers, context and Flash Attention it can actually sustain. A model
-   * above system RAM is left untouched and the notice offers Janas instead.
+   * One click: measure the active model against this machine and set the
+   * context, Flash Attention and GPU offload it can actually sustain. Offload
+   * stays on Auto so llama.cpp's own fitting is not disabled. A model above
+   * system RAM is left untouched and the notice offers Janas instead.
    */
   const autoTune = async () => {
     if (!settings || tuning) return;
@@ -448,10 +449,11 @@ export function EnginePanel({
             </button>
           </div>
           <p className="mt-1 text-[9px] leading-4 text-slate-500">
-            Reads RAM, VRAM and the active model header, then sets{" "}
-            <span className="font-mono">--n-gpu-layers</span>, context and Flash
-            Attention. A model larger than RAM is left alone so Janas can stream
-            it.
+            Reads RAM, VRAM and the active model header, then sets the context,
+            Flash Attention and GPU offload to{" "}
+            <span className="font-mono">Auto</span> so llama.cpp fits the
+            remaining layers to this machine. A model larger than RAM is left
+            alone so Janas can stream it.
           </p>
           {tuneNotice ? (
             <div className="mt-2 rounded-lg border border-white/5 bg-ink-950/50 px-2 py-1.5">
@@ -1043,7 +1045,11 @@ export function EnginePanel({
             <p className="flex items-center gap-1.5 truncate font-mono text-[9px] text-slate-600">
               <Cpu className="h-2.5 w-2.5" />
               {activeEngine === "llama"
-                ? `${form.llama_ctx_size.toLocaleString()} ctx · ${form.llama_gpu_layers} GPU layers`
+                ? `${form.llama_ctx_size.toLocaleString()} ctx · ${
+                    form.llama_gpu_layers < 0
+                      ? "Auto GPU layers"
+                      : `${form.llama_gpu_layers} GPU layers`
+                  }`
                 : `${formatBytes(settings.cache_gib > 0 ? settings.cache_gib * 1024 ** 3 : 0)} cache`}
             </p>
           ) : null}

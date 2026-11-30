@@ -10,6 +10,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 
+/// `llama_gpu_layers` value that asks the launch adapter to fit the offload to
+/// this machine instead of pinning a layer count. It is the default because an
+/// explicit `--n-gpu-layers` value also switches off llama.cpp's own `--fit`
+/// pass, which is what leaves a capable GPU idle on a fresh install.
+pub const AUTO_GPU_LAYERS: i32 = -1;
+/// Schema revision for one-time settings rewrites. A file written before the
+/// field existed deserializes to 0, which is what `migrate` acts on.
+pub const SETTINGS_REVISION: u32 = 1;
+
 /// Everything the studio needs to find and launch the Janas tools. Stored as
 /// JSON in the platform config directory and editable from the Settings view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,9 +95,10 @@ pub struct AppSettings {
     /// llama-server's loopback port. Kept separate from Janas's port so the
     /// two engines can be switched without editing the other configuration.
     pub llama_port: u16,
-    /// `--n-gpu-layers`: 0 keeps everything on the CPU. Values are capped to
-    /// the selected GGUF's block count when its metadata can be read; 999 is
-    /// the fallback that asks llama.cpp to offload every layer.
+    /// `--n-gpu-layers`: -1 (Auto) fits the offload to this machine at launch,
+    /// 0 keeps everything on the CPU, and a positive value pins that many
+    /// layers. Positive values are capped to the selected GGUF's block count
+    /// when its metadata can be read.
     pub llama_gpu_layers: i32,
     /// `--ctx-size` for llama-server.
     pub llama_ctx_size: u32,
@@ -158,6 +168,12 @@ pub struct AppSettings {
     /// a cloned AppSettings so a measurement never rewrites saved settings.
     #[serde(skip)]
     pub launch_env: Vec<(String, String)>,
+    /// Settings schema revision. Older files deserialize to 0 and are migrated
+    /// once on load; see [`AppSettings::migrate`]. The field-level default is
+    /// deliberate: the container-level `#[serde(default)]` fills a missing
+    /// field from `AppSettings::default()`, which is already the new revision.
+    #[serde(default)]
+    pub settings_revision: u32,
 }
 
 impl Default for AppSettings {
@@ -195,7 +211,7 @@ impl Default for AppSettings {
             llama_draft_p_min: 0.75,
             llama_drafts_on: "auto".into(),
             llama_port: 8081,
-            llama_gpu_layers: 0,
+            llama_gpu_layers: AUTO_GPU_LAYERS,
             llama_ctx_size: 16_384,
             llama_flash_attn: "auto".into(),
             llama_kv_cache_k: "f16".into(),
@@ -223,6 +239,7 @@ impl Default for AppSettings {
             gateway_inject_memory: false,
             gateway_default_rag_collections: Vec::new(),
             launch_env: Vec::new(),
+            settings_revision: SETTINGS_REVISION,
         }
     }
 }
@@ -258,7 +275,7 @@ impl AppSettings {
     pub fn normalize(&mut self) {
         self.port = self.port.clamp(1, 65_535);
         self.llama_port = self.llama_port.clamp(1, 65_535);
-        self.llama_gpu_layers = self.llama_gpu_layers.clamp(0, 999);
+        self.llama_gpu_layers = self.llama_gpu_layers.clamp(AUTO_GPU_LAYERS, 999);
         self.llama_ctx_size = self.llama_ctx_size.clamp(512, 1_048_576);
         self.janas_attention = normalize_janas_attention(&self.janas_attention);
         self.janas_kv_cache = normalize_janas_kv_cache(&self.janas_kv_cache);
@@ -339,6 +356,21 @@ impl AppSettings {
             }
         }
         self.gateway_default_rag_collections = collections;
+    }
+
+    /// One-time rewrites for files written by an older build. Revision 1 moved
+    /// the untouched `--n-gpu-layers 0` default to Auto: every launch used to
+    /// send an explicit zero, which disables llama.cpp's own memory fitting and
+    /// pins a GPU host to the CPU. A deliberate 0 saved by a newer build is
+    /// kept, because those files already carry the current revision.
+    pub fn migrate(&mut self) {
+        if self.settings_revision >= SETTINGS_REVISION {
+            return;
+        }
+        if self.llama_gpu_layers == 0 {
+            self.llama_gpu_layers = AUTO_GPU_LAYERS;
+        }
+        self.settings_revision = SETTINGS_REVISION;
     }
 
     /// Align the offload setting with the layers the selected model actually
@@ -585,6 +617,7 @@ impl SettingsStore {
         if settings.models_dir.trim().is_empty() {
             settings.models_dir = default_models.to_string_lossy().to_string();
         }
+        settings.migrate();
         settings.normalize();
         settings.clamp_gpu_layers_to_model();
         if settings.host.trim().is_empty() {
@@ -619,6 +652,10 @@ impl SettingsStore {
     pub fn save(&self, next: AppSettings) -> AppResult<AppSettings> {
         let mut clean = next;
         clean.normalize();
+        // A payload from the webview (or a reset built from the frontend
+        // defaults) may omit the revision. Stamping it here keeps a deliberate
+        // CPU-only choice from being migrated again on the next launch.
+        clean.settings_revision = SETTINGS_REVISION;
         clean.clamp_gpu_layers_to_model();
         clean.host = if clean.host.trim().is_empty() {
             "127.0.0.1".into()
@@ -893,6 +930,41 @@ pub fn scan_models(dir: &str, extra_file: Option<&str>, max_depth: usize) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_settings_file_moves_the_untouched_zero_to_auto_offload() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-settings-migrate-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let config = root.join("config");
+        fs::create_dir_all(&config).expect("create settings folder");
+        let mut old = serde_json::to_value(AppSettings::default()).expect("encode defaults");
+        let object = old.as_object_mut().expect("settings object");
+        object.insert("llama_gpu_layers".into(), serde_json::json!(0));
+        object.insert(
+            "models_dir".into(),
+            serde_json::json!(root.join("models").to_string_lossy()),
+        );
+        object.remove("settings_revision");
+        fs::write(
+            config.join("settings.json"),
+            serde_json::to_string_pretty(&old).expect("encode old settings"),
+        )
+        .expect("write old settings");
+
+        let store = SettingsStore::load(config, root.join("data"), None).expect("load settings");
+        assert_eq!(store.get().llama_gpu_layers, AUTO_GPU_LAYERS);
+        assert_eq!(store.get().settings_revision, SETTINGS_REVISION);
+
+        // A deliberate CPU-only choice saved by this build survives.
+        let mut current = AppSettings::default();
+        current.llama_gpu_layers = 0;
+        current.migrate();
+        assert_eq!(current.llama_gpu_layers, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn hugging_face_token_is_trimmed_and_single_line() {

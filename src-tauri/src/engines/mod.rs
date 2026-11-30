@@ -1319,6 +1319,17 @@ fn first_version_line(text: &str) -> Option<String> {
 /// True when `help` advertises an exact flag token. Substring checks are too
 /// loose: `-c` appears inside `--cache-type-k` and would otherwise select the
 /// wrong context flag.
+/// True when a probe's `--list-devices` output names any accelerator. A build
+/// that lists no device can only run on the CPU.
+pub(crate) fn reports_gpu_device(devices: &str) -> bool {
+    devices.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        ["vulkan", "cuda", "rocm", "metal", "mtl", "sycl", "opencl", "gpu"]
+            .iter()
+            .any(|backend| line.contains(backend))
+    })
+}
+
 /// True when a probe's `--list-devices` output names a Vulkan device.
 pub(crate) fn reports_vulkan(devices: &str) -> bool {
     devices

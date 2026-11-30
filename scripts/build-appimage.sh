@@ -48,7 +48,10 @@ fi
 
 BUNDLE_DIR="$ROOT/src-tauri/target/release/bundle/appimage"
 APPDIR="$BUNDLE_DIR/MikroTitan.AppDir"
-ARTIFACT="$BUNDLE_DIR/MikroTitan_0.2.0_amd64.AppImage"
+# Read the version Tauri puts in the bundle filename, so a release bump cannot
+# leave this check pointing at the previous artifact.
+VERSION="$(node -p 'require("./src-tauri/tauri.conf.json").version')"
+ARTIFACT="$BUNDLE_DIR/MikroTitan_${VERSION}_amd64.AppImage"
 
 # The fake server is a test-only binary. Remove stale Cargo/bundle copies left
 # by older builds so Tauri cannot mistake one for a production binary.

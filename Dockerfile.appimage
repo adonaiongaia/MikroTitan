@@ -50,12 +50,18 @@ RUN --mount=type=cache,target=/root/.npm \
 
 COPY . .
 
+# Docker Desktop's default Linux VM can be smaller than this LTO release build
+# needs. Pass --build-arg CARGO_BUILD_JOBS=N to cap rustc's parallelism; leaving
+# it unset keeps Cargo's default for the host.
+ARG CARGO_BUILD_JOBS
+
 # Keep the Cargo target directory in a BuildKit cache so source changes reuse
 # compiled dependencies. The AppImage is copied to /artifacts inside this RUN
 # because the cache mount itself is not part of the image layer.
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/root/.cargo/git \
     --mount=type=cache,target=/app/src-tauri/target \
+    if [ -z "${CARGO_BUILD_JOBS:-}" ]; then unset CARGO_BUILD_JOBS; fi; \
     npm run appimage \
     && mkdir -p /artifacts \
     && cp src-tauri/target/release/bundle/appimage/*.AppImage /artifacts/

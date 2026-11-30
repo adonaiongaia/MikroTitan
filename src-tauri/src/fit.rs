@@ -569,10 +569,13 @@ pub async fn auto_tune_for_model(
     if estimate.uses_ssd_streaming && is_gguf {
         // Left alone on purpose; the notice explains the compile step.
     } else if is_gguf {
-        let layers = estimate.recommended_gpu_layers as i32;
+        // Auto keeps llama.cpp's own fitting available: an explicit count
+        // disables `--fit`, which is the one thing Auto-Tune must not do. The
+        // adapter resolves a number at launch for builds without `auto`.
+        let layers = crate::settings::AUTO_GPU_LAYERS;
         if next.llama_gpu_layers != layers {
             next.llama_gpu_layers = layers;
-            changed.push(format!("--n-gpu-layers → {layers}"));
+            changed.push("GPU offload → Auto (fit to VRAM)".into());
         }
         if next.llama_ctx_size != estimate.recommended_ctx_size {
             next.llama_ctx_size = estimate.recommended_ctx_size;

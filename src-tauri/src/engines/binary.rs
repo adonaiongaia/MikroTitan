@@ -245,6 +245,80 @@ pub(crate) async fn install_engine_from_url(
     .await
 }
 
+/// Install only the runtime libraries from an archive into the managed bin
+/// folder — for example the CUDA user-space libraries that a llama.cpp CUDA
+/// build links against. The engine binary, its `.bak` and the rollback copies
+/// are left alone, so a failed runtime download cannot break an install that
+/// already works.
+///
+/// Returns the number of libraries copied.
+pub(crate) async fn install_runtime_libraries_from_url(
+    app: &AppHandle,
+    manager: &Arc<BinaryManager>,
+    kind: EngineKind,
+    download_url: String,
+) -> AppResult<usize> {
+    let url = validate_url(&download_url)?;
+    let _gate = manager.gate.lock().await;
+    let bin = managed_bin_dir(app)?;
+    tokio::fs::create_dir_all(&bin)
+        .await
+        .map_err(|err| super::io_error("Could not create the managed bin folder", &bin, err))?;
+    let staging_root = bin.join(".staging");
+    tokio::fs::create_dir_all(&staging_root)
+        .await
+        .map_err(|err| super::io_error("Could not create the staging folder", &staging_root, err))?;
+    let work = staging_root.join(Uuid::new_v4().to_string());
+    tokio::fs::create_dir_all(&work)
+        .await
+        .map_err(|err| super::io_error("Could not create a download workspace", &work, err))?;
+
+    let archive = work.join("runtime.bin");
+    emit_progress(
+        app,
+        kind,
+        "downloading",
+        0,
+        None,
+        format!("Downloading {} runtime libraries…", kind.label()),
+    );
+    let result: AppResult<usize> = async {
+        download_file(app, kind, url, &archive).await?;
+        emit_progress(
+            app,
+            kind,
+            "installing",
+            0,
+            None,
+            "Installing the runtime libraries beside the engine…".into(),
+        );
+        let payload = work.join("payload");
+        tokio::fs::create_dir_all(&payload)
+            .await
+            .map_err(|err| super::io_error("Could not create the runtime extraction folder", &payload, err))?;
+        let bin_for_install = bin.clone();
+        tokio::task::spawn_blocking(move || {
+            extract_runtime_libraries(&archive, &payload, &bin_for_install)
+        })
+        .await
+        .map_err(|err| AppError::message(format!("The runtime extraction task failed: {err}")))?
+    }
+    .await;
+
+    if let Err(err) = &result {
+        emit_progress(
+            app,
+            kind,
+            "error",
+            0,
+            None,
+            truncate_line(&err.to_string(), 400),
+        );
+    }
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    result
+}
+
 async fn download_and_install(
     app: AppHandle,
     manager: Arc<BinaryManager>,
@@ -727,6 +801,70 @@ pub(crate) fn extract_archive(
     })?;
     let companions = collect_companions(destination, &binary);
     Ok(StagedPayload { binary, companions })
+}
+
+/// Extract an archive that contains only runtime libraries and copy those
+/// libraries into the managed bin folder. Extraction uses the same guards as
+/// an engine archive; only file basenames are copied, so no entry can escape
+/// the folder.
+fn extract_runtime_libraries(
+    archive: &Path,
+    destination: &Path,
+    bin: &Path,
+) -> AppResult<usize> {
+    fs::create_dir_all(destination)
+        .map_err(|err| super::io_error("Could not create the extraction folder", destination, err))?;
+    let magic = read_magic(archive)?;
+    if magic[0] == b'P' && magic[1] == b'K' {
+        extract_zip(archive, destination)?;
+    } else if magic[0] == 0x1f && magic[1] == 0x8b {
+        extract_tar_gz(archive, destination)?;
+    } else {
+        return Err(AppError::message(
+            "The runtime download is not a ZIP or gzip-compressed tar archive. Download the matching CUDA runtime archive from the same release.",
+        ));
+    }
+    materialize_library_aliases(destination)?;
+
+    let mut copied = 0usize;
+    let mut directories = vec![destination.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        let entries = fs::read_dir(&directory)
+            .map_err(|err| super::io_error("Could not read the extracted runtime", &directory, err))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().map(|value| value.to_string_lossy().to_string())
+            else {
+                continue;
+            };
+            if !is_runtime_library(&name) {
+                continue;
+            }
+            let target = bin.join(&name);
+            fs::copy(&path, &target).map_err(|err| {
+                super::io_error("Could not install a runtime library", &target, err)
+            })?;
+            set_executable(&target)?;
+            copied += 1;
+        }
+    }
+
+    if copied == 0 {
+        return Err(AppError::message(
+            "The runtime archive did not contain any shared libraries. Download the CUDA runtime archive (cudart-*) that matches the engine build.",
+        ));
+    }
+    Ok(copied)
 }
 
 fn materialize_library_aliases(root: &Path) -> AppResult<()> {
@@ -1409,6 +1547,70 @@ mod tests {
             library_aliases("libmtmd.0.9.dylib"),
             vec!["libmtmd.0.dylib", "libmtmd.dylib"]
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_archive_installs_only_libraries_beside_the_engine() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-cudart-install-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let bin = root.join("bin");
+        let payload = root.join("payload");
+        fs::create_dir_all(&bin).expect("create managed bin");
+        let archive = root.join("cudart.tar.gz");
+        let file = File::create(&archive).expect("create runtime archive");
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        let runtime = b"fake cuda runtime".to_vec();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(runtime.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(
+            &mut header,
+            "cudart-llama-b12236-bin-ubuntu-cuda-12.8-x64/libcudart.so.12",
+            runtime.as_slice(),
+        )
+        .expect("append runtime library");
+        let mut readme = tar::Header::new_gnu();
+        readme.set_size(5);
+        readme.set_mode(0o644);
+        readme.set_cksum();
+        tar.append_data(
+            &mut readme,
+            "cudart-llama-b12236-bin-ubuntu-cuda-12.8-x64/README.txt",
+            b"hello".as_slice(),
+        )
+        .expect("append README");
+        tar.into_inner()
+            .expect("finish tar")
+            .finish()
+            .expect("finish gzip");
+
+        let copied =
+            extract_runtime_libraries(&archive, &payload, &bin).expect("extract runtime archive");
+        // The library plus the materialized `libcudart.so` SONAME alias; the
+        // archive's README is not a runtime library and is not installed.
+        assert_eq!(copied, 2);
+        assert_eq!(
+            fs::read(bin.join("libcudart.so.12")).expect("installed runtime"),
+            runtime
+        );
+        assert!(
+            bin.join("libcudart.so").exists(),
+            "the linker-name alias must be materialized"
+        );
+        assert!(!bin.join("README.txt").exists());
+        assert!(!bin.join("llama-server").exists(), "no engine binary is written");
+
+        // A plain file is rejected instead of being copied as a library.
+        let bogus = root.join("cudart.zip");
+        fs::write(&bogus, b"not an archive").expect("write bogus download");
+        assert!(extract_runtime_libraries(&bogus, &payload, &bin).is_err());
 
         let _ = fs::remove_dir_all(root);
     }

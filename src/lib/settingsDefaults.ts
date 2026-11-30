@@ -36,7 +36,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   llama_draft_p_min: 0.75,
   llama_drafts_on: "auto",
   llama_port: 8081,
-  llama_gpu_layers: 0,
+  llama_gpu_layers: -1,
   llama_ctx_size: 16_384,
   llama_flash_attn: "auto",
   llama_kv_cache_k: "f16",
