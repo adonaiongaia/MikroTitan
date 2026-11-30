@@ -259,6 +259,7 @@ fn execute_headless_with_recorder(
         api_key: String::new(),
         model: "fake-model".into(),
         context_window,
+        sandbox: SandboxMode::Off,
     };
     runtime.block_on(async {
         let context = RunContext {

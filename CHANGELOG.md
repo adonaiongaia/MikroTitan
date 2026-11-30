@@ -4,6 +4,18 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [Unreleased]
+
+### Added
+
+- **Guided GPU doctor.** Settings now runs one read-only check of the whole llama.cpp GPU path: detected GPU and driver, installed release asset versus the detected accelerator, CUDA runtime libraries in the managed `bin` folder or `ldconfig`, Auto versus explicit GPU offload, free VRAM, the active engine, setup status and the last launch fallback rung. Each result carries a concrete fix, and the full report can be copied as JSON. Nothing is uploaded.
+- **Import models from LM Studio and Ollama.** The model library gains **Import models**, which scans the usual LM Studio model folders and `~/.ollama/models`, groups split GGUF shards, carries `mmproj` projectors across, and validates Ollama blob layers by GGUF magic. Selected files are hardlinked into the models folder when possible and copied atomically otherwise; an import never overwrites an existing file. Import progress streams through `model-import://progress`.
+- **Optional OS-level agent shell sandbox.** Built-in agent shell commands can run under bubblewrap in a workspace-only scope (host files read-only, workspace writable) or a strict scope (home folder hidden, no network) through the new `agent_sandbox_mode` setting. Off keeps the existing approval and path-check behavior. If a selected sandbox cannot start, the shell tool returns an actionable error instead of silently running unsandboxed. Linux-only for now; MCP servers and the chat tools are outside this scope.
+
+### Changed
+
+- **Split GGUF shards are one library entry.** The model library now hides continuation shards (`-00002-of-00003`) and keeps the first shard as the model, instead of listing every shard as a separate model.
+
 ## [0.2.1] - 2026-11-30
 
 ### Added

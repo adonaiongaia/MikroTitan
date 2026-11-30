@@ -200,6 +200,88 @@ export interface SetupReport {
   vulkan_kv_offload_limit: number | null;
 }
 
+export type AgentSandboxMode = "off" | "workspace" | "strict";
+
+export interface SandboxStatus {
+  available: boolean;
+  backend: string;
+  version: string | null;
+  reason: string;
+}
+
+export type GpuDoctorStatus = "ok" | "warn" | "fail" | "info";
+
+export interface GpuDoctorCheck {
+  id: string;
+  label: string;
+  status: GpuDoctorStatus;
+  detail: string;
+  fix: string | null;
+}
+
+export interface GpuDoctorReport {
+  generated_at_ms: number;
+  overall: GpuDoctorStatus;
+  summary: string;
+  hardware: HardwareProfile;
+  gpus: SetupGpu[];
+  preferred_backend: string;
+  installed_asset: string | null;
+  installed_backend: string;
+  active_engine: ActiveEngineInfo | null;
+  checks: GpuDoctorCheck[];
+}
+
+export interface ImportableModel {
+  id: string;
+  source: string;
+  name: string;
+  source_path: string;
+  size_bytes: number;
+  files: number;
+  split: boolean;
+  has_projector: boolean;
+  already_imported: boolean;
+}
+
+export interface ImportScan {
+  candidates: ImportableModel[];
+  warnings: string[];
+  sources: string[];
+}
+
+export interface ImportProgress {
+  id: string;
+  name: string;
+  phase: "importing" | "done" | string;
+  file: string;
+  current_bytes: number;
+  total_bytes: number;
+  percent: number | null;
+  message: string;
+}
+
+export interface ImportedModel {
+  id: string;
+  name: string;
+  path: string;
+  size_bytes: number;
+  source: string;
+  method: "hardlink" | "copy" | string;
+}
+
+export interface ImportFailure {
+  id: string;
+  name: string;
+  message: string;
+}
+
+export interface ImportResult {
+  imported: ImportedModel[];
+  skipped: string[];
+  failed: ImportFailure[];
+}
+
 export interface AppSettings {
   engine_path: string;
   converter_path: string;
@@ -258,6 +340,8 @@ export interface AppSettings {
   llama_extra_args: string;
   /** Which llama.cpp release automatic setup installs. */
   llama_update_channel: LlamaUpdateChannel;
+  /** Optional OS-level isolation for the agent's shell tool. */
+  agent_sandbox_mode: AgentSandboxMode;
   ssd_streaming: boolean;
   ssd_cache_dir: string;
   top_k: number;

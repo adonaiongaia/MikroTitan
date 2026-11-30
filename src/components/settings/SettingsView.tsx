@@ -33,7 +33,9 @@ import type {
 } from "../../types";
 import { Button } from "../ui/Button";
 import { GpuOffloadControl } from "../ui/GpuOffloadControl";
+import { AgentSandboxPanel } from "./AgentSandboxPanel";
 import { EngineLogsPanel } from "./EngineLogsPanel";
+import { GpuDoctorPanel } from "./GpuDoctorPanel";
 import { ChatHistoryPanel } from "./ChatHistoryPanel";
 import { GatewayPanel } from "./GatewayPanel";
 import { SetupPanel } from "./SetupPanel";
@@ -362,6 +364,13 @@ export function SettingsView({ engine }: SettingsViewProps) {
         />
 
         <SetupPanel />
+
+        <GpuDoctorPanel />
+
+        <AgentSandboxPanel
+          mode={form.agent_sandbox_mode}
+          onChange={(mode) => update("agent_sandbox_mode", mode)}
+        />
 
         <EngineLogsPanel engine={engine} />
 

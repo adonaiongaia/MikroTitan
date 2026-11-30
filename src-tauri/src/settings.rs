@@ -121,6 +121,10 @@ pub struct AppSettings {
     /// tested `KNOWN_GOOD_LLAMA_TAG` (or a `compat.json` recommendation),
     /// "latest" tracks upstream releases.
     pub llama_update_channel: String,
+    /// Optional OS-level sandbox for the built-in agent shell: "off",
+    /// "workspace" or "strict". The path-based file tools are always scoped to
+    /// the workspace; this setting isolates the shell subprocess as well.
+    pub agent_sandbox_mode: String,
     /// Not persisted: the GPU rung the supervisor selected for this launch.
     /// "auto" is the requested full-GPU launch, "host-kv" retries with
     /// `-nkvo`, "cpu" retries with `--device none`.
@@ -220,6 +224,7 @@ impl Default for AppSettings {
             llama_cpu_threads: 0,
             llama_extra_args: String::new(),
             llama_update_channel: "baseline".into(),
+            agent_sandbox_mode: "off".into(),
             llama_launch_step: "auto".into(),
             ssd_streaming: false,
             ssd_cache_dir: String::new(),
@@ -321,6 +326,9 @@ impl AppSettings {
         }
         self.llama_extra_args = self.llama_extra_args.trim().to_string();
         self.llama_update_channel = normalize_llama_update_channel(&self.llama_update_channel);
+        self.agent_sandbox_mode = crate::sandbox::SandboxMode::parse(&self.agent_sandbox_mode)
+            .as_str()
+            .to_string();
         self.llama_launch_step = normalize_llama_launch_step(&self.llama_launch_step);
         self.ssd_cache_dir = self.ssd_cache_dir.trim().to_string();
         self.hf_token = self.hf_token.trim().to_string();
@@ -972,6 +980,18 @@ mod tests {
         settings.hf_token = " hf_abc\n def\t ".into();
         settings.normalize();
         assert_eq!(settings.hf_token, "hf_abcdef");
+    }
+
+    #[test]
+    fn sandbox_mode_normalizes_to_a_known_value() {
+        let mut settings = AppSettings::default();
+        settings.agent_sandbox_mode = " STRICT ".into();
+        settings.normalize();
+        assert_eq!(settings.agent_sandbox_mode, "strict");
+
+        settings.agent_sandbox_mode = "unknown".into();
+        settings.normalize();
+        assert_eq!(settings.agent_sandbox_mode, "off");
     }
 
     #[cfg(unix)]

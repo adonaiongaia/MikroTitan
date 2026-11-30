@@ -4,6 +4,7 @@ import {
   Brain,
   Cpu,
   Eye,
+  FolderInput,
   HardDrive,
   Link2,
   RefreshCw,
@@ -30,6 +31,7 @@ import type {
 import { Button } from "../ui/Button";
 import { CompanionDrawer } from "./CompanionDrawer";
 import { FitBadge } from "./FitBadge";
+import { ModelImportDialog } from "./ModelImportDialog";
 
 interface ModelLibraryViewProps {
   onUseModel: (path: string) => Promise<void>;
@@ -52,6 +54,7 @@ export function ModelLibraryView({ onUseModel }: ModelLibraryViewProps) {
   );
   const [pairing, setPairing] = useState<CompanionPairing | null>(null);
   const [quickPairing, setQuickPairing] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -185,6 +188,13 @@ export function ModelLibraryView({ onUseModel }: ModelLibraryViewProps) {
               spellCheck={false}
             />
           </div>
+          <Button
+            variant="secondary"
+            onClick={() => setImportOpen(true)}
+            icon={<FolderInput className="h-3.5 w-3.5" />}
+          >
+            Import models
+          </Button>
           <Button
             variant="secondary"
             onClick={() => void refresh()}
@@ -447,6 +457,14 @@ export function ModelLibraryView({ onUseModel }: ModelLibraryViewProps) {
         <Cpu className="h-3 w-3" />
         Scanned from your models folder. No manifest is uploaded anywhere.
       </div>
+
+      {importOpen ? (
+        <ModelImportDialog
+          open={importOpen}
+          onClose={() => setImportOpen(false)}
+          onImported={() => void refresh()}
+        />
+      ) : null}
 
       {pairing ? (
         <CompanionDrawer

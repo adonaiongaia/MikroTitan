@@ -1813,6 +1813,36 @@ fn detect_capabilities(
     }
 }
 
+/// Split GGUF files are one model, not N models. Keep the first shard as the
+/// library entry and hide the continuation files; the loader resolves the rest
+/// when it opens the first shard.
+fn is_secondary_gguf_shard(path: &Path) -> bool {
+    if !path
+        .extension()
+        .map(|ext| ext.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Some(stem) = path.file_stem().map(|stem| stem.to_string_lossy()) else {
+        return false;
+    };
+    let stem = stem.to_ascii_lowercase();
+    let Some((left, total)) = stem.rsplit_once("-of-") else {
+        return false;
+    };
+    let Ok(total) = total.parse::<u32>() else {
+        return false;
+    };
+    let Some(split_at) = left.rfind('-') else {
+        return false;
+    };
+    let Ok(index) = left[split_at + 1..].parse::<u32>() else {
+        return false;
+    };
+    total > 1 && index > 1
+}
+
 fn scan_library_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 4 || out.len() >= 400 {
         return;
@@ -1829,6 +1859,9 @@ fn scan_library_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if let Some(ext) = path.extension() {
             let ext = ext.to_string_lossy().to_ascii_lowercase();
             if ext == "jns" || ext == "gguf" {
+                if is_secondary_gguf_shard(&path) {
+                    continue;
+                }
                 out.push(path);
             }
         }
@@ -2311,6 +2344,31 @@ fn launch_external(url: &str) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_gguf_shards_are_not_library_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "mt-shards-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("model-00001-of-00003.gguf"), b"GGUF").unwrap();
+        fs::write(root.join("model-00002-of-00003.gguf"), b"GGUF").unwrap();
+        fs::write(root.join("single.gguf"), b"GGUF").unwrap();
+        let mut files = Vec::new();
+        scan_library_files(&root, 0, &mut files);
+        let names = files
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"model-00001-of-00003.gguf".into()));
+        assert!(names.contains(&"single.gguf".into()));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn parses_nvidia_smi_memory_across_devices() {

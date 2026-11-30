@@ -42,6 +42,7 @@ use crate::{
     error::{AppError, AppResult},
     mcp::{McpActivityEvent, McpRuntime, McpServerSpec},
     rag::{self, KnowledgeStore},
+    sandbox::SandboxMode,
     settings::SettingsStore,
     util::truncate_line,
 };
@@ -500,6 +501,7 @@ struct AgentRuntimeConfig {
     api_key: String,
     model: String,
     context_window: usize,
+    sandbox: SandboxMode,
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,6 +1359,7 @@ pub async fn agent_start(
         api_key: settings.api_key.clone(),
         model,
         context_window: active.context_window.max(512) as usize,
+        sandbox: SandboxMode::parse(&settings.agent_sandbox_mode),
     };
 
     let (control, journal) = manager.begin(&request.run_id, workspace.as_deref())?;
@@ -5782,6 +5785,7 @@ async fn run_command_tool(
         &cwd,
         Duration::from_secs(timeout),
         context.control,
+        context.config.sandbox,
     )
     .await
     .map(|outcome| outcome.output)
@@ -5797,15 +5801,11 @@ async fn run_shell(
     cwd: &Path,
     timeout: Duration,
     control: &RunControl,
+    sandbox: SandboxMode,
 ) -> Result<ShellOutcome, String> {
-    let mut process = tokio::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
-    if cfg!(windows) {
-        process.args(["/C", command]);
-    } else {
-        process.args(["-c", command]);
-    }
+    let std_process = crate::sandbox::shell_command(sandbox, cwd, command)?;
+    let mut process = tokio::process::Command::from(std_process);
     process
-        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -5925,6 +5925,7 @@ async fn run_verification(
         workspace,
         Duration::from_secs(VERIFY_TIMEOUT_SECS),
         context.control,
+        context.config.sandbox,
     )
     .await;
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -8207,6 +8208,7 @@ mod tests {
             &root,
             Duration::from_millis(300),
             &control,
+            SandboxMode::Off,
         ));
         assert!(result.is_err());
         assert!(result.err().unwrap().contains("timed out"));

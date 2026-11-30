@@ -45,6 +45,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   llama_cpu_threads: 0,
   llama_extra_args: "",
   llama_update_channel: "baseline",
+  agent_sandbox_mode: "off",
   ssd_streaming: false,
   ssd_cache_dir: "",
   top_k: 40,

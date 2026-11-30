@@ -31,6 +31,9 @@ import type {
   HfModel,
   HfQuant,
   HfRepoBundles,
+  GpuDoctorReport,
+  ImportResult,
+  ImportScan,
   KnowledgeCollection,
   KnowledgeCollectionDetail,
   RagIndexSummary,
@@ -48,6 +51,7 @@ import type {
   ModelVerification,
   MemoryFact,
   ProjectIngest,
+  SandboxStatus,
   SearchRequest,
   SetupReport,
   StorageBenchmark,
@@ -95,6 +99,7 @@ export const Events = {
   chatRagSources: "chat://rag-sources",
   appUpdateProgress: "app://update-progress",
   appUpdateAvailable: "app://update-available",
+  modelImportProgress: "model-import://progress",
 } as const;
 
 export const api = {
@@ -313,6 +318,11 @@ export const api = {
   libraryModels: () => invoke<LibraryModel[]>("library_models"),
   libraryDisk: () => invoke<LibraryDisk>("library_disk"),
   getHardwareProfile: () => invoke<HardwareProfile>("get_hardware_profile"),
+  runGpuDoctor: () => invoke<GpuDoctorReport>("run_gpu_doctor"),
+  getSandboxStatus: () => invoke<SandboxStatus>("get_sandbox_status"),
+  scanImportableModels: () => invoke<ImportScan>("scan_importable_models"),
+  importLocalModels: (ids: string[]) =>
+    invoke<ImportResult>("import_local_models", { ids }),
   /**
    * Estimate one quantization against this machine. `block_count` comes from a
    * GGUF header when one is available; otherwise the backend infers layers

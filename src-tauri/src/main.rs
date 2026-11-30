@@ -15,14 +15,17 @@ mod error;
 mod fit;
 mod gateway;
 mod gguf;
+mod gpu_doctor;
 mod huggingface;
 mod linux_media;
 mod logging;
 mod mcp;
 mod memory;
 mod native_audio;
+mod model_import;
 mod provision;
 mod rag;
+mod sandbox;
 mod settings;
 mod system;
 mod updater;
@@ -784,6 +787,10 @@ fn main() {
             fit::get_hardware_profile,
             fit::estimate_quant_fit,
             fit::auto_tune_for_model,
+            gpu_doctor::run_gpu_doctor,
+            model_import::scan_importable_models,
+            model_import::import_local_models,
+            sandbox::get_sandbox_status,
             agent::agent_start,
             agent::agent_resolve_approval,
             agent::agent_approval_rules,
