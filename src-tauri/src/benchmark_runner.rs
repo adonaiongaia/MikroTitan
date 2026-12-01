@@ -36,7 +36,7 @@ use tokio::{sync::Mutex, task::JoinHandle};
 use crate::{
     engines::{pid_alive, process_counters, EngineKind, EngineSupervisor},
     error::{AppError, AppResult},
-    settings::{expand_home, AppSettings, SettingsStore},
+    settings::{expand_home, AppSettings, SettingsStore, AUTO_GPU_LAYERS},
     system::{hardware_summary, HardwareSummary},
     util::{now_ms, truncate_line},
 };
@@ -62,7 +62,8 @@ pub struct BenchmarkTarget {
     /// A `.jns` file for Janas, a `.gguf` file for llama.cpp.
     pub model_path: String,
     pub ctx_size: u32,
-    /// llama.cpp `--n-gpu-layers`. Ignored by Janas.
+    /// llama.cpp `--n-gpu-layers`: -1 Auto, 0 CPU-only, N layers to offload.
+    /// Ignored by Janas.
     pub gpu_layers: i32,
     /// Shell-style extra arguments plus `KEY=value` environment overrides,
     /// for example `--cpu-moe` or `JANAS_ATTN=int16 JANAS_KV=8`.
@@ -680,9 +681,9 @@ fn validate_target(target: &BenchmarkTarget) -> AppResult<()> {
             target.label
         )));
     }
-    if !(0..=999).contains(&target.gpu_layers) {
+    if !(AUTO_GPU_LAYERS..=999).contains(&target.gpu_layers) {
         return Err(AppError::message(format!(
-            "Target \"{}\" has GPU layers outside 0–999.",
+            "Target \"{}\" has GPU layers outside -1–999 (Auto is -1).",
             target.label
         )));
     }
@@ -757,7 +758,9 @@ fn target_launch_settings(
                         .into(),
                 );
             }
-            if target.gpu_layers != 0 {
+            // Auto is the benchmark's default, not a request for Janas; only a
+            // positive count is worth reporting as ignored.
+            if target.gpu_layers > 0 {
                 warnings.push(
                     "GPU layers apply only to llama.cpp targets; Janas ignores `gpu_layers` for this run."
                         .into(),
@@ -769,7 +772,11 @@ fn target_launch_settings(
                 .to_string_lossy()
                 .to_string();
             settings.llama_ctx_size = target.ctx_size.clamp(512, 1_048_576);
-            settings.llama_gpu_layers = target.gpu_layers.clamp(0, 999);
+            settings.llama_gpu_layers = target.gpu_layers.clamp(AUTO_GPU_LAYERS, 999);
+            // A count above the model's real block count asks llama.cpp for
+            // layers that do not exist. Cap it the same way the settings
+            // control does; Auto and an explicit 0 are left alone.
+            settings.clamp_gpu_layers_to_model();
             settings.llama_extra_args = shell_words::join(&arguments);
             // A projector, draft model or MTP head from the previous target's
             // bundle would leak a different file into this measurement. The
@@ -2568,7 +2575,11 @@ pub fn render_markdown(suite: &BenchmarkSuite) -> String {
                 .unwrap_or_else(|| "—".into()),
             target.ctx_size,
             if target.engine == EngineKind::Llama {
-                target.gpu_layers.to_string()
+                if target.gpu_layers < 0 {
+                    "auto".into()
+                } else {
+                    target.gpu_layers.to_string()
+                }
             } else {
                 "n/a".into()
             },
@@ -2859,6 +2870,32 @@ mod tests {
         assert!(settings.llama_draft_path.is_empty());
         assert_eq!(settings.launch_env.len(), 1);
         assert_eq!(settings.launch_env[0].0, "JANAS_ATTN");
+    }
+
+    #[test]
+    fn target_launch_settings_keep_auto_offload() {
+        let base = AppSettings::default();
+        let target = BenchmarkTarget {
+            id: "llama-auto".into(),
+            label: "llama Auto".into(),
+            engine: EngineKind::Llama,
+            model_path: "/models/missing.gguf".into(),
+            ctx_size: 4096,
+            gpu_layers: AUTO_GPU_LAYERS,
+            extra_flags: String::new(),
+        };
+        let (settings, _) = target_launch_settings(&base, &target).expect("settings");
+        // Auto must survive as Auto: clamping it to 0 pins the CPU and is the
+        // difference between a GPU chat run and a CPU benchmark.
+        assert_eq!(settings.llama_gpu_layers, AUTO_GPU_LAYERS);
+    }
+
+    #[test]
+    fn markdown_reports_auto_gpu_offload() {
+        let mut suite = sample_suite(40.0, 25.0);
+        suite.targets[1].gpu_layers = AUTO_GPU_LAYERS;
+        let markdown = render_markdown(&suite);
+        assert!(markdown.contains("| auto |"));
     }
 
     #[test]

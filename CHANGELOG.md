@@ -4,7 +4,20 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
-## [Unreleased]
+## [0.2.3] - Unreleased
+
+### Added
+
+- **Managed AppImage recovery.** Settings → Recovery and shortcuts discovers only regular, non-symlink `.MikroTitan_<version>_(amd64|x86_64).AppImage.bak` files beside the running AppImage. It can revert to an older managed backup, park the current build as a visible `.park` recovery point, retarget shortcuts, and remove the replaced AppImage. Cleanup keeps the applicable `.bak` recovery point (the highest older backup, or the newest valid backup when none is older), removes invalid regular managed files, and reclaims parked builds; its confirmation names the file that will actually remain, or says that no `.bak` will be kept. A newer parked build can be restored from the same selector, and the recovery card refreshes after an install.
+- **Desktop launcher repair and sync.** The updater retargets existing `Exec`/`TryExec` entries during install and after a revert. A full repair action updates MikroTitan-named entries that point at an older AppImage in the current directory, and a managed `mikrotitan.desktop` can be created or synchronized without touching unmanaged entries.
+
+### Fixed
+
+- **Benchmarks no longer pin llama.cpp to the CPU.** A benchmark target started at 0 GPU layers, and 0 is an explicit CPU-only request, so a model that ran at GPU speed in chat was measured several times slower in the side-by-side bench (and the launch warned that it had been forced onto the CPU). Targets now start on Auto and offer the same layer-capped control as chat; explicit counts are capped to the model's real block count by both the UI and the runner, and the matrix and Markdown report show `auto` instead of a misleading number.
+- **The release manifests now agree on 0.2.3.** The recovery slice was already documented as 0.2.3, but the six manifest entries checked by the build guard still said 0.2.2, so the AppImage carried the old version. They now all report 0.2.3.
+- **An install failure no longer moves the running AppImage.** The updater copies or hard-links the current file to its managed `.bak`, installs the versioned staged file, and removes the provisional backup if that rename fails. Existing shortcuts are retargeted before the old path is removed, so a failed rewrite keeps a launchable previous build.
+
+## [0.2.2] - 2026-11-30
 
 ### Added
 
@@ -15,6 +28,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Split GGUF shards are one library entry.** The model library now hides continuation shards (`-00002-of-00003`) and keeps the first shard as the model, instead of listing every shard as a separate model.
+
+### Fixed
+
+- **The AppImage label and the app now report the same version.** `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json` all carry `0.2.2`, so the bundle filename, desktop label, Settings version and updater comparison agree. A rebuild under the previous version is no longer offered as an update.
+- **In-place updates change the installed filename.** The updater now installs the release under its versioned asset name instead of replacing the old file's contents, and **Restart now** launches that new path. A startup migration fixes an AppImage left under an older filename by the previous updater, so the desktop label catches up after the first 0.2.2 update.
 
 ## [0.2.1] - 2026-11-30
 

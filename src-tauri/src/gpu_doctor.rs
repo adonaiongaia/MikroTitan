@@ -18,7 +18,7 @@ use crate::{
     engines::{managed_bin_dir, ActiveEngineInfo, EngineKind, EngineSupervisor},
     error::{AppError, AppResult},
     fit::{hardware_profile, GpuBackend, HardwareProfile},
-    provision::{GpuInfo, PlatformProfile, Provisioner, ReleaseChoice, SetupReport, SetupStatus},
+    provision::{GpuInfo, PlatformProfile, Provisioner, SetupReport, SetupStatus},
     settings::{AppSettings, SettingsStore, AUTO_GPU_LAYERS},
     util::now_ms,
 };
@@ -624,6 +624,7 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provision::ReleaseChoice;
 
     fn cuda_machine() -> HardwareProfile {
         HardwareProfile {

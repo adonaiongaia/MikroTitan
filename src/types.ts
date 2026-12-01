@@ -99,8 +99,45 @@ export interface AppUpdateProgress {
 }
 
 export interface AppUpdateInstallResult {
+  action: "installed" | "reverted" | "restored";
   installed_path: string;
   backup_path: string | null;
+  cleanup_warning: string | null;
+  message: string;
+}
+
+export interface AppUpdateBackup {
+  file_name: string;
+  kind: "backup" | "park";
+  version: string;
+  bytes: number;
+  modified_ms: number | null;
+  can_revert: boolean;
+  can_restore: boolean;
+}
+
+export interface AppUpdateRemovedBackup {
+  file_name: string;
+  bytes: number;
+}
+
+export interface AppUpdateCleanupResult {
+  removed: AppUpdateRemovedBackup[];
+  kept: string | null;
+  freed_bytes: number;
+}
+
+export interface AppUpdateCleanupPreview {
+  kept: string | null;
+  other_backup_count: number;
+  parked_count: number;
+  invalid_count: number;
+}
+
+export interface DesktopLauncherStatus {
+  managed_path: string | null;
+  stale_count: number;
+  repaired_count: number;
   message: string;
 }
 

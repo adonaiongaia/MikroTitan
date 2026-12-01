@@ -461,7 +461,9 @@ export function BenchmarkMatrix({
                   <span className="font-mono text-slate-300">
                     {result.engine === "janas"
                       ? "n/a"
-                      : (target?.gpu_layers ?? 0)}
+                      : (target?.gpu_layers ?? 0) < 0
+                        ? "auto"
+                        : (target?.gpu_layers ?? 0)}
                   </span>
                 </p>
                 <p className="col-span-2 truncate text-slate-500">

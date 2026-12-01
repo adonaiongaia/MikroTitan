@@ -3,8 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveEngineInfo,
   AgentApprovalReply,
+  AppUpdateBackup,
+  AppUpdateCleanupPreview,
+  AppUpdateCleanupResult,
   AppUpdateInfo,
   AppUpdateInstallResult,
+  DesktopLauncherStatus,
   AutoTuneResult,
   AgentRunRequest,
   AgentUndoResult,
@@ -145,6 +149,28 @@ export const api = {
   /** Drain a startup notice queued before the UI listener existed. */
   takeAppUpdateNotice: () =>
     invoke<AppUpdateInfo | null>("take_app_update_notice"),
+  listUpdateBackups: () =>
+    invoke<AppUpdateBackup[]>("list_update_backups"),
+  revertAppUpdate: (fileName: string) =>
+    invoke<AppUpdateInstallResult>("revert_app_update", {
+      file_name: fileName,
+    }),
+  restoreUpdatePark: (fileName: string) =>
+    invoke<AppUpdateInstallResult>("restore_update_park", {
+      file_name: fileName,
+    }),
+  previewUpdateCleanup: () =>
+    invoke<AppUpdateCleanupPreview>("preview_update_cleanup"),
+  cleanupUpdateBackups: (expectedPreview: AppUpdateCleanupPreview) =>
+    invoke<AppUpdateCleanupResult>("cleanup_update_backups", {
+      expected_preview: expectedPreview,
+    }),
+  getDesktopLauncherStatus: () =>
+    invoke<DesktopLauncherStatus>("get_desktop_launcher_status"),
+  repairDesktopShortcuts: () =>
+    invoke<DesktopLauncherStatus>("repair_desktop_shortcuts"),
+  createDesktopShortcut: () =>
+    invoke<DesktopLauncherStatus>("create_desktop_shortcut"),
 
   startGateway: () => invoke<GatewayStatus>("start_gateway"),
   stopGateway: () => invoke<GatewayStatus>("stop_gateway"),

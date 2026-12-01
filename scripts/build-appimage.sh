@@ -23,7 +23,7 @@ fi
 # Tauri's GStreamer bundling plugin shells out to patchelf, but linuxdeploy's
 # embedded copy is not on PATH. Prefer the system tool, then the workspace-local
 # copy used by this host.
-if ! command -v patchelf >/dev/null 2>&1; then
+if [[ "${1:-}" != "--check-versions" ]] && ! command -v patchelf >/dev/null 2>&1; then
   if [[ -x "$ROOT/.tools/patchelf/usr/bin/patchelf" ]]; then
     export PATH="$ROOT/.tools/patchelf/usr/bin:$PATH"
   else
@@ -46,11 +46,41 @@ if [[ -d "$GTK_LIBDIR/gtk-3.0" ]]; then
   export LD_GTK_LIBRARY_PATH="$GTK_LIBDIR"
 fi
 
+# Keep every release version in lockstep before spending time on a build. The
+# desktop label comes from the AppImage filename, Settings and the updater
+# comparison come from different manifests, and Cargo.lock only catches up after
+# `cargo check`. This is in the tracked build script so a release cannot silently
+# ship as 0.2.2 while one manifest still says 0.2.0.
+TAURI_VERSION="$(node -p 'require("./src-tauri/tauri.conf.json").version')"
+PACKAGE_VERSION="$(node -p 'require("./package.json").version')"
+PACKAGE_LOCK_VERSION="$(node -p 'require("./package-lock.json").version')"
+PACKAGE_LOCK_ROOT_VERSION="$(node -p 'require("./package-lock.json").packages[""].version')"
+CARGO_VERSION="$(awk '/^\[package\]/{package=1} package && /^version[[:space:]]*=[[:space:]]*"/{gsub(/"/,"",$3); print $3; exit}' src-tauri/Cargo.toml)"
+CARGO_LOCK_VERSION="$(awk '/^name = "janas-studio"$/{package=1} package && /^version[[:space:]]*=[[:space:]]*"/{gsub(/"/,"",$3); print $3; exit}' src-tauri/Cargo.lock)"
+VERSION="$TAURI_VERSION"
+VERSIONS=(
+  "package.json:$PACKAGE_VERSION"
+  "package-lock.json:$PACKAGE_LOCK_VERSION"
+  "package-lock.json packages[\"\"]:$PACKAGE_LOCK_ROOT_VERSION"
+  "src-tauri/Cargo.toml:$CARGO_VERSION"
+  "src-tauri/Cargo.lock:$CARGO_LOCK_VERSION"
+  "src-tauri/tauri.conf.json:$TAURI_VERSION"
+)
+for entry in "${VERSIONS[@]}"; do
+  file="${entry%%:*}"
+  value="${entry#*:}"
+  printf '  %-10s %s\n' "$value" "$file"
+  if [[ "$value" != "$TAURI_VERSION" ]]; then
+    echo "Release versions disagree ($file is $value, tauri.conf.json is $TAURI_VERSION). Bump every manifest together." >&2
+    exit 1
+  fi
+done
+if [[ "${1:-}" == "--check-versions" ]]; then
+  exit 0
+fi
+
 BUNDLE_DIR="$ROOT/src-tauri/target/release/bundle/appimage"
 APPDIR="$BUNDLE_DIR/MikroTitan.AppDir"
-# Read the version Tauri puts in the bundle filename, so a release bump cannot
-# leave this check pointing at the previous artifact.
-VERSION="$(node -p 'require("./src-tauri/tauri.conf.json").version')"
 ARTIFACT="$BUNDLE_DIR/MikroTitan_${VERSION}_amd64.AppImage"
 
 # The fake server is a test-only binary. Remove stale Cargo/bundle copies left

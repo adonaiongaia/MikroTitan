@@ -227,10 +227,34 @@ client = OpenAI(base_url="${apiBase}", api_key="${apiKey}")
           description={
             form.api_key.trim()
               ? "Exposes the gateway over unencrypted HTTP on all interfaces, so use it only on a trusted network. Requests still require the Local API key."
-              : "Add a Local API key in Settings before exposing the gateway. LAN mode uses unencrypted HTTP and is only for a trusted network."
+              : "Add the Local API key below before exposing the gateway. LAN mode uses unencrypted HTTP and is only for a trusted network."
           }
           disabled={busy || (!form.gateway_expose_lan && !form.api_key.trim())}
         />
+
+        <div className="grid gap-2 border-t border-white/5 pt-4 md:grid-cols-[180px_minmax(0,1fr)] md:gap-5">
+          <div>
+            <p className="text-[11px] font-medium text-slate-300">
+              Local API key
+            </p>
+            <p className="mt-0.5 text-[9.5px] leading-4 text-slate-600">
+              Optional. Passed to janas-server as{" "}
+              <span className="font-mono">--api-key</span> and required for
+              gateway bearer authentication.
+            </p>
+          </div>
+          <div className="min-w-0">
+            <input
+              type="password"
+              value={form.api_key}
+              onChange={(event) => update("api_key", event.target.value)}
+              placeholder="none"
+              className="field font-mono text-[11px]"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </div>
+        </div>
 
         <div className="grid gap-2 border-t border-white/5 pt-4 md:grid-cols-[180px_minmax(0,1fr)] md:gap-5">
           <div>

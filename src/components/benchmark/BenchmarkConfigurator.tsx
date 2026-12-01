@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Gauge, Plus, Trash2 } from "lucide-react";
 
 import { Button } from "../ui/Button";
+import { AUTO_GPU_LAYERS, GpuOffloadControl } from "../ui/GpuOffloadControl";
 import { Toggle } from "../ui/Toggle";
 import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
@@ -40,7 +41,9 @@ function targetFor(model: LibraryModel): BenchmarkTarget {
     engine: engineFor(model.path),
     model_path: model.path,
     ctx_size: 16_384,
-    gpu_layers: 0,
+    // Auto, like chat: an explicit 0 pins the benchmark to the CPU and makes
+    // its tokens-per-second incomparable with a GPU chat run.
+    gpu_layers: AUTO_GPU_LAYERS,
     extra_flags: "",
   };
 }
@@ -305,27 +308,24 @@ export function BenchmarkConfigurator({
                   }
                 />
               </label>
-              <label className="block">
-                <span className="label">GPU layers</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={999}
-                  className="field mt-1.5 font-mono disabled:opacity-40"
-                  value={target.gpu_layers}
-                  disabled={running || target.engine === "janas"}
-                  onChange={(event) =>
-                    updateTarget(index, {
-                      gpu_layers: Number(event.target.value),
-                    })
-                  }
-                />
-                <span className="mt-1 block text-[10px] text-slate-600">
-                  {target.engine === "janas"
-                    ? "Used by llama.cpp targets only."
-                    : "0 keeps every layer on the CPU."}
-                </span>
-              </label>
+              <div className="block md:col-span-2">
+                <span className="label">GPU offload</span>
+                <div className="mt-2">
+                  <GpuOffloadControl
+                    modelPath={target.model_path}
+                    value={target.gpu_layers}
+                    onChange={(value) =>
+                      updateTarget(index, { gpu_layers: value })
+                    }
+                    disabled={running || target.engine === "janas"}
+                  />
+                </div>
+                {target.engine === "janas" ? (
+                  <span className="mt-1 block text-[10px] text-slate-600">
+                    Used by llama.cpp targets only.
+                  </span>
+                ) : null}
+              </div>
               <label className="block md:col-span-2">
                 <span className="label">Extra flags</span>
                 <input

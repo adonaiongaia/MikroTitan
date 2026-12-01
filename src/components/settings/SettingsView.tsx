@@ -41,6 +41,7 @@ import { GatewayPanel } from "./GatewayPanel";
 import { SetupPanel } from "./SetupPanel";
 import { ThemePicker } from "./ThemePicker";
 import { UpdatePanel } from "./UpdatePanel";
+import { UpdateRecovery } from "./UpdateRecovery";
 import { VoiceSettings } from "./VoiceSettings";
 import { StatusPill } from "../ui/StatusPill";
 
@@ -76,6 +77,7 @@ export function SettingsView({ engine }: SettingsViewProps) {
     useState<BinaryInstallResult | null>(null);
   const [llamaProgress, setLlamaProgress] =
     useState<BinaryProgress | null>(null);
+  const [updateRecoveryRevision, setUpdateRecoveryRevision] = useState(0);
 
   useEffect(() => {
     setForm(settings);
@@ -376,7 +378,11 @@ export function SettingsView({ engine }: SettingsViewProps) {
 
         <ChatHistoryPanel />
 
-        <UpdatePanel />
+        <UpdatePanel
+          onInstalled={() => setUpdateRecoveryRevision((value) => value + 1)}
+        />
+
+        <UpdateRecovery refreshKey={updateRecoveryRevision} />
 
         <Section
           title="Inference engine"
@@ -1005,20 +1011,6 @@ export function SettingsView({ engine }: SettingsViewProps) {
                 spellCheck={false}
               />
             </div>
-          </Row>
-
-          <Row
-            label="Local API key"
-            hint="Optional. Passed as --api-key and used for chat requests."
-          >
-            <input
-              type="password"
-              value={form.api_key}
-              onChange={(event) => update("api_key", event.target.value)}
-              placeholder="none"
-              className="field font-mono text-[11px]"
-              spellCheck={false}
-            />
           </Row>
         </Section>
 

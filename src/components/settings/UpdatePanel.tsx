@@ -24,7 +24,7 @@ import type {
 import { Button } from "../ui/Button";
 
 /** Update status and in-place AppImage controls, rendered in Settings. */
-export function UpdatePanel() {
+export function UpdatePanel({ onInstalled }: { onInstalled?: () => void }) {
   const [info, setInfo] = useState<AppUpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -76,7 +76,9 @@ export function UpdatePanel() {
     setProgress(null);
     setResult(null);
     try {
-      setResult(await api.installAppUpdate());
+      const installed = await api.installAppUpdate();
+      setResult(installed);
+      onInstalled?.();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -106,8 +108,9 @@ export function UpdatePanel() {
         <div>
           <h3 className="text-[12px] font-semibold text-white">Updates</h3>
           <p className="mt-1 text-[10px] leading-4 text-slate-600">
-            Checks the public GitHub release list. The AppImage is replaced in
-            place and the previous copy is kept as a hidden .bak file.
+            Checks the public GitHub release list. The versioned AppImage is
+            installed beside the running one and the previous copy is kept as a
+            hidden .bak file.
           </p>
         </div>
         <Button
@@ -241,6 +244,12 @@ export function UpdatePanel() {
             {result.backup_path ? (
               <p className="mt-0.5 truncate font-mono text-[9px] opacity-70">
                 previous: {result.backup_path}
+              </p>
+            ) : null}
+            {result.cleanup_warning ? (
+              <p className="mt-1 flex items-start gap-1 text-[9.5px] leading-4 text-amber-200/90">
+                <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                <span className="min-w-0">{result.cleanup_warning}</span>
               </p>
             ) : null}
           </div>

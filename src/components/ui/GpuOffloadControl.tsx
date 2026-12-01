@@ -4,7 +4,7 @@ import { api } from "../../lib/api";
 
 const ALL_LAYERS = 999;
 /** Mirror of `settings::AUTO_GPU_LAYERS`: let the engine fit the offload. */
-const AUTO_LAYERS = -1;
+export const AUTO_GPU_LAYERS = -1;
 
 function useGgufLayerCount(modelPath: string) {
   const [layerCount, setLayerCount] = useState<number | null>(null);
@@ -105,7 +105,7 @@ export function GpuOffloadControl({
           aria-checked={isAuto}
           aria-label="Fit GPU offload automatically"
           disabled={disabled}
-          onClick={() => onChange(isAuto ? limit : AUTO_LAYERS)}
+          onClick={() => onChange(isAuto ? limit : AUTO_GPU_LAYERS)}
           className={
             isAuto
               ? "rounded-lg border border-acid-400/30 bg-acid-400/10 px-2 py-1 text-[9.5px] font-medium text-acid-200 transition disabled:opacity-40"

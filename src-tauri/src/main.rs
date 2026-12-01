@@ -7,6 +7,7 @@ mod chat_store;
 mod companions;
 mod converter;
 mod capabilities;
+mod desktop_launcher;
 mod engine;
 mod engines;
 #[cfg(test)]
@@ -617,6 +618,10 @@ fn main() {
             app.manage(binaries.clone());
             app.manage(provisioner.clone());
             let updater_state = Arc::new(updater::UpdaterState::default());
+            updater::migrate_installed_filename(&updater_state);
+            if let Some(current) = updater::appimage_path() {
+                let _ = desktop_launcher::sync_managed_launcher(&current);
+            }
             app.manage(updater_state.clone());
             app.manage(Arc::new(ConverterManager::new()));
             app.manage(Arc::new(DownloadManager::new()));
@@ -784,6 +789,14 @@ fn main() {
             updater::install_app_update,
             updater::restart_app,
             updater::take_app_update_notice,
+            updater::backups::list_update_backups,
+            updater::backups::preview_update_cleanup,
+            updater::backups::revert_app_update,
+            updater::backups::restore_update_park,
+            updater::backups::cleanup_update_backups,
+            desktop_launcher::get_desktop_launcher_status,
+            desktop_launcher::repair_desktop_shortcuts,
+            desktop_launcher::create_desktop_shortcut,
             fit::get_hardware_profile,
             fit::estimate_quant_fit,
             fit::auto_tune_for_model,
