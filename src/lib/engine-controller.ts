@@ -31,9 +31,51 @@ export function samplingForRequest(preferences: EnginePreferences) {
   };
 }
 
+/** A drafter architecture that runs through its own `--spec-type` mode.
+ * Mirrors `companions::draft_spec_type` in Rust. */
+export function draftSpecType(
+  architecture: string | null | undefined,
+): string | null {
+  switch ((architecture ?? "").trim().toLowerCase()) {
+    case "dflash":
+      return "draft-dflash";
+    case "dflash2":
+      return "draft-dflash2";
+    case "eagle3":
+      return "draft-eagle3";
+    case "dspark":
+      return "draft-dspark";
+    case "lilicorr":
+      return "draft-lilicorr";
+    default:
+      return null;
+  }
+}
+
+/**
+ * The `--spec-type` the adapter will launch. A file in the MTP head slot is
+ * native MTP; a file in the draft slot keeps the drafter's own mode even when
+ * Speculation is MTP, because llama.cpp exits if a drafter is sent as
+ * `draft-mtp`.
+ */
+export function effectiveSpecType(
+  mode: string,
+  draftPath: string,
+  mtpPath: string,
+  draftMode?: string | null,
+): string | null {
+  if (mode === "off") return "none";
+  if (draftPath.trim()) return draftMode ?? "draft-simple";
+  if (mtpPath.trim()) return "draft-mtp";
+  return mode === "mtp" ? "draft-mtp" : null;
+}
+
 /** Runtime flags surfaced in the panel. The authoritative mapping lives in
  * Rust; this preview keeps the UI honest about what will be launched. */
-export function llamaRuntimePreview(settings: AppSettings): string[] {
+export function llamaRuntimePreview(
+  settings: AppSettings,
+  draftMode?: string | null,
+): string[] {
   const args = [
     "--n-gpu-layers",
     settings.llama_gpu_layers < 0 ? "auto" : String(settings.llama_gpu_layers),
@@ -50,27 +92,30 @@ export function llamaRuntimePreview(settings: AppSettings): string[] {
   if (settings.llama_mmproj_path.trim()) {
     args.push("--mmproj", settings.llama_mmproj_path.trim());
   }
-  if (settings.llama_mtp_mode === "mtp") {
-    args.push("--spec-type", "draft-mtp");
-  } else if (settings.llama_mtp_mode === "off") {
-    args.push("--spec-type", "none");
-  }
   const draftModel =
     settings.llama_mtp_mode === "mtp"
       ? settings.llama_mtp_path.trim() || settings.llama_draft_path.trim()
       : settings.llama_draft_path.trim() || settings.llama_mtp_path.trim();
-  if (draftModel) {
+  const specType = effectiveSpecType(
+    settings.llama_mtp_mode,
+    settings.llama_draft_path,
+    settings.llama_mtp_path,
+    draftMode,
+  );
+  if (specType) args.push("--spec-type", specType);
+  // Off disables speculation even when a draft model is still selected.
+  if (draftModel && settings.llama_mtp_mode !== "off") {
     args.push("--spec-draft-model", draftModel);
-    args.push("--draft-max", String(settings.llama_draft_max ?? 8));
+    args.push("--spec-draft-n-max", String(settings.llama_draft_max ?? 8));
     if ((settings.llama_draft_min ?? 0) > 0) {
-      args.push("--draft-min", String(settings.llama_draft_min));
+      args.push("--spec-draft-n-min", String(settings.llama_draft_min));
     }
     if (
       settings.llama_draft_p_min != null &&
       settings.llama_draft_p_min > 0 &&
       settings.llama_draft_p_min < 1
     ) {
-      args.push("--draft-p-min", settings.llama_draft_p_min.toFixed(2));
+      args.push("--spec-draft-p-min", settings.llama_draft_p_min.toFixed(2));
     }
     if (settings.llama_drafts_on === "cpu") {
       args.push("--spec-draft-device", "none");

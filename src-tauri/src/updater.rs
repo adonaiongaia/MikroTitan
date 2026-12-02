@@ -1830,8 +1830,9 @@ mod tests {
         ));
         fs::create_dir_all(&root).expect("create wrapper test directory");
         let old = root.join("MikroTitan_0.2.0_amd64.AppImage");
-        let installed = root.join("MikroTitan_0.2.3_amd64.AppImage");
-        fs::write(&old, b"\x7fELF 0.2.3").expect("write old AppImage");
+        let version = env!("CARGO_PKG_VERSION");
+        let installed = root.join(format!("MikroTitan_{version}_amd64.AppImage"));
+        fs::write(&old, format!("\x7fELF {version}")).expect("write old AppImage");
         let previous = env::var_os("APPIMAGE");
         env::set_var("APPIMAGE", &old);
         let state = UpdaterState::default();
@@ -1843,7 +1844,10 @@ mod tests {
             Some(installed.clone().into_os_string())
         );
         assert_eq!(state.restart_path(), Some(installed.clone()));
-        assert_eq!(fs::read(&installed).expect("read migrated"), b"\x7fELF 0.2.3");
+        assert_eq!(
+            fs::read(&installed).expect("read migrated"),
+            format!("\x7fELF {version}").as_bytes()
+        );
         assert!(!old.exists());
 
         match previous {

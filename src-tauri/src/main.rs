@@ -778,6 +778,7 @@ fn main() {
             companions::save_model_bundle,
             companions::delete_model_bundle,
             companions::apply_model_bundle,
+            companions::choose_llama_model,
             companions::pair_model_companions,
             mcp::mcp_probe,
             engines::binary::download_and_extract_binary,

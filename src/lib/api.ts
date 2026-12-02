@@ -388,6 +388,8 @@ export const api = {
     invoke<AppSettings>("delete_model_bundle", { id }),
   applyModelBundle: (id: string) =>
     invoke<AppSettings>("apply_model_bundle", { id }),
+  chooseLlamaModel: (path: string) =>
+    invoke<AppSettings>("choose_llama_model", { path }),
   pairModelCompanions: (
     mainPath: string,
     mmprojPath?: string | null,

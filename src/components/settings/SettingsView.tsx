@@ -527,7 +527,7 @@ export function SettingsView({ engine }: SettingsViewProps) {
 
           <Row
             label="MTP / speculation"
-            hint="--spec-type: MTP uses the model's multi-token-prediction heads. Auto keeps llama.cpp's default; Off sends --spec-type none."
+            hint="--spec-type: MTP uses the model's multi-token-prediction heads. Auto sends --spec-type draft-simple when a draft model is set (llama.cpp otherwise defaults to none) and nothing when it is not; Off sends --spec-type none."
           >
             <select
               value={form.llama_mtp_mode}
@@ -569,7 +569,7 @@ export function SettingsView({ engine }: SettingsViewProps) {
 
           <Row
             label="Draft model"
-            hint="--spec-draft-model: a smaller same-family GGUF that drafts tokens for speculative decoding. It shares llama.cpp's single draft slot with the MTP head file, so set just one."
+            hint="--spec-draft-model: a smaller same-family GGUF that drafts tokens for speculative decoding. Pair it with --spec-type draft-simple (done automatically in Auto) or llama.cpp loads it and never uses it. It shares the single draft slot with the MTP head file, so set just one."
           >
             <div className="flex gap-2">
               <input

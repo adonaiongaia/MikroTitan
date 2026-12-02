@@ -74,8 +74,9 @@ pub struct AppSettings {
     /// accept image content parts in chat requests.
     pub llama_mmproj_path: String,
     /// llama.cpp only: `--spec-type draft-mtp` uses the multi-token-prediction
-    /// heads that ship with the selected model. "auto" leaves the build's own
-    /// default (no speculation), "off" passes `--spec-type none`.
+    /// heads that ship with the selected model. "auto" names `draft-simple`
+    /// when a plain draft model is set (llama.cpp's own default is `none`) and
+    /// passes no type otherwise, "off" passes `--spec-type none`.
     pub llama_mtp_mode: String,
     /// llama.cpp only: MTP heads that live in a separate GGUF. It is handed to
     /// llama.cpp as the speculative draft model alongside `draft-mtp`.
@@ -83,11 +84,14 @@ pub struct AppSettings {
     /// llama.cpp only: `--spec-draft-model`, a smaller same-family GGUF used
     /// for speculative decoding.
     pub llama_draft_path: String,
-    /// `--draft-max`: how many tokens the draft model proposes per step.
+    /// `--spec-draft-n-max`: how many tokens the draft model proposes per step.
+    /// Older builds that still accept `--draft-max` get that spelling instead.
     pub llama_draft_max: u32,
-    /// `--draft-min`: the shortest draft run accepted for a speculative step.
+    /// `--spec-draft-n-min`: the shortest draft run accepted for a speculative
+    /// step (legacy `--draft-min` on builds that still accept it).
     pub llama_draft_min: u32,
-    /// `--draft-p-min`: the minimum draft probability llama.cpp keeps.
+    /// `--spec-draft-p-min`: the minimum draft probability llama.cpp keeps
+    /// (legacy `--draft-p-min` alias on older builds).
     pub llama_draft_p_min: f32,
     /// llama.cpp only: where the draft model runs. "auto", "cpu"
     /// (`--spec-draft-device none`) or "gpu" (`--spec-draft-ngl all`).

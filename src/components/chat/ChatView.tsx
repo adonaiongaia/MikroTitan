@@ -126,7 +126,7 @@ export function ChatView({
   onOpenKnowledge,
   onOpenSettings,
 }: ChatViewProps) {
-  const { settings, save } = useSettings();
+  const { settings, save, setSettings } = useSettings();
   const [whisperStatus, setWhisperStatus] = useState<WhisperStatus | null>(null);
   const refreshWhisper = useCallback(async () => {
     try {
@@ -216,6 +216,7 @@ export function ChatView({
   const [switchingModel, setSwitchingModel] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const [visionGuard, setVisionGuard] = useState<CompanionPairing | null>(null);
+  const [visionStale, setVisionStale] = useState(false);
   const [visionBusy, setVisionBusy] = useState(false);
   const [sessionsCollapsed, setSessionsCollapsed] = usePersistentState(
     "janas.ui.sessionsCollapsed",
@@ -461,9 +462,13 @@ export function ChatView({
   // parts once llama.cpp has loaded its matching `--mmproj` projector. Inspect
   // the active model as soon as an image is queued instead of letting the
   // request fail on the server.
+  const configuredProjector = settings?.llama_mmproj_path.trim() ?? "";
+  const launchedProjector = engine.active?.mmproj_path?.trim() ?? "";
+
   useEffect(() => {
     if (!images.length || activeKind !== "llama" || !llamaModelPath) {
       setVisionGuard(null);
+      setVisionStale(false);
       return;
     }
     let cancelled = false;
@@ -471,19 +476,35 @@ export function ChatView({
       .inspectModelCompanions(llamaModelPath)
       .then((pairing) => {
         if (cancelled) return;
-        setVisionGuard(
-          pairing.main.role === "vision_main" && !pairing.vision.bound_path
-            ? pairing
-            : null,
+        const vision = pairing.main.role === "vision_main";
+        setVisionGuard(vision && !pairing.vision.bound_path ? pairing : null);
+        // A projector bound after llama.cpp started is not loaded yet: the
+        // running child keeps rejecting images until it restarts.
+        setVisionStale(
+          vision &&
+            Boolean(pairing.vision.bound_path) &&
+            engine.active != null &&
+            launchedProjector !== configuredProjector,
         );
       })
       .catch(() => {
-        if (!cancelled) setVisionGuard(null);
+        if (!cancelled) {
+          setVisionGuard(null);
+          setVisionStale(false);
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [images.length, activeKind, llamaModelPath, settings?.llama_mmproj_path]);
+  }, [
+    images.length,
+    activeKind,
+    llamaModelPath,
+    settings?.llama_mmproj_path,
+    engine.active,
+    launchedProjector,
+    configuredProjector,
+  ]);
 
   const chooseModel = useCallback(
     async (path: string) => {
@@ -510,7 +531,10 @@ export function ChatView({
       setSwitchingModel(true);
       setModelError(null);
       try {
-        await save({ ...settings, llama_model_path: path });
+        // Same rule as Library → Use: a saved bundle comes along, and a model
+        // without one drops the previous projector and draft instead of
+        // launching llama.cpp with another model's companions.
+        setSettings(await api.chooseLlamaModel(path));
         await loadModels();
         if (engine.snapshot.pid !== null) await engine.stop();
         await engine.switchTo("llama");
@@ -719,10 +743,13 @@ export function ChatView({
     if (!visionGuard || !projector) return;
     setVisionBusy(true);
     try {
+      // Only carry a draft that already belongs to this main model. The draft
+      // in settings may be paired with the model that was loaded before, and
+      // passing it here makes bundle validation reject the whole pairing.
       const next = await api.pairModelCompanions(
         visionGuard.main.path,
         projector,
-        settings?.llama_draft_path.trim() || null,
+        visionGuard.draft.bound_path ?? null,
         settings?.llama_draft_max ?? 8,
       );
       await save(next);
@@ -929,9 +956,11 @@ export function ChatView({
   const handleSend = useCallback(async (override?: string) => {
     const text = (override ?? input).trim();
     if (!text || chat.busy || !ready) return;
-    if (images.length && visionGuard) {
+    if (images.length && (visionGuard || visionStale)) {
       chat.setError(
-        "This vision model needs an mmproj projector before it can read images. Use the pairing banner under the composer, then send again.",
+        visionStale
+          ? "The projector bound in Settings is not loaded in the running llama.cpp. Restart the engine with the banner button, then send again."
+          : "This vision model needs an mmproj projector before it can read images. Use the pairing banner under the composer, then send again.",
       );
       return;
     }
@@ -1012,6 +1041,7 @@ export function ChatView({
     preferences.internet,
     ready,
     visionGuard,
+    visionStale,
     workspaceRoot,
   ]);
 
@@ -1145,7 +1175,7 @@ export function ChatView({
         return {
           id,
           kind: "message",
-          label: `${message.role === "user" ? "You" : "Janas"} · ${message.content.trim().slice(0, 64)}`,
+          label: `${message.role === "user" ? "You" : "Mikro"} · ${message.content.trim().slice(0, 64)}`,
           tokens: estimateTokens(message.content) + 8,
           detail: new Date(message.created_at).toLocaleTimeString([], {
             hour: "2-digit",
@@ -1728,16 +1758,29 @@ export function ChatView({
           visionWarning={
             visionGuard
               ? {
-                  modelName: visionGuard.main.file_name,
-                  family: visionGuard.main.vision_family,
+                  title: `${visionGuard.main.file_name} needs a vision projector`,
+                  message: visionGuard.vision.message,
                   candidateName:
                     visionGuard.vision.recommended?.file_name ?? null,
                   canDownload: Boolean(visionGuard.repo),
                   busy: visionBusy,
+                  needsRestart: false,
+                  onRestart: () => void restartEngine(),
                   onPair: () => void pairVisionProjector(),
                   onDownload: () => downloadVisionProjector(),
                 }
-              : null
+              : visionStale
+                ? {
+                    title: "The bound projector is not loaded",
+                    message:
+                      "This model has a projector in Settings, but the running llama.cpp was started without it. Restart the engine to load it; if images still fail, the engine panel's warning will say whether this build needs updating.",
+                    candidateName: null,
+                    canDownload: false,
+                    busy: false,
+                    needsRestart: true,
+                    onRestart: () => void restartEngine(),
+                  }
+                : null
           }
         />
 

@@ -62,9 +62,20 @@ pub struct HelpCapabilities {
     pub draft_model_flag: Option<&'static str>,
     pub draft_device_flag: Option<&'static str>,
     pub draft_ngl_flag: Option<&'static str>,
-    pub draft_max_flag: Option<&'static str>,
-    pub draft_min_flag: Option<&'static str>,
+    /// `--spec-draft-n-max`, or the legacy `--draft-max` on builds that still
+    /// accept it. llama.cpp removed the legacy spelling but keeps printing it
+    /// in `--help` with "the argument has been removed".
+    pub draft_n_max_flag: Option<&'static str>,
+    /// `--spec-draft-n-min`, or the legacy `--draft-min`.
+    pub draft_n_min_flag: Option<&'static str>,
+    /// `--spec-draft-p-min`, or the legacy `--draft-p-min` alias.
     pub draft_p_min_flag: Option<&'static str>,
+    /// `--spec-type` lists `draft-simple`, so a plain draft model can be
+    /// enabled explicitly. The server's default is `none`, which loads the
+    /// draft and never uses it.
+    pub spec_draft_simple: bool,
+    /// `--spec-type` lists `draft-mtp`, so MTP heads can be selected.
+    pub spec_draft_mtp: bool,
     /// `--device`/`-dev`: the only reliable way to pin a launch to the CPU.
     pub device_flag: Option<&'static str>,
     /// `-nkvo`/`--no-kv-offload`: keep the KV cache in system RAM.
@@ -76,6 +87,71 @@ pub struct HelpCapabilities {
 /// Token matching avoids the classic `-c` inside `--cache-type-k` mistake.
 fn first_flag(help: &str, flags: &[&'static str]) -> Option<&'static str> {
     flags.iter().copied().find(|flag| advertises(help, flag))
+}
+
+/// The option line that advertises `flag`, plus its wrapped description.
+/// Only lines that start an option count, so a flag named inside another
+/// option's description is not mistaken for an advertised one.
+fn option_block(help: &str, flag: &str) -> Option<String> {
+    let lines: Vec<&str> = help.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.trim_start().starts_with('-') || !advertises(line, flag) {
+            continue;
+        }
+        let mut block = String::new();
+        for (offset, follow) in lines.iter().skip(index).enumerate() {
+            if offset > 0 && follow.trim_start().starts_with('-') {
+                break;
+            }
+            block.push_str(follow);
+            block.push('\n');
+        }
+        return Some(block);
+    }
+    None
+}
+
+/// True when the flag is listed on an option line that is not a removal
+/// notice. Current llama.cpp keeps removed options in `--help` ("the argument
+/// has been removed") and exits on the first one it parses, so a plain token
+/// search is not proof the flag still works. The same notices name their
+/// replacement (`use --spec-draft-n-max`), which is why the check looks at the
+/// option line only and not at every mention in the text.
+fn advertises_option(help: &str, flag: &str) -> bool {
+    option_block(help, flag)
+        .map(|block| !block.to_ascii_lowercase().contains("has been removed"))
+        .unwrap_or(false)
+}
+
+/// First flag this build advertises *and* still accepts.
+fn first_live_flag(help: &str, flags: &[&'static str]) -> Option<&'static str> {
+    flags
+        .iter()
+        .copied()
+        .find(|flag| advertises_option(help, flag))
+}
+
+/// Every mode this build's `--spec-type` discloses
+/// (`none,draft-simple,draft-dflash,…`).
+fn spec_type_tokens(help: &str) -> Vec<String> {
+    let Some(block) = option_block(help, "--spec-type") else {
+        return Vec::new();
+    };
+    block
+        .to_ascii_lowercase()
+        .split(|character: char| {
+            character.is_whitespace()
+                || matches!(character, ',' | '[' | ']' | '|' | '(' | ')' | '{' | '}')
+        })
+        .filter(|token| token.starts_with("draft-") || *token == "none")
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when the `--spec-type` options list `choice`
+/// (`none,draft-simple,draft-mtp,…`).
+fn spec_type_lists(help: &str, choice: &str) -> bool {
+    spec_type_tokens(help).iter().any(|token| token == choice)
 }
 
 /// The help text that belongs to one flag: from its first mention up to the
@@ -172,9 +248,19 @@ pub fn help_capabilities(help: &str, build: Option<u64>) -> HelpCapabilities {
             help,
             &["--spec-draft-ngl", "--gpu-layers-draft", "--n-gpu-layers-draft"],
         ),
-        draft_max_flag: first_flag(help, &["--draft-max"]),
-        draft_min_flag: first_flag(help, &["--draft-min"]),
-        draft_p_min_flag: first_flag(help, &["--draft-p-min"]),
+        // Prefer the current names. `--draft-max` and `--draft-min` survive in
+        // the help text as removed-argument notices and abort the launch.
+        draft_n_max_flag: first_live_flag(
+            help,
+            &["--spec-draft-n-max", "--draft-max", "--draft-n"],
+        ),
+        draft_n_min_flag: first_live_flag(
+            help,
+            &["--spec-draft-n-min", "--draft-min", "--draft-n-min"],
+        ),
+        draft_p_min_flag: first_live_flag(help, &["--spec-draft-p-min", "--draft-p-min"]),
+        spec_draft_simple: spec_type_lists(help, "draft-simple"),
+        spec_draft_mtp: spec_type_lists(help, "draft-mtp"),
         device_flag: first_flag(help, &["--device", "-dev"]),
         kv_offload_off: advertises(help, "-nkvo") || advertises(help, "--no-kv-offload"),
         list_devices: advertises(help, "--list-devices"),
@@ -212,12 +298,23 @@ pub struct LlamaLayout {
     /// How many draft layers live on the GPU: `--spec-draft-ngl` or an older
     /// `--gpu-layers-draft` alias.
     pub draft_ngl_flag: Option<&'static str>,
-    /// `--draft-max`: how many tokens the draft model proposes per step.
-    pub draft_max_flag: Option<&'static str>,
-    /// `--draft-min`: the shortest accepted draft run.
-    pub draft_min_flag: Option<&'static str>,
-    /// `--draft-p-min`: the minimum draft probability llama.cpp keeps.
+    /// `--spec-draft-n-max` (or legacy `--draft-max`): how many tokens the
+    /// draft model proposes per step.
+    pub draft_n_max_flag: Option<&'static str>,
+    /// `--spec-draft-n-min` (or legacy `--draft-min`): the shortest accepted
+    /// draft run.
+    pub draft_n_min_flag: Option<&'static str>,
+    /// `--spec-draft-p-min` (or legacy `--draft-p-min`): the minimum draft
+    /// probability llama.cpp keeps.
     pub draft_p_min_flag: Option<&'static str>,
+    /// This build's `--spec-type` lists `draft-simple`, the mode a plain draft
+    /// model needs. Without it the server keeps its `none` default.
+    pub spec_draft_simple: bool,
+    /// This build's `--spec-type` lists `draft-mtp`.
+    pub spec_draft_mtp: bool,
+    /// Every `--spec-type` mode this build lists. Cross-architecture drafters
+    /// (`dflash`, `eagle3`, …) select their own mode from this set.
+    pub spec_types: Vec<String>,
 }
 
 pub struct LlamaRunner;
@@ -327,6 +424,12 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             build_warnings.push(warning);
         }
         apply_launch_step(&mut args, &effective, &layout);
+        // A CPU launch that leaves the projector on a GPU is the same crash in
+        // a different place: the vision tower's warmup aborts inside a software
+        // Vulkan device. Pin the projector wherever the model is pinned.
+        if let Some(warning) = guard_mmproj_cpu(&mut args, &effective, &output) {
+            build_warnings.push(warning);
+        }
         let fallbacks = if pinned_to_cpu {
             Vec::new()
         } else {
@@ -377,6 +480,13 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
                 .to_string_lossy()
                 .to_string(),
             context_window,
+            // The raw setting, not the expanded path: the UI compares it with
+            // the same string it holds in settings.
+            mmproj_path: {
+                let projector = settings.llama_mmproj_path.trim();
+                (layout.mmproj_flag.is_some() && !projector.is_empty())
+                    .then(|| projector.to_string())
+            },
             started_at_ms: now_ms(),
             probe,
             metrics_enabled: layout.metrics,
@@ -697,6 +807,49 @@ fn guard_vulkan_swa_kv_cache(
     })
 }
 
+/// Keep the multimodal projector on the CPU when the model is already pinned
+/// there. llama.cpp sends the projector to the first GPU device by default,
+/// and a software Vulkan device aborts in `ggml_backend_vk_device_supports_op`
+/// while warming up a vision tower. `--mmproj-device none` (or
+/// `--no-mmproj-offload` on builds without it) avoids that. An explicit choice
+/// in Extra llama arguments always wins.
+fn guard_mmproj_cpu(
+    args: &mut Vec<String>,
+    settings: &AppSettings,
+    output: &ProbeOutput,
+) -> Option<String> {
+    if settings.llama_mmproj_path.trim().is_empty() || !pins_cpu(args) {
+        return None;
+    }
+    // Already pinned by an earlier step or by the user.
+    if args
+        .windows(2)
+        .any(|pair| matches!(pair[0].as_str(), "--mmproj-device" | "-mmdev") && pair[1] == "none")
+        || args.iter().any(|argument| argument == "--no-mmproj-offload")
+    {
+        return None;
+    }
+    let extra = &settings.llama_extra_args;
+    if ["--mmproj-device", "-mmdev", "--mmproj-offload", "--no-mmproj-offload"]
+        .iter()
+        .any(|flag| sets_extra_flag(extra, &[flag]))
+    {
+        return None;
+    }
+    if let Some(flag) = first_live_flag(&output.help_text, &["--mmproj-device", "-mmdev"]) {
+        args.push(flag.into());
+        args.push("none".into());
+    } else if advertises_option(&output.help_text, "--no-mmproj-offload") {
+        args.push("--no-mmproj-offload".into());
+    } else {
+        return None;
+    }
+    Some(
+        "This launch runs the model on the CPU, so the multimodal projector is pinned there too. A software Vulkan device aborts while warming up the vision tower. Add an explicit projector device in Extra llama arguments to override."
+            .into(),
+    )
+}
+
 /// True when Extra llama arguments ask for zero GPU layers. `build_args`
 /// leaves the flag to the user, so the CPU guard has to read it here.
 fn extra_args_pin_cpu(raw: &str) -> bool {
@@ -816,6 +969,7 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
     let build = output.build;
     let legacy = build.map(|value| value < 3_000).unwrap_or(false);
     let caps = help_capabilities(help, build);
+    let spec_types = spec_type_tokens(help);
     let mut warnings = Vec::new();
 
     if help_missing {
@@ -867,9 +1021,12 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
                 draft_model_flag: None,
                 draft_device_flag: None,
                 draft_ngl_flag: None,
-                draft_max_flag: None,
-                draft_min_flag: None,
+                draft_n_max_flag: None,
+                draft_n_min_flag: None,
                 draft_p_min_flag: None,
+                spec_draft_simple: false,
+                spec_draft_mtp: false,
+                spec_types: Vec::new(),
             },
             warnings,
         );
@@ -911,9 +1068,28 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
     let draft_model_flag = caps.draft_model_flag;
     let draft_device_flag = caps.draft_device_flag;
     let draft_ngl_flag = caps.draft_ngl_flag;
-    if settings::normalize_llama_mtp_mode(&settings.llama_mtp_mode) == "mtp" && !spec_type {
+    let spec_draft_simple = caps.spec_draft_simple;
+    let spec_draft_mtp = caps.spec_draft_mtp;
+    // A dflash/eagle drafter is a different architecture from the model it
+    // drafts for, so it runs through its own `--spec-type` mode instead of
+    // `draft-simple`.
+    let cross_arch_draft = if settings.llama_draft_path.trim().is_empty() {
+        None
+    } else {
+        crate::companions::inspect_gguf_metadata(settings.llama_draft_path.trim())
+            .ok()
+            .and_then(|info| crate::companions::draft_spec_type(&info))
+    };
+    let mtp_mode = settings::normalize_llama_mtp_mode(&settings.llama_mtp_mode) == "mtp";
+    if mtp_mode && !spec_type {
         warnings.push(
             "This llama-server build does not advertise `--spec-type`, so MTP heads cannot be enabled. Update llama.cpp or use a plain draft model."
+                .into(),
+        );
+    }
+    if mtp_mode && spec_type && !spec_draft_mtp {
+        warnings.push(
+            "This llama-server build's `--spec-type` does not list `draft-mtp`; the MTP mode cannot be selected. Update llama.cpp or choose Auto with a plain draft model."
                 .into(),
         );
     }
@@ -935,16 +1111,31 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
         );
     }
 
-    // Only emit draft tuning flags the probed build advertises. `--draft-max`
-    // shipped alongside speculative decoding; older builds stop at the model.
-    let draft_max_flag = caps.draft_max_flag;
-    let draft_min_flag = caps.draft_min_flag;
+    // Only emit draft tuning flags the probed build still accepts. The legacy
+    // `--draft-max`/`--draft-min` spellings are printed as removed-argument
+    // notices on current builds, so they must not be trusted from the help
+    // text alone: the server exits before loading the model if they are sent.
+    let draft_n_max_flag = caps.draft_n_max_flag;
+    let draft_n_min_flag = caps.draft_n_min_flag;
     let draft_p_min_flag = caps.draft_p_min_flag;
-    if draft_configured && draft_max_flag.is_none() {
+    if draft_configured && draft_n_max_flag.is_none() {
         warnings.push(
-            "This llama-server build does not advertise `--draft-max`, `--draft-min` or `--draft-p-min`; speculative draft length settings will be ignored."
+            "This llama-server build advertises neither `--spec-draft-n-max` nor `--draft-max`; the draft length settings will be ignored."
                 .into(),
         );
+    }
+    if draft_configured && spec_type && !spec_draft_simple && !mtp_mode && cross_arch_draft.is_none() {
+        warnings.push(
+            "This llama-server build's `--spec-type` does not list `draft-simple`, so the draft model cannot be enabled explicitly. Update llama.cpp to use speculative decoding here."
+                .into(),
+        );
+    }
+    if let Some(kind) = cross_arch_draft {
+        if !spec_types.iter().any(|value| value == kind) {
+            warnings.push(format!(
+                "This llama-server build's `--spec-type` does not list `{kind}`, so the selected drafter cannot run. Update llama.cpp in Settings → llama.cpp, or pair a same-architecture draft model."
+            ));
+        }
     }
 
     if !kv_cache
@@ -1007,9 +1198,12 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
             draft_model_flag,
             draft_device_flag,
             draft_ngl_flag,
-            draft_max_flag,
-            draft_min_flag,
+            draft_n_max_flag,
+            draft_n_min_flag,
             draft_p_min_flag,
+            spec_draft_simple,
+            spec_draft_mtp,
+            spec_types,
         },
         warnings,
     )
@@ -1213,6 +1407,15 @@ fn build_args(
     // Speculative decoding. Janas exposes `--mtp` / `--no-mtp` plus `--draft`
     // and `--drafts-on`; llama.cpp splits the same ideas across `--spec-type`,
     // its single draft-model slot and the draft placement flags.
+    // A dflash/eagle drafter is a different architecture from the model it
+    // drafts for, so it runs through its own `--spec-type` mode.
+    let cross_arch_draft = if settings.llama_draft_path.trim().is_empty() {
+        None
+    } else {
+        crate::companions::inspect_gguf_metadata(settings.llama_draft_path.trim())
+            .ok()
+            .and_then(|info| crate::companions::draft_spec_type(&info))
+    };
     let mtp_path = settings.llama_mtp_path.trim();
     let draft_path = settings.llama_draft_path.trim();
     if !mtp_path.is_empty() && !draft_path.is_empty() {
@@ -1235,24 +1438,19 @@ fn build_args(
             spec_kind = Some("none");
         }
         "mtp" => {
-            let raw = if !mtp_path.is_empty() {
-                mtp_path
-            } else {
-                draft_path
-            };
-            if !raw.is_empty() {
-                draft_model = Some(validate_spec_model(raw, "MTP head file")?);
-            }
-            spec_kind = Some("draft-mtp");
-        }
-        _ => {
-            let raw = if !draft_path.is_empty() {
-                draft_path
-            } else {
-                mtp_path
-            };
-            if !raw.is_empty() {
-                let path = validate_spec_model(raw, "speculative draft model")?;
+            if !mtp_path.is_empty() {
+                draft_model = Some(validate_spec_model(mtp_path, "MTP head file")?);
+                // Only name the type the build knows. Older builds imply MTP
+                // from the draft file, so `spec_kind` stays empty there.
+                spec_kind = layout.spec_draft_mtp.then_some("draft-mtp");
+            } else if !draft_path.is_empty() {
+                // A file in the draft slot is a draft model, not an MTP head,
+                // even when the speculation switch says MTP. Routing it as
+                // `draft-mtp` makes llama.cpp exit at load with "context type
+                // MTP requested but model doesn't contain MTP layers", and a
+                // dflash drafter needs its own mode besides. Treat it exactly
+                // like Auto instead.
+                let path = validate_spec_model(draft_path, "speculative draft model")?;
                 if let Some(problem) = crate::companions::draft_pair_problem(
                     &model.to_string_lossy(),
                     &path.to_string_lossy(),
@@ -1261,7 +1459,57 @@ fn build_args(
                         "The speculative draft model cannot be loaded with this main model: {problem}. Pick a draft with the same architecture and vocabulary size in Library."
                     )));
                 }
+                if let Some(kind) = cross_arch_draft {
+                    if !layout.spec_types.iter().any(|value| value == kind) {
+                        return Err(AppError::message(format!(
+                            "This llama-server build cannot run this draft model: its `--spec-type` does not list `{kind}`. Update llama.cpp in Settings → llama.cpp, or pair a same-family draft."
+                        )));
+                    }
+                    spec_kind = Some(kind);
+                } else {
+                    spec_kind = layout.spec_draft_simple.then_some("draft-simple");
+                }
                 draft_model = Some(path);
+            } else {
+                // A model with native MTP heads can speculate without a
+                // separate file. Models without them report the error at
+                // load; there is nothing to pair here.
+                spec_kind = layout.spec_draft_mtp.then_some("draft-mtp");
+            }
+        }
+        _ => {
+            if !draft_path.is_empty() {
+                let path = validate_spec_model(draft_path, "speculative draft model")?;
+                if let Some(problem) = crate::companions::draft_pair_problem(
+                    &model.to_string_lossy(),
+                    &path.to_string_lossy(),
+                ) {
+                    return Err(AppError::message(format!(
+                        "The speculative draft model cannot be loaded with this main model: {problem}. Pick a draft with the same architecture and vocabulary size in Library."
+                    )));
+                }
+                if let Some(kind) = cross_arch_draft {
+                    if !layout.spec_types.iter().any(|value| value == kind) {
+                        return Err(AppError::message(format!(
+                            "This llama-server build cannot run this draft model: its `--spec-type` does not list `{kind}`. Update llama.cpp in Settings → llama.cpp, or pair a same-family draft."
+                        )));
+                    }
+                }
+                draft_model = Some(path);
+                // llama.cpp defaults `--spec-type` to `none`; a draft model on
+                // its own is loaded and then ignored. Name the mode the pair
+                // needs so it actually speculates.
+                spec_kind = match cross_arch_draft {
+                    Some(kind) => Some(kind),
+                    None => layout.spec_draft_simple.then_some("draft-simple"),
+                };
+            } else if !mtp_path.is_empty() {
+                draft_model = Some(validate_spec_model(mtp_path, "MTP head file")?);
+                spec_kind = if layout.spec_draft_mtp {
+                    Some("draft-mtp")
+                } else {
+                    layout.spec_draft_simple.then_some("draft-simple")
+                };
             }
         }
     }
@@ -1289,14 +1537,15 @@ fn build_args(
     }
 
     if has_draft_model {
-        if let Some(flag) = layout.draft_max_flag {
-            if !extra_has("--draft-max") {
+        if let Some(flag) = layout.draft_n_max_flag {
+            if !extra_has("--spec-draft-n-max") && !extra_has("--draft-max") {
                 args.push(flag.into());
                 args.push(settings.llama_draft_max.clamp(1, 64).to_string());
             }
         }
-        if let Some(flag) = layout.draft_min_flag {
-            if !extra_has("--draft-min") && settings.llama_draft_min > 0 {
+        if let Some(flag) = layout.draft_n_min_flag {
+            if !extra_has("--spec-draft-n-min") && !extra_has("--draft-min") && settings.llama_draft_min > 0
+            {
                 args.push(flag.into());
                 args.push(
                     settings
@@ -1308,7 +1557,11 @@ fn build_args(
         }
         if let Some(flag) = layout.draft_p_min_flag {
             let p_min = settings.llama_draft_p_min.clamp(0.0, 1.0);
-            if !extra_has("--draft-p-min") && p_min > 0.0 && p_min < 1.0 {
+            if !extra_has("--spec-draft-p-min")
+                && !extra_has("--draft-p-min")
+                && p_min > 0.0
+                && p_min < 1.0
+            {
                 args.push(flag.into());
                 args.push(format!("{p_min:.2}"));
             }
@@ -1539,7 +1792,7 @@ mod tests {
         ProbeOutput {
             version_line: Some(format!("version: 1.0.0-dev (build {build}, commit a956a852c)")),
             build: Some(build),
-            help_text: "-kvo, --kv-offload, -nkvo, --no-kv-offload\n-dev, --device DEVICE\n--list-devices\n--model".into(),
+            help_text: "-kvo, --kv-offload, -nkvo, --no-kv-offload\n-dev, --device DEVICE\n-mmdev, --mmproj-device DEVICE\n--mmproj-offload, --no-mmproj-offload\n--list-devices\n--model".into(),
             devices: "Available devices:\n  Vulkan0: AMD Radeon 660M (RADV REMBRANDT) (16173 MiB)".into(),
         }
     }
@@ -1703,9 +1956,12 @@ mod tests {
             draft_model_flag: None,
             draft_device_flag: None,
             draft_ngl_flag: None,
-            draft_max_flag: None,
-            draft_min_flag: None,
+            draft_n_max_flag: None,
+            draft_n_min_flag: None,
             draft_p_min_flag: None,
+            spec_draft_simple: false,
+            spec_draft_mtp: false,
+            spec_types: Vec::new(),
         }
     }
 
@@ -1715,8 +1971,10 @@ mod tests {
     }
 
     fn modern_help() -> &'static str {
-        // Captured shape of a b12xxx `llama-server --help`.
-        "usage: llama-server [options]\n\n  -m, --model FILE\n  -c, --ctx-size N\n  -ngl, --n-gpu-layers N\n  -fa, --flash-attn [on|off|auto]\n  -ctk, --cache-type-k TYPE\n  -ctv, --cache-type-v TYPE\n  -kvo, --kv-offload\n  -nkvo, --no-kv-offload\n  -dev, --device DEVICE\n  --list-devices\n  --spec-type TYPE\n  --spec-draft-model FILE\n  --spec-draft-device DEVICE\n  --spec-draft-ngl N\n  --draft-max N\n  --draft-min N\n  --draft-p-min P\n  --cpu-moe\n  --moe-cache-mib N\n  --moe-cache-cpu-share F\n  --metrics\n  --jinja\n  --top-k N\n  --alias STR\n  -mm, --mmproj FILE\n"
+        // Captured shape of a b12236 `llama-server --help`: the current
+        // speculative flags, plus the removed legacy spellings that the build
+        // still prints as "the argument has been removed" notices.
+        "usage: llama-server [options]\n\n  -m, --model FILE\n  -c, --ctx-size N\n  -ngl, --n-gpu-layers N\n  -fa, --flash-attn [on|off|auto]\n  -ctk, --cache-type-k TYPE\n  -ctv, --cache-type-v TYPE\n  -kvo, --kv-offload\n  -nkvo, --no-kv-offload\n  -dev, --device DEVICE\n  --list-devices\n  --spec-draft-n-max N\n  --spec-draft-n-min N\n  --spec-draft-p-min P\n  --spec-draft-device DEVICE\n  --spec-draft-ngl N\n  --spec-draft-model FILE\n  --spec-type none,draft-simple,draft-eagle3,draft-mtp,ngram-simple\n  --draft, --draft-n, --draft-max N\n                                        the argument has been removed. use --spec-draft-n-max or --spec-ngram-mod-n-max\n  --draft-min, --draft-n-min N\n                                        the argument has been removed. use --spec-draft-n-min or --spec-ngram-mod-n-min\n  --cpu-moe\n  --moe-cache-mib N\n  --moe-cache-cpu-share F\n  --metrics\n  --jinja\n  --top-k N\n  --alias STR\n  -mm, --mmproj FILE\n"
     }
 
     #[test]
@@ -1774,9 +2032,13 @@ mod tests {
         assert_eq!(modern.draft_model_flag, Some("--spec-draft-model"));
         assert_eq!(modern.draft_device_flag, Some("--spec-draft-device"));
         assert_eq!(modern.draft_ngl_flag, Some("--spec-draft-ngl"));
-        assert_eq!(modern.draft_max_flag, Some("--draft-max"));
-        assert_eq!(modern.draft_min_flag, Some("--draft-min"));
-        assert_eq!(modern.draft_p_min_flag, Some("--draft-p-min"));
+        // The removed `--draft-max`/`--draft-min` notices must be ignored:
+        // sending either aborts the launch before the model loads.
+        assert_eq!(modern.draft_n_max_flag, Some("--spec-draft-n-max"));
+        assert_eq!(modern.draft_n_min_flag, Some("--spec-draft-n-min"));
+        assert_eq!(modern.draft_p_min_flag, Some("--spec-draft-p-min"));
+        assert!(modern.spec_draft_simple);
+        assert!(modern.spec_draft_mtp);
         assert_eq!(modern.device_flag, Some("--device"));
         assert!(modern.kv_offload_off);
         assert!(modern.list_devices);
@@ -2130,9 +2392,12 @@ mod tests {
             draft_model_flag: None,
             draft_device_flag: None,
             draft_ngl_flag: None,
-            draft_max_flag: None,
-            draft_min_flag: None,
+            draft_n_max_flag: None,
+            draft_n_min_flag: None,
             draft_p_min_flag: None,
+            spec_draft_simple: false,
+            spec_draft_mtp: false,
+            spec_types: Vec::new(),
         };
         let result = build_args(&settings, &layout);
         assert!(result.is_err());
@@ -2172,9 +2437,12 @@ mod tests {
             draft_model_flag: None,
             draft_device_flag: None,
             draft_ngl_flag: None,
-            draft_max_flag: None,
-            draft_min_flag: None,
+            draft_n_max_flag: None,
+            draft_n_min_flag: None,
             draft_p_min_flag: None,
+            spec_draft_simple: false,
+            spec_draft_mtp: false,
+            spec_types: Vec::new(),
         };
         let (args, warnings) = build_args(&settings, &layout).expect("args");
         let joined = args.join(" ");
@@ -2220,9 +2488,12 @@ mod tests {
             draft_model_flag: None,
             draft_device_flag: None,
             draft_ngl_flag: None,
-            draft_max_flag: None,
-            draft_min_flag: None,
+            draft_n_max_flag: None,
+            draft_n_min_flag: None,
             draft_p_min_flag: None,
+            spec_draft_simple: false,
+            spec_draft_mtp: false,
+            spec_types: Vec::new(),
         };
         let (args, warnings) = build_args(&settings, &layout).expect("args");
         let joined = args.join(" ");
@@ -2262,9 +2533,12 @@ mod tests {
             draft_model_flag: Some("--spec-draft-model"),
             draft_device_flag: Some("--spec-draft-device"),
             draft_ngl_flag: Some("--spec-draft-ngl"),
-            draft_max_flag: Some("--draft-max"),
-            draft_min_flag: Some("--draft-min"),
-            draft_p_min_flag: Some("--draft-p-min"),
+            draft_n_max_flag: Some("--spec-draft-n-max"),
+            draft_n_min_flag: Some("--spec-draft-n-min"),
+            draft_p_min_flag: Some("--spec-draft-p-min"),
+            spec_draft_simple: true,
+            spec_draft_mtp: true,
+            spec_types: vec!["none".into(), "draft-simple".into(), "draft-mtp".into()],
         };
 
         let mut settings = AppSettings::default();
@@ -2272,22 +2546,33 @@ mod tests {
         settings.llama_draft_path = draft_text.clone();
         settings.llama_drafts_on = "cpu".into();
 
-        // Auto leaves the type to llama.cpp, which detects it from the model.
+        // Auto names the plain draft mode. llama.cpp's `--spec-type` default
+        // is `none`, so a draft model without it is loaded and then ignored.
         let (args, warnings) = build_args(&settings, &layout).expect("args");
         let joined = args.join(" ");
-        assert!(!joined.contains("--spec-type"));
+        assert!(joined.contains("--spec-type draft-simple"));
         assert!(joined.contains(&format!("--spec-draft-model {draft_text}")));
         assert!(joined.contains("--spec-draft-device none"));
-        assert!(joined.contains("--draft-max 8"));
-        assert!(joined.contains("--draft-p-min 0.75"));
-        assert!(!joined.contains("--draft-min"));
+        assert!(joined.contains("--spec-draft-n-max 8"));
+        assert!(joined.contains("--spec-draft-p-min 0.75"));
+        assert!(!joined.contains("--draft-max"));
+        assert!(!joined.contains("--spec-draft-n-min"));
         assert!(warnings.is_empty());
 
-        // MTP keeps the heads inside the main model. Nothing is offloaded
-        // separately, so no draft-model or draft-placement flag is emitted.
+        // Selecting MTP must not turn a draft model into an MTP head. The
+        // draft slot keeps its own pairing checks and mode; llama.cpp exits at
+        // load if a drafter is sent as `draft-mtp`.
         settings.llama_mtp_mode = "mtp".into();
-        settings.llama_draft_path.clear();
         settings.llama_drafts_on = "gpu".into();
+        let (args, _) = build_args(&settings, &layout).expect("args");
+        let joined = args.join(" ");
+        assert!(joined.contains("--spec-type draft-simple"), "{joined}");
+        assert!(!joined.contains("draft-mtp"), "{joined}");
+        assert!(joined.contains(&format!("--spec-draft-model {draft_text}")));
+
+        // MTP with no separate file keeps the heads inside the main model.
+        // Nothing is offloaded separately, so no draft-model flag is emitted.
+        settings.llama_draft_path.clear();
         let (args, _) = build_args(&settings, &layout).expect("args");
         let joined = args.join(" ");
         assert!(joined.contains("--spec-type draft-mtp"));
@@ -2304,20 +2589,123 @@ mod tests {
         // Both slots at once is a configuration error, not a silent choice.
         settings.llama_draft_path = draft_text.clone();
         assert!(build_args(&settings, &layout).is_err());
+        settings.llama_mtp_path.clear();
         settings.llama_draft_path.clear();
 
-        // Off disables speculation even when a file is still selected.
+        // Off disables speculation even when a file is still selected, and
+        // says so instead of silently dropping it.
         settings.llama_mtp_mode = "off".into();
+        settings.llama_draft_path = draft_text.clone();
         let (args, warnings) = build_args(&settings, &layout).expect("args");
         let joined = args.join(" ");
         assert!(joined.contains("--spec-type none"));
         assert!(!joined.contains("--spec-draft-model"));
         assert!(warnings.iter().any(|warning| warning.contains("Off")));
+        settings.llama_draft_path.clear();
 
         // A missing draft file is reported instead of launching without it.
         settings.llama_mtp_mode = "mtp".into();
         settings.llama_mtp_path = dir.join("missing.gguf").to_string_lossy().to_string();
         assert!(build_args(&settings, &layout).is_err());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removed_draft_flags_are_never_sent() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-llama-removed-spec-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let model = dir.join("model.gguf");
+        let draft = dir.join("draft.gguf");
+        std::fs::write(&model, b"GGUF-test").expect("write test model");
+        std::fs::write(&draft, b"GGUF-draft").expect("write test draft model");
+
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = model.to_string_lossy().to_string();
+        settings.llama_draft_path = draft.to_string_lossy().to_string();
+
+        // The b12236 help advertises both spellings; only the live one may be
+        // used. `--draft-max`/`--draft-min` abort llama-server when parsed.
+        let output = ProbeOutput {
+            build: Some(12_236),
+            help_text: modern_help().into(),
+            ..ProbeOutput::default()
+        };
+        let (layout, warnings) = layout_for(&output, &settings);
+        assert_eq!(layout.draft_n_max_flag, Some("--spec-draft-n-max"));
+        let (args, _) = build_args(&settings, &layout).expect("args");
+        let joined = args.join(" ");
+        assert!(joined.contains("--spec-type draft-simple"), "{joined}");
+        assert!(joined.contains("--spec-draft-n-max 8"), "{joined}");
+        assert!(!joined.contains("--draft-max"), "{joined}");
+        assert!(!joined.contains("--draft-min"), "{joined}");
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("spec-draft-n-max")),
+            "the modern flags must not warn: {warnings:?}"
+        );
+
+        // A build that only prints the removed spellings gets no tuning flags
+        // at all, because the server would exit on the first one.
+        let mut legacy_only = output.clone();
+        legacy_only.help_text = "  --model FILE\n  --spec-type none,draft-simple\n  --spec-draft-model FILE\n  --draft, --draft-n, --draft-max N\n     the argument has been removed. use --spec-draft-n-max\n  --draft-min, --draft-n-min N\n     the argument has been removed. use --spec-draft-n-min\n".into();
+        let (legacy_layout, warnings) = layout_for(&legacy_only, &settings);
+        assert_eq!(legacy_layout.draft_n_max_flag, None);
+        assert_eq!(legacy_layout.draft_n_min_flag, None);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("--spec-draft-n-max")),
+            "{warnings:?}"
+        );
+        let (args, _) = build_args(&settings, &legacy_layout).expect("args");
+        let joined = args.join(" ");
+        assert!(!joined.contains("--draft-max"), "{joined}");
+        assert!(!joined.contains("--draft-min"), "{joined}");
+        assert!(joined.contains("--spec-type draft-simple"), "{joined}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_legacy_draft_flags_are_still_honoured() {
+        // Older builds never shipped `--spec-*`: there `--draft-max` and
+        // `--draft-min` are ordinary options, so they must still be sent.
+        let dir = std::env::temp_dir().join(format!(
+            "janas-llama-legacy-spec-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let model = dir.join("model.gguf");
+        let draft = dir.join("draft.gguf");
+        std::fs::write(&model, b"GGUF-test").expect("write test model");
+        std::fs::write(&draft, b"GGUF-draft").expect("write test draft model");
+
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = model.to_string_lossy().to_string();
+        settings.llama_draft_path = draft.to_string_lossy().to_string();
+        settings.llama_draft_min = 2;
+
+        let output = ProbeOutput {
+            build: Some(3_500),
+            help_text: "usage: llama-server [options]\n  -m, --model FILE\n  -c, --ctx-size N\n  -ngl, --n-gpu-layers N\n  -fa, --flash-attn\n  -md, --model-draft FILE\n  -mm, --mmproj FILE\n  --draft-max N\n  --draft-min N\n  --draft-p-min P\n".into(),
+            ..ProbeOutput::default()
+        };
+        let (layout, _warnings) = layout_for(&output, &settings);
+        assert_eq!(layout.draft_n_max_flag, Some("--draft-max"));
+        assert_eq!(layout.draft_n_min_flag, Some("--draft-min"));
+        assert_eq!(layout.draft_model_flag, Some("--model-draft"));
+
+        let (args, _) = build_args(&settings, &layout).expect("args");
+        let joined = args.join(" ");
+        assert!(joined.contains("--draft-max 8"), "{joined}");
+        assert!(joined.contains("--draft-min 2"), "{joined}");
+        assert!(!joined.contains("--spec-draft-n-max"), "{joined}");
+        assert!(!joined.contains("--spec-type"), "{joined}");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2351,9 +2739,12 @@ mod tests {
             draft_model_flag: None,
             draft_device_flag: None,
             draft_ngl_flag: None,
-            draft_max_flag: None,
-            draft_min_flag: None,
+            draft_n_max_flag: None,
+            draft_n_min_flag: None,
             draft_p_min_flag: None,
+            spec_draft_simple: false,
+            spec_draft_mtp: false,
+            spec_types: Vec::new(),
         };
         let (args, warnings) = build_args(&settings, &layout).expect("args");
         let joined = args.join(" ");
@@ -2396,9 +2787,12 @@ mod tests {
             draft_model_flag: None,
             draft_device_flag: None,
             draft_ngl_flag: None,
-            draft_max_flag: None,
-            draft_min_flag: None,
+            draft_n_max_flag: None,
+            draft_n_min_flag: None,
             draft_p_min_flag: None,
+            spec_draft_simple: false,
+            spec_draft_mtp: false,
+            spec_types: Vec::new(),
         };
         let (args, _) = build_args(&settings, &layout).expect("args");
         let count = |flag: &str| args.iter().filter(|argument| *argument == flag).count();
@@ -2441,9 +2835,12 @@ mod tests {
             draft_model_flag: None,
             draft_device_flag: None,
             draft_ngl_flag: None,
-            draft_max_flag: None,
-            draft_min_flag: None,
+            draft_n_max_flag: None,
+            draft_n_min_flag: None,
             draft_p_min_flag: None,
+            spec_draft_simple: false,
+            spec_draft_mtp: false,
+            spec_types: Vec::new(),
         };
         let (args, _) = build_args(&settings, &layout).expect("args");
         let joined = args.join(" ");
@@ -2451,5 +2848,62 @@ mod tests {
         assert!(!joined.contains("--cpu-moe"));
         assert!(!joined.contains("--threads"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn spec_type_modes_include_cross_architecture_drafters() {
+        // The b12803 list. A dflash drafter needs its own mode; `draft-simple`
+        // cannot run it, so the adapter must read the whole list.
+        let help = "--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple\n                                        comma-separated list of types of speculative decoding to use\n";
+        let modes = spec_type_tokens(help);
+        assert!(modes.iter().any(|mode| mode == "draft-dflash"));
+        assert!(modes.iter().any(|mode| mode == "draft-simple"));
+        assert!(modes.iter().any(|mode| mode == "none"));
+        assert!(!modes.iter().any(|mode| mode == "ngram-simple"));
+        assert!(spec_type_lists(help, "draft-dflash"));
+        assert!(!spec_type_lists(help, "draft-nope"));
+        assert!(spec_type_tokens("--metrics\n").is_empty());
+    }
+
+    #[test]
+    fn a_cpu_launch_pins_the_projector_to_the_cpu() {
+        let mut settings = AppSettings::default();
+        settings.llama_mmproj_path = "mmproj-F16.gguf".into();
+        let output = vulkan_probe(12_803);
+
+        let mut args = vec![
+            "--model".to_string(),
+            "model.gguf".to_string(),
+            "--device".to_string(),
+            "none".to_string(),
+        ];
+        let warning = guard_mmproj_cpu(&mut args, &settings, &output).expect("warning");
+        assert_eq!(
+            args[args.len() - 2..].to_vec(),
+            vec!["--mmproj-device".to_string(), "none".to_string()]
+        );
+        assert!(warning.contains("projector"));
+
+        // Running the guard twice must not add the flag twice.
+        assert!(guard_mmproj_cpu(&mut args, &settings, &output).is_none());
+        assert_eq!(
+            args.iter().filter(|value| *value == "--mmproj-device").count(),
+            1
+        );
+
+        // A GPU launch keeps the projector on the GPU.
+        let mut gpu = vec!["--model".to_string()];
+        assert!(guard_mmproj_cpu(&mut gpu, &settings, &output).is_none());
+
+        // No projector configured: nothing to pin.
+        let mut no_mmproj = settings.clone();
+        no_mmproj.llama_mmproj_path.clear();
+        let mut plain = vec!["--device".to_string(), "none".to_string()];
+        assert!(guard_mmproj_cpu(&mut plain, &no_mmproj, &output).is_none());
+
+        // An explicit projector device in Extra llama arguments wins.
+        settings.llama_extra_args = "--mmproj-device Vulkan0".into();
+        let mut explicit = vec!["--device".to_string(), "none".to_string()];
+        assert!(guard_mmproj_cpu(&mut explicit, &settings, &output).is_none());
     }
 }

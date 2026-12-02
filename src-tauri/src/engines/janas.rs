@@ -198,6 +198,7 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
             port: snapshot.port,
             model: settings.model_path.trim().to_string(),
             context_window,
+            mmproj_path: None,
             started_at_ms: snapshot.started_at_ms.unwrap_or_else(now_ms),
             probe,
             metrics_enabled: false,

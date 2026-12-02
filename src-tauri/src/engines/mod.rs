@@ -107,6 +107,10 @@ pub struct EngineLaunch {
     pub model: String,
     /// Context the child was actually launched with, not the editable setting.
     pub context_window: u32,
+    /// Projector the child was actually launched with, if any. The UI compares
+    /// it with the setting so a projector bound after launch is not mistaken
+    /// for one llama.cpp already loaded.
+    pub mmproj_path: Option<String>,
     pub started_at_ms: u64,
     pub probe: EngineProbe,
     /// True when the binary can expose Prometheus metrics and the adapter
@@ -132,6 +136,8 @@ pub struct ActiveEngineInfo {
     /// Context allocated by the running child. The UI budgets against this so
     /// editing the setting without restarting cannot overrun the server.
     pub context_window: u32,
+    /// The projector the running child was started with, if any.
+    pub mmproj_path: Option<String>,
     pub version: Option<String>,
     pub adapter: String,
     pub warning: Option<String>,
@@ -147,6 +153,7 @@ impl From<&EngineLaunch> for ActiveEngineInfo {
             port: launch.port,
             model: launch.model.clone(),
             context_window: launch.context_window,
+            mmproj_path: launch.mmproj_path.clone(),
             version: launch.probe.version.clone(),
             adapter: launch.probe.adapter.clone(),
             warning: launch.probe.warning.clone(),
