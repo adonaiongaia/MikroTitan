@@ -307,7 +307,9 @@ export function CompanionDrawer({
             <label className="flex items-center justify-between gap-3 rounded-lg border border-white/5 bg-ink-950/50 px-2.5 py-2">
               <span className="text-[10px] text-slate-500">
                 Draft max tokens{" "}
-                <span className="font-mono text-slate-600">--draft-max</span>
+                <span className="font-mono text-slate-600">
+                  --spec-draft-n-max
+                </span>
               </span>
               <input
                 type="number"

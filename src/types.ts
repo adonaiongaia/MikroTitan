@@ -33,6 +33,8 @@ export interface ActiveEngineInfo {
   port: number;
   model: string;
   context_window: number;
+  /** The projector the running child was started with, if any. */
+  mmproj_path?: string | null;
   version: string | null;
   adapter: string;
   warning: string | null;
@@ -319,11 +321,11 @@ export interface AppSettings {
   llama_mtp_path: string;
   /** llama.cpp: --spec-draft-model, a smaller same-family GGUF. */
   llama_draft_path: string;
-  /** llama.cpp: --draft-max, how many tokens the draft proposes per step. */
+  /** llama.cpp: --spec-draft-n-max (legacy --draft-max), tokens per step. */
   llama_draft_max: number;
-  /** llama.cpp: --draft-min, the shortest accepted draft run. */
+  /** llama.cpp: --spec-draft-n-min (legacy --draft-min), shortest draft run. */
   llama_draft_min: number;
-  /** llama.cpp: --draft-p-min, the minimum draft probability kept. */
+  /** llama.cpp: --spec-draft-p-min, the minimum draft probability kept. */
   llama_draft_p_min: number;
   /** llama.cpp: where the draft runs: auto, cpu (--spec-draft-device none) or gpu. */
   llama_drafts_on: "auto" | "cpu" | "gpu" | string;

@@ -216,41 +216,17 @@ export default function App() {
   const useModel = async (path: string) => {
     const isGguf = path.toLowerCase().endsWith(".gguf");
     try {
-      const current = await api.getSettings();
       // Activating a library model re-applies its saved bundle in the same
       // click: the projector and draft model follow the main weights instead
-      // of whatever the previous model left behind.
-      const bundle = isGguf
-        ? current.model_bundles.find(
-            (candidate) =>
-              candidate.main_model_path.trim().toLowerCase() ===
-              path.trim().toLowerCase(),
-          )
-        : undefined;
-      await api.saveSettings(
-        isGguf
-          ? {
-              ...current,
-              llama_model_path: path,
-              ...(bundle
-                ? {
-                    llama_mmproj_path: bundle.mmproj_path,
-                    llama_draft_path: bundle.draft_model_path,
-                    llama_draft_max: bundle.draft_max_tokens,
-                    llama_draft_min: bundle.draft_min_tokens,
-                    llama_draft_p_min: bundle.draft_p_min,
-                    llama_mtp_mode: bundle.draft_model_path
-                      ? "auto"
-                      : current.llama_mtp_mode,
-                    llama_mtp_path: bundle.draft_model_path
-                      ? ""
-                      : current.llama_mtp_path,
-                    active_bundle_id: bundle.id,
-                  }
-                : {}),
-            }
-          : { ...current, model_path: path },
-      );
+      // of whatever the previous model left behind, and a model without a
+      // bundle clears them. Rust owns that rule (companions::select_llama_model)
+      // so the local API gateway applies it too.
+      if (isGguf) {
+        await api.chooseLlamaModel(path);
+      } else {
+        const current = await api.getSettings();
+        await api.saveSettings({ ...current, model_path: path });
+      }
       if (engine.snapshot.pid !== null) await engine.stop();
       await engine.switchTo(isGguf ? "llama" : "janas");
       setView("chat");

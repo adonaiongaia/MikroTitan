@@ -42,13 +42,17 @@ export interface ComposerImage {
 /** The pre-flight warning shown when images are queued for a vision model
  * whose `--mmproj` projector is not loaded. */
 export interface ComposerVisionWarning {
-  modelName: string;
-  family: string | null;
+  title: string;
+  /** What the pairing scan, or the running engine, says is wrong. */
+  message: string;
   candidateName: string | null;
   canDownload: boolean;
   busy: boolean;
-  onPair: () => void;
-  onDownload: () => void;
+  /** The projector is bound, but the running engine was started without it. */
+  needsRestart: boolean;
+  onRestart: () => void;
+  onPair?: () => void;
+  onDownload?: () => void;
 }
 
 export interface ComposerVoiceProps {
@@ -399,21 +403,24 @@ export function Composer({
             <div className="flex items-start gap-2 text-[11px] leading-5 text-sky-100">
               <Eye className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-300" />
               <div className="min-w-0 flex-1">
-                <p className="font-medium">
-                  {visionWarning.modelName} needs a vision projector
-                </p>
+                <p className="font-medium">{visionWarning.title}</p>
                 <p className="text-[10.5px] leading-4 text-sky-200/70">
-                  Images are queued, but llama.cpp will reject them until an
-                  mmproj is bound
-                  {visionWarning.family
-                    ? ` for ${visionWarning.family}`
-                    : ""}
-                  .
+                  {visionWarning.message}
                 </p>
               </div>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2 pl-5">
-              {visionWarning.candidateName ? (
+              {visionWarning.needsRestart ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  busy={visionWarning.busy}
+                  onClick={visionWarning.onRestart}
+                >
+                  Restart llama.cpp
+                </Button>
+              ) : null}
+              {visionWarning.candidateName && visionWarning.onPair ? (
                 <Button
                   size="sm"
                   variant="primary"
@@ -424,7 +431,7 @@ export function Composer({
                   Pair detected MMPROJ
                 </Button>
               ) : null}
-              {visionWarning.canDownload ? (
+              {visionWarning.canDownload && visionWarning.onDownload ? (
                 <Button
                   size="sm"
                   variant="secondary"
@@ -433,7 +440,9 @@ export function Composer({
                   Download MMPROJ
                 </Button>
               ) : null}
-              {!visionWarning.candidateName && !visionWarning.canDownload ? (
+              {!visionWarning.needsRestart &&
+              !visionWarning.candidateName &&
+              !visionWarning.canDownload ? (
                 <p className="text-[10px] text-amber-200/80">
                   Download an mmproj for this family in Models, then pair it in
                   Library.

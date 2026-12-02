@@ -4,7 +4,7 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
-## [Unreleased]
+## [0.2.4] - 2026-12-01
 
 ### Added
 
@@ -15,6 +15,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - **Split GGUF shards are one library entry.** The model library now hides continuation shards (`-00002-of-00003`) and keeps the first shard as the model, instead of listing every shard as a separate model.
+
+### Fixed
+
+- **Paired vision projectors and speculative drafts actually load now.** llama.cpp removed `--draft-max` and `--draft-min` but still prints them in `--help` as "the argument has been removed", so the adapter accepted them and every launch with a draft model exited before the model loaded — which also kept the bound `--mmproj` projector from ever coming up. The adapter now prefers `--spec-draft-n-max` and `--spec-draft-n-min` (`--spec-draft-p-min`), ignores removal notices when reading `--help`, and names `--spec-type draft-simple` for a plain draft because llama.cpp's default is `none` (a draft model on its own was loaded and then ignored). MTP keeps `--spec-type draft-mtp`.
+- **A projector or draft outside the models folder is recognized.** The companion inspection and library scan now include the configured projector, draft and MTP paths, so a file the engine really loads no longer reads as **Missing MMPROJ**, and a configured file that cannot be read is reported instead of silently staying unpaired.
+- **Switching models no longer carries the previous model's companions.** Library **Use**, the composer's model picker and the Local API Gateway's auto-switch now share one Rust rule that re-applies a saved bundle and clears a stale projector, draft or MTP head when the new GGUF has none, instead of launching llama.cpp with another model's `mmproj` or a draft it cannot pair. The composer's **Pair detected MMPROJ** action no longer passes the previous model's draft into bundle validation, which made the pairing fail, and the vision banner now shows the pairing scan's own diagnosis when the bound projector is unreadable or for another family, plus a **Restart llama.cpp** action when the projector is bound but the running engine was started without it.
+- **A vision model whose projector ships as a separate mmproj is no longer called text-only.** Some GGUFs (Qwen3.5-4B, for example) carry no vision tensors of their own and no `-VL` in the filename; only the Hugging Face `general.tags` pipeline tag (`image-text-to-text`) says they accept images. The companion inspector now reads `general.tags`, and when the weights carry no tags either it falls back to the projector itself: an `mmproj` GGUF sitting beside the weights (or sharing the model name in a folder holding several models) marks that main as a vision model. Library **Pair** / **Use** now accepts the matching projector instead of failing with "is a main model, so it cannot use a vision projector", and the composer guard treats the model as multimodal.
+- **Cross-architecture drafters such as `dflash` can be paired.** A Qwen3.5-9B `dflash` drafter was rejected with "architecture differs (qwen35 vs dflash)" even though llama.cpp runs it through `--spec-type draft-dflash`. The pairing rules now recognise draft-only architectures, require the target's vocabulary size and hidden width instead of a shared architecture, and the launch adapter reads the whole `--spec-type` list and selects the drafter's own mode (`draft-dflash`, `draft-dflash2`, `draft-eagle3`, …), refusing the launch with an actionable message when the build does not list it. A `dflash` drafter trained for a 9B no longer looks compatible with a 4B main of the same vocabulary, and a plain draft model is still rejected when its architecture differs.
+- **The MTP switch no longer breaks a separate draft model.** With Speculation set to MTP, a file in the draft slot was launched as `--spec-type draft-mtp`, and llama.cpp exits at load with "context type MTP requested but model doesn't contain MTP layers" — which also prevented a bound `mmproj` from ever loading. The draft slot now always uses the drafter's own mode (`draft-dflash`, `draft-dflash2`, `draft-eagle3`, …) or `draft-simple`, with the same pairing checks as Auto; MTP is reserved for the separate MTP-head slot and models with native MTP heads.
+- **A CPU-only launch keeps the vision projector on the CPU.** `--device none` pins the model but llama.cpp still sends the multimodal projector to the first GPU device, and a software Vulkan device aborts in `ggml_backend_vk_device_supports_op` while warming up a vision tower before the server binds its port. The adapter now adds `--mmproj-device none` (or `--no-mmproj-offload`) to any launch it pins to the CPU, unless Extra llama arguments set a projector device explicitly.
 
 ## [0.2.1] - 2026-11-30
 

@@ -23,6 +23,10 @@ import {
 
 import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
+import {
+  draftSpecType,
+  effectiveSpecType,
+} from "../../lib/engine-controller";
 import { basename, errorMessage, formatBytes } from "../../lib/format";
 import {
   adapterWarningView,
@@ -1092,6 +1096,47 @@ function LlamaRuntimeSection({
   telemetry: EngineTelemetry | null;
   modelPath: string;
 }) {
+  const draftPath = form.llama_draft_path.trim();
+  const [draftMode, setDraftMode] = useState<string | null>(null);
+
+  // A cross-architecture drafter runs through its own --spec-type. Read the
+  // header so the preview can name the mode instead of guessing draft-simple.
+  useEffect(() => {
+    let cancelled = false;
+    setDraftMode(null);
+    if (!draftPath) return;
+    void api
+      .inspectGgufCompanion(draftPath)
+      .then((info) => {
+        if (!cancelled) setDraftMode(draftSpecType(info.architecture));
+      })
+      .catch(() => {
+        if (!cancelled) setDraftMode(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [draftPath]);
+
+  const autoSpec = effectiveSpecType(
+    "auto",
+    draftPath,
+    form.llama_mtp_path,
+    draftMode,
+  );
+  const mtpSpec = effectiveSpecType(
+    "mtp",
+    draftPath,
+    form.llama_mtp_path,
+    draftMode,
+  );
+  const activeSpec =
+    form.llama_mtp_mode === "off"
+      ? "none"
+      : form.llama_mtp_mode === "mtp"
+        ? mtpSpec
+        : autoSpec;
+
   return (
     <section className="space-y-3">
       <SectionTitle>llama.cpp runtime</SectionTitle>
@@ -1158,11 +1203,24 @@ function LlamaRuntimeSection({
           value={form.llama_mtp_mode}
           onChange={(value) => update("llama_mtp_mode", value)}
           options={[
-            ["auto", "Auto · llama.cpp default"],
+            [
+              "auto",
+              autoSpec
+                ? `Auto · --spec-type ${autoSpec}`
+                : "Auto · llama.cpp default",
+            ],
             ["off", "Off · --spec-type none"],
-            ["mtp", "MTP · --spec-type draft-mtp"],
+            ["mtp", `MTP · --spec-type ${mtpSpec ?? "draft-mtp"}`],
           ]}
         />
+        <p className="flex items-center justify-between gap-2 rounded-lg border border-white/5 bg-ink-950/40 px-2 py-1.5">
+          <span className="text-[9px] uppercase tracking-wider text-slate-600">
+            Launch preview
+          </span>
+          <span className="truncate font-mono text-[9px] text-slate-400">
+            {activeSpec ? `--spec-type ${activeSpec}` : "llama.cpp default"}
+          </span>
+        </p>
         {form.llama_mtp_mode === "mtp" ? (
           <TextField
             label="MTP head file"
@@ -1190,7 +1248,7 @@ function LlamaRuntimeSection({
                 update("llama_draft_max", Number(event.target.value) || 8)
               }
               className="field !py-1.5 font-mono text-[11px]"
-              title="--draft-max: tokens proposed per speculative step"
+              title="--spec-draft-n-max: tokens proposed per speculative step"
             />
           </label>
           <label className="space-y-1">
@@ -1205,7 +1263,7 @@ function LlamaRuntimeSection({
                 update("llama_draft_min", Number(event.target.value) || 0)
               }
               className="field !py-1.5 font-mono text-[11px]"
-              title="--draft-min: shortest accepted draft run (0 uses llama.cpp's default)"
+              title="--spec-draft-n-min: shortest accepted draft run (0 uses llama.cpp's default)"
             />
           </label>
           <label className="space-y-1">
@@ -1220,7 +1278,7 @@ function LlamaRuntimeSection({
                 update("llama_draft_p_min", Number(event.target.value) || 0)
               }
               className="field !py-1.5 font-mono text-[11px]"
-              title="--draft-p-min: minimum draft probability kept"
+              title="--spec-draft-p-min: minimum draft probability kept"
             />
           </label>
         </div>
@@ -1235,11 +1293,13 @@ function LlamaRuntimeSection({
           ]}
         />
         <p className="text-[10px] leading-4 text-slate-600">
-          Auto passes the draft model and lets llama.cpp detect the type. MTP
-          uses the heads inside the main model; the head file is only needed
-          when they ship in a separate GGUF, and placement only applies once a
-          draft model or head file is loaded. The two paths share one slot, so
-          set just one.
+          Auto names the drafter's own `--spec-type` (`draft-simple` for a plain
+          same-family draft, `draft-dflash` and similar for cross-architecture
+          drafters); llama.cpp's default is `none`, so the type must be named.
+          MTP uses the heads inside the main model or the separate MTP head
+          file; a draft model in the draft slot keeps its own mode instead of
+          `draft-mtp`. Placement only applies once a draft model or head file is
+          loaded. The two paths share one slot, so set just one.
         </p>
       </div>
       <div className="space-y-2.5 rounded-xl border border-white/5 bg-white/[0.02] p-2.5">

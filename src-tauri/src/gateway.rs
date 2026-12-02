@@ -1309,7 +1309,17 @@ impl GatewayHost for AppHost {
         let mut next = self.store.get();
         match target.engine {
             EngineKind::Janas => next.model_path = target.path.clone(),
-            EngineKind::Llama => next.llama_model_path = target.path.clone(),
+            // Same rule as the UI: a saved bundle comes with the model, and a
+            // model without one drops the previous model's projector and
+            // draft instead of launching llama.cpp with them.
+            EngineKind::Llama => {
+                crate::companions::select_llama_model(&mut next, &target.path).map_err(|err| {
+                    GatewayFailure::bad_gateway(format!(
+                        "The gateway could not prepare \"{}\" for llama.cpp: {err}",
+                        target.id
+                    ))
+                })?
+            }
         }
         self.store.save(next.clone()).map_err(|err| {
             GatewayFailure::bad_gateway(format!(
@@ -2003,6 +2013,7 @@ mod tests {
             port: 18_081,
             model: "/models/qwen.gguf".into(),
             context_window: 4_096,
+            mmproj_path: None,
             version: None,
             adapter: "test".into(),
             warning: None,

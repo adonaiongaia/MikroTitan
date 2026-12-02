@@ -46,7 +46,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the release history.
 
 ## Quickstart (AppImage)
 
-1. **Launch it.** `chmod +x "MikroTitan_0.2.1_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
+1. **Launch it.** `chmod +x "MikroTitan_0.2.4_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
 2. **Let first-run setup finish.** The window opens immediately while the backend detects the CPU/GPU and downloads `llama-server` plus the current Janas release's `janas-server`, `janas-chat`, `gguf2jns` and `janas-mcp` into its managed `bin` folder. Progress, installed versions and warnings are in **Settings → Automatic engine setup**; **Retry setup** runs it again. **Settings → GPU doctor** checks the resulting GPU path and tells you which piece to repair. The first run needs network access for both engines; later launches reuse the managed tools.
 3. **Get a model.** Open **Models**, search Hugging Face, pick a quantization and download it. The file lands in your models folder and appears in **Library**. If it is already in LM Studio or Ollama, use **Library → Import models** instead; the dialog links it into the same folder and leaves the original in place.
 4. **Load it.** Press **Use** in **Library**, or pick the file in the model selector at the top of the chat. A `.gguf` loads with llama.cpp; a `.jns` loads with Janas. To run a GGUF on Janas, compile it first in the **Compiler**. The Janas / llama.cpp switch and runtime flags live in **Engine Settings** on the right.
@@ -215,12 +215,12 @@ The **Knowledge** view builds persistent, local collections from folders and fil
 Large GGUF models are rarely useful alone. A multimodal build needs a matching `--mmproj` projector before it can read an image, and a small same-family draft model can make generation faster through speculative decoding. The companion manager discovers both from real GGUF metadata instead of filenames alone.
 
 - **Header-only GGUF inspector.** A bounds-checked GGUF v2/v3 reader in `src-tauri/src/companions.rs` reads the magic, version, key/value metadata and tensor directory with `std::io::{Read, Seek}`. It captures `general.architecture`, `general.name`, `tokenizer.ggml.model`, the `tokenizer.ggml.tokens` count, `<architecture>.context_length`, `clip.*` / vision markers and tensor shapes. Parameter counts and vocabulary sizes come from the tensor directory; tensor payloads are never loaded, so a 60 GB file costs the same few hundred kilobytes of reads as a 200 MB one. Results are cached by path, size and modification time.
-- **Roles from evidence.** Files are classified as **text model**, **vision model**, **vision projector** (`mmproj` name, `clip` architecture, or a vocab-less file with vision tensors) or **draft-sized** (≤ 3B parameters with a tokenizer). Vision families (Qwen2.5-VL, Qwen3-VL, Gemma 3, LLaVA, MiniCPM-V, Pixtral/Mistral-Small-3, InternVL and others) are normalised for comparison; Gemma 3 1B/270M stay text-only because their files carry no vision tower.
+- **Roles from evidence.** Files are classified as **text model**, **vision model**, **vision projector** (`mmproj` name, `clip` architecture, or a vocab-less file with vision tensors) or **draft-sized** (≤ 3B parameters with a tokenizer). Vision families (Qwen2.5-VL, Qwen3-VL, Gemma 3, LLaVA, MiniCPM-V, Pixtral/Mistral-Small-3, InternVL and others) are normalised for comparison; Gemma 3 1B/270M stay text-only because their files carry no vision tower. A GGUF whose Hugging Face `general.tags` include `image-text-to-text` counts as a vision model even when its projector is a separate mmproj and its own file has no vision tensors to find (Qwen3.5-4B).
 - **Safe pairing rules.** A draft model is only offered when its `general.architecture` **and** exact vocabulary size match the main model — a mismatch aborts `llama-server` before it binds its port. Projectors are ranked by family match, shared folder, name overlap and quant (f16, then bf16, then q8_0) and are marked incompatible across families rather than guessed.
 - **Library badges and drawer.** **Vision ready**, **Missing MMPROJ · Pair**, **Draft paired (+Speculative)** and **Draft available** badges sit on every library row. **Pair** opens a drawer that lists every local projector and draft-sized model with its compatibility reasons, shows the combined **Main + Draft + MMPROJ** footprint with a resident RAM estimate and a fully-offloaded VRAM estimate, and validates the exact tuple before **Use bundle** applies it and restarts llama.cpp.
 - **Saved bundles.** A bundle stores `(main_model_path, mmproj_path, draft_model_path, draft_max_tokens, draft_min_tokens, draft_p_min)`. Bundles live in `settings.json`; **Use bundle** sets the llama.cpp model, projector and draft paths in one action, and pressing **Use** on a library model that already has a saved bundle re-applies that bundle's projector and draft paths. Deleting a projector or draft file that an active bundle still binds is refused.
 - **Hugging Face bundle inspector.** The download dialog asks the Hub for a repo's tree once, splits `mmproj-*.gguf` files out of the main quantization list, preselects the reference projector (f16 or bf16), shows the combined download size, and queues the main files plus the projector in one download. A non-intrusive hint names a 0.5B / 1B / 1.5B sibling under the same publisher when one exists.
-- **Engine wiring and guardrails.** llama.cpp receives `--mmproj`, `--spec-draft-model` (`--model-draft` on older builds) and, when the probed help text advertises them, `--draft-max` (default 8), `--draft-min` and `--draft-p-min`. The composer inspects the active model as soon as an image is attached; if it is a vision model without a bound projector, an inline banner offers **Pair detected MMPROJ** or **Download MMPROJ** and send is blocked until it is resolved.
+- **Engine wiring and guardrails.** llama.cpp receives `--mmproj`, `--spec-draft-model` (`--model-draft` on older builds), `--spec-type draft-simple` for a plain draft model (the server's own default is `none`, so a draft otherwise loads and is never used) and, when the probed help text advertises them, `--spec-draft-n-max` (default 8), `--spec-draft-n-min` and `--spec-draft-p-min`. Removed legacy spellings such as `--draft-max` stay in `--help` only as "the argument has been removed" notices and are never sent. The composer inspects the active model as soon as an image is attached; if it is a vision model without a bound projector, an inline banner offers **Pair detected MMPROJ** or **Download MMPROJ** and send is blocked until it is resolved. The banner compares the projector the running child was actually started with against Settings, so a projector bound without restarting shows **Restart llama.cpp** instead of letting the request fail on the server. Library **Use**, the composer picker and the Local API Gateway's auto-switch all apply the same rule in Rust (`companions::select_llama_model`), so one model's projector or draft never follows another into a launch.
 
 ### Voice input
 
@@ -326,7 +326,7 @@ The build ends with `scripts/check-appimage-glibc.sh`, which extracts the AppIma
 The artifact is written to:
 
 ```text
-src-tauri/target/release/bundle/appimage/MikroTitan_0.2.1_amd64.AppImage
+src-tauri/target/release/bundle/appimage/MikroTitan_0.2.4_amd64.AppImage
 ```
 
 Run it with `chmod +x` and execute directly. The image bundles its WebKitGTK/GTK runtime libraries (verified with `ldd` on the extracted payload); a graphical Linux session with working display and GPU drivers is still required.
@@ -341,7 +341,7 @@ If Docker is installed but the host is not Ubuntu 22.04, build the release artif
 npm run appimage:docker
 ```
 
-This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.2.1_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
+This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.2.4_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
 
 ### Publishing an update
 
@@ -358,7 +358,7 @@ With the rolling `MikroTitan` tag there is no semantic version in the tag, so th
 Upload a local Docker build with the GitHub UI (**Releases → the release → Edit → Attach binaries**) or:
 
 ```bash
-gh release upload MikroTitan release/MikroTitan_0.2.1_amd64.AppImage --clobber
+gh release upload MikroTitan release/MikroTitan_0.2.4_amd64.AppImage --clobber
 ```
 
 Older builds see the release on their next startup check. The artifact details in the [Verification summary](#verification-summary) describe the historical local Docker build that was inspected; an Actions rebuild uses the same base image but is not byte-identical, so compare the published asset's SHA-256 if you want the README to name it exactly.
@@ -521,7 +521,7 @@ The OpenAI-compatible `/v1/chat/completions` SSE proxy is reused for both engine
 
 ### Verification summary
 
-The **0.2.0** AppImage was rebuilt against Tauri 2.12.6 with the in-app updater, using the Ubuntu 22.04 Docker target, and inspected on Linux x86-64. That local 0.2.0 artifact is not kept in this checkout, and the 0.2.1 artifact will be produced by the **Build AppImage** workflow. The details below describe that historical local build; an Actions rebuild uses the same base image but is not byte-identical. `npm run build` (TypeScript + Vite), `cargo check`, the full Vitest suite and the full Rust suite pass for this revision; the manual runtime checks further down were recorded during 0.1.1 verification.
+The **0.2.0** AppImage was rebuilt against Tauri 2.12.6 with the in-app updater, using the Ubuntu 22.04 Docker target, and inspected on Linux x86-64. That local 0.2.0 artifact is not kept in this checkout, and the 0.2.4 artifact will be produced by the **Build AppImage** workflow. The details below describe that historical local build; an Actions rebuild uses the same base image but is not byte-identical. `npm run build` (TypeScript + Vite), `cargo check`, the full Vitest suite and the full Rust suite pass for this revision; the manual runtime checks further down were recorded during 0.1.1 verification.
 
 - `npm run appimage:docker` — release build and AppImage bundling completed:
   - Artifact: local 0.2.0 verification build (not kept in this checkout)

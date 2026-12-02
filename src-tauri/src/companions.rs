@@ -15,7 +15,7 @@
 //!   across families is what makes llama-server exit at load time.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -100,6 +100,9 @@ pub struct GgufCompanionInfo {
     /// Exact vocabulary size: the token array count, else the embedding rows.
     pub vocab_size: Option<u32>,
     pub context_length: Option<u64>,
+    /// `<architecture>.embedding_length`: the width of the hidden states. A
+    /// cross-architecture drafter reads them, so the widths must agree.
+    pub hidden_size: Option<u32>,
     /// Sum of every tensor's element count, read from the tensor directory.
     pub parameter_estimate: Option<u64>,
     pub byte_size: u64,
@@ -236,7 +239,12 @@ struct ParsedHeader {
     tokenizer_model: Option<String>,
     vocab_size: Option<u32>,
     context_length: Option<u64>,
+    hidden_size: Option<u32>,
     vision_markers: Vec<String>,
+    /// Hugging Face pipeline tags (`general.tags`) that say the model takes
+    /// images. A model whose vision tower ships in a separate mmproj carries
+    /// no vision tensors of its own, so this is the only evidence it has.
+    modality_tags: Vec<String>,
     clip_architecture: bool,
     tensor_count: u32,
     vision_tensor_count: u32,
@@ -311,6 +319,39 @@ fn read_gguf<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader, String> {
             continue;
         }
 
+        // `general.tags` is the Hugging Face pipeline tag list, e.g.
+        // `["unsloth", "image-text-to-text"]`. A model whose projector is a
+        // separate mmproj file has no vision tensors to find and often no
+        // `-VL` in its name, so this is the only signal that its GGUF accepts
+        // images.
+        if lower == "general.tags" {
+            if value_type == TYPE_ARRAY {
+                let inner_type = read_u32(reader)?;
+                let count = read_u64(reader)?;
+                if count > MAX_ARRAY_ENTRIES {
+                    return Err(format!(
+                        "general.tags declares an unreasonable {count} entries"
+                    ));
+                }
+                if inner_type == TYPE_STRING {
+                    for _ in 0..count {
+                        if parsed.modality_tags.len() >= 32 {
+                            skip_value(reader, inner_type, 1)?;
+                            continue;
+                        }
+                        if let Some(tag) = read_bounded_string(reader, MAX_KEY_BYTES)? {
+                            parsed.modality_tags.push(tag);
+                        }
+                    }
+                } else {
+                    skip_array_items(reader, inner_type, count, 1)?;
+                }
+            } else {
+                skip_value(reader, value_type, 0)?;
+            }
+            continue;
+        }
+
         // `<architecture>.context_length` and `general.context_length`.
         if lower.ends_with(".context_length") {
             if let Some(value) = read_unsigned_value(reader, value_type)? {
@@ -319,6 +360,19 @@ fn read_gguf<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader, String> {
                 }
             }
             continue;
+        }
+
+        // `<architecture>.embedding_length` is the hidden size. Only the
+        // top-level key counts; `clip.vision.embedding_length` is the tower's.
+        if let Some(prefix) = lower.strip_suffix(".embedding_length") {
+            if !prefix.contains('.') {
+                if let Some(value) = read_unsigned_value(reader, value_type)? {
+                    if value > 0 && value <= u32::MAX as u64 {
+                        parsed.hidden_size = Some(value as u32);
+                    }
+                }
+                continue;
+            }
         }
 
         // The token array can hold hundreds of thousands of strings. Record its
@@ -414,15 +468,11 @@ fn is_vision_tensor(name: &str) -> bool {
         || name.contains("mmproj")
 }
 
-fn read_string_value<R: Read + Seek>(
+/// Read one GGUF string (length prefix + bytes) when the type is already known.
+fn read_bounded_string<R: Read + Seek>(
     reader: &mut R,
-    value_type: u32,
     max: u64,
 ) -> Result<Option<String>, String> {
-    if value_type != TYPE_STRING {
-        skip_value(reader, value_type, 0)?;
-        return Ok(None);
-    }
     let length = read_u64(reader)?;
     if length > max {
         skip_bytes(reader, length)?;
@@ -432,6 +482,26 @@ fn read_string_value<R: Read + Seek>(
     let mut bytes = vec![0u8; length];
     read_exact(reader, &mut bytes)?;
     Ok(Some(String::from_utf8_lossy(&bytes).trim().to_string()))
+}
+
+fn read_string_value<R: Read + Seek>(
+    reader: &mut R,
+    value_type: u32,
+    max: u64,
+) -> Result<Option<String>, String> {
+    if value_type != TYPE_STRING {
+        skip_value(reader, value_type, 0)?;
+        return Ok(None);
+    }
+    read_bounded_string(reader, max)
+}
+
+/// Whether a Hugging Face pipeline tag says the model accepts images.
+fn is_image_modality_tag(tag: &str) -> bool {
+    matches!(
+        tag.trim().to_ascii_lowercase().as_str(),
+        "image-text-to-text" | "image-to-text" | "image-text" | "vision" | "multimodal"
+    )
 }
 
 fn read_unsigned_value<R: Read + Seek>(
@@ -762,6 +832,7 @@ fn classify(
     vocab_size: Option<u32>,
     vision_tensor_count: u32,
     vision_markers: &[String],
+    modality_tags: &[String],
     clip_architecture: bool,
     parameters: Option<u64>,
 ) -> (ModelRole, Option<String>) {
@@ -793,7 +864,11 @@ fn classify(
 
     let metadata_says_vision = !vision_markers.is_empty() && vision_tensor_count > 0;
     let name_says_vision = filename_expects_vision(&haystack, parameters).is_some();
-    if metadata_says_vision || name_says_vision {
+    // A model whose vision tower ships as a separate mmproj has no vision
+    // tensors of its own and often no `-VL` in its name; the tag is the only
+    // thing that says it accepts images.
+    let tags_say_vision = modality_tags.iter().any(|tag| is_image_modality_tag(tag));
+    if metadata_says_vision || name_says_vision || tags_say_vision {
         let family = family.or_else(|| filename_expects_vision(&haystack, parameters));
         return (ModelRole::VisionMain, family);
     }
@@ -839,6 +914,51 @@ fn modified_ms(path: &Path) -> u128 {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis())
         .unwrap_or(0)
+}
+
+/// True when an mmproj GGUF sits next to this file and plausibly belongs to
+/// it. Repositories that ship the vision tower separately (Qwen3.5, Gemma 3,
+/// most `-VL` conversions) put the projector in the same folder, often with no
+/// `general.tags` on the weights to say so. Without this the main model looks
+/// text-only and every projector pairing is rejected as "a main model".
+fn sibling_projector_for(path: &Path, file_name: &str) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut projectors = Vec::new();
+    let mut mains = 0usize;
+    for entry in entries.flatten() {
+        let sibling = entry.path();
+        if !sibling.is_file() {
+            continue;
+        }
+        let Some(name) = sibling
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+        else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".gguf") {
+            continue;
+        }
+        if lower.contains("mmproj") {
+            projectors.push(name);
+        } else {
+            mains += 1;
+        }
+    }
+    if projectors.is_empty() {
+        return false;
+    }
+    // One weights file beside its projector is a self-contained repo layout,
+    // even when the projector is called `mmproj-F16.gguf`. In a folder holding
+    // many models, require shared naming so a stray projector does not turn
+    // every model there into a vision model.
+    mains <= 1 || projectors.iter().any(|projector| token_overlap(file_name, projector) >= 2)
 }
 
 fn inspect_path(path: &Path, use_cache: bool) -> AppResult<GgufCompanionInfo> {
@@ -893,16 +1013,22 @@ fn inspect_path(path: &Path, use_cache: bool) -> AppResult<GgufCompanionInfo> {
         .or_else(|| quant_from_name(&file_name))
         .unwrap_or_else(|| "GGUF".into());
 
-    let (role, vision_family) = classify(
+    let (mut role, vision_family) = classify(
         &file_name,
         parsed.architecture.as_deref(),
         parsed.name.as_deref(),
         parsed.vocab_size,
         parsed.vision_tensor_count,
         &parsed.vision_markers,
+        &parsed.modality_tags,
         parsed.clip_architecture,
         parameter_estimate,
     );
+    // An undecorated weights file with a projector beside it is a vision model
+    // whose tower was split out, which the GGUF metadata does not always say.
+    if role == ModelRole::MainLlm && sibling_projector_for(path, &file_name) {
+        role = ModelRole::VisionMain;
+    }
 
     let info = GgufCompanionInfo {
         path: path.to_string_lossy().to_string(),
@@ -913,6 +1039,7 @@ fn inspect_path(path: &Path, use_cache: bool) -> AppResult<GgufCompanionInfo> {
         tokenizer_model: parsed.tokenizer_model,
         vocab_size: parsed.vocab_size,
         context_length: parsed.context_length,
+        hidden_size: parsed.hidden_size,
         parameter_estimate,
         byte_size: metadata.len(),
         quant,
@@ -987,6 +1114,35 @@ fn scan_gguf_files(dir: &Path) -> Vec<PathBuf> {
     walk(dir, 0, &mut files);
     files.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
     files
+}
+
+/// Add one configured companion to the scan set. The projector and draft
+/// paths are free-form in Settings and need not live under the models folder,
+/// so a file the engine will really load has to be inspectable here or the
+/// pairing would report it as missing forever.
+fn push_configured_companions(paths: &mut Vec<PathBuf>, settings: &AppSettings) {
+    let mut known: HashSet<PathBuf> = paths
+        .iter()
+        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+        .collect();
+    for raw in [
+        &settings.llama_mmproj_path,
+        &settings.llama_draft_path,
+        &settings.llama_mtp_path,
+    ] {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = expand_home(trimmed);
+        if !path.is_file() {
+            continue;
+        }
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if known.insert(canonical) {
+            paths.push(path);
+        }
+    }
 }
 
 fn same_path(left: &str, right: &str) -> bool {
@@ -1126,6 +1282,21 @@ fn score_mmproj(main: &GgufCompanionInfo, candidate: &GgufCompanionInfo) -> (i32
     (score, compatible, reasons)
 }
 
+/// The `--spec-type` a drafter architecture needs. A `dflash`-style drafter is
+/// trained against a target model's hidden states and does not share that
+/// model's architecture, so comparing architectures rejects a valid pair.
+/// llama.cpp names the matching mode in its `--spec-type` list.
+pub fn draft_spec_type(draft: &GgufCompanionInfo) -> Option<&'static str> {
+    match draft.architecture.as_deref()?.to_ascii_lowercase().as_str() {
+        "dflash" => Some("draft-dflash"),
+        "dflash2" => Some("draft-dflash2"),
+        "eagle3" => Some("draft-eagle3"),
+        "dspark" => Some("draft-dspark"),
+        "lilicorr" => Some("draft-lilicorr"),
+        _ => None,
+    }
+}
+
 fn draft_compatibility(
     main: &GgufCompanionInfo,
     candidate: &GgufCompanionInfo,
@@ -1139,6 +1310,37 @@ fn draft_compatibility(
         return Err("architecture is missing from one of the files".into());
     };
     if !main_arch.eq_ignore_ascii_case(candidate_arch) {
+        if let Some(kind) = draft_spec_type(candidate) {
+            // Cross-architecture drafters only need the target's vocabulary;
+            // llama.cpp runs them through their own speculative mode.
+            let (Some(main_vocab), Some(candidate_vocab)) =
+                (main.vocab_size, candidate.vocab_size)
+            else {
+                return Err("vocabulary size is missing from one of the files".into());
+            };
+            if main_vocab != candidate_vocab {
+                return Err(format!(
+                    "vocabulary size differs ({main_vocab} vs {candidate_vocab}); llama-server aborts on a draft vocab mismatch"
+                ));
+            }
+            if let (Some(main_hidden), Some(candidate_hidden)) =
+                (main.hidden_size, candidate.hidden_size)
+            {
+                if main_hidden != candidate_hidden {
+                    return Err(format!(
+                        "target hidden size differs ({main_hidden} vs {candidate_hidden}); this drafter was trained for a different model"
+                    ));
+                }
+            }
+            let mut reasons = vec![
+                format!("{candidate_arch} drafter ({kind})"),
+                format!("same vocabulary ({main_vocab} tokens)"),
+            ];
+            if let Some(parameters) = candidate.parameter_estimate {
+                reasons.push(format!("{} parameters", format_parameters(parameters)));
+            }
+            return Ok(reasons);
+        }
         return Err(format!(
             "architecture differs ({main_arch} vs {candidate_arch})"
         ));
@@ -1197,7 +1399,8 @@ fn pair_with_infos(
     let mut draft_bound_error: Option<String> = None;
 
     if main.role == ModelRole::VisionMain {
-        if !bound_mmproj.trim().is_empty() {
+        let bound_mmproj = bound_mmproj.trim();
+        if !bound_mmproj.is_empty() {
             if let Some(bound) = infos.iter().find(|info| {
                 same_path(&info.path, bound_mmproj) && info.role == ModelRole::Mmproj
             }) {
@@ -1215,6 +1418,16 @@ fn pair_with_infos(
                 } else {
                     vision.bound_path = Some(bound.path.clone());
                 }
+            } else {
+                // Configured but unreadable: the engine would fail on it, so
+                // say that instead of presenting the model as unpaired.
+                vision_bound_error = Some(format!(
+                    "The bound projector {} could not be read. Re-pair it or clear the path in Settings → llama.cpp.",
+                    Path::new(&expand_home(bound_mmproj))
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| bound_mmproj.to_string())
+                ));
             }
         }
 
@@ -1272,7 +1485,8 @@ fn pair_with_infos(
     }
 
     if main.role.is_main() {
-        if !bound_draft.trim().is_empty() {
+        let bound_draft = bound_draft.trim();
+        if !bound_draft.is_empty() {
             if let Some(bound) = infos.iter().find(|info| {
                 same_path(&info.path, bound_draft) && info.role == ModelRole::DraftCandidate
             }) {
@@ -1288,6 +1502,14 @@ fn pair_with_infos(
                         ));
                     }
                 }
+            } else {
+                draft_bound_error = Some(format!(
+                    "The bound draft model {} could not be read. Re-pair it or clear the path in Settings → llama.cpp.",
+                    Path::new(&expand_home(bound_draft))
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| bound_draft.to_string())
+                ));
             }
         }
 
@@ -1382,7 +1604,7 @@ fn pair_with_infos(
         } else if main.architecture.is_none() {
             "No draft pairing: this file does not declare an architecture, so a safe match cannot be proven.".into()
         } else {
-            "No compatible draft model in the library. A draft must share the exact architecture and vocabulary size.".into()
+            "No compatible draft model in the library. A same-family draft needs the exact architecture and vocabulary; a dflash/eagle drafter needs the vocabulary.".into()
         };
     } else {
         draft.message = "Projectors do not take a draft model.".into();
@@ -1452,9 +1674,18 @@ pub fn draft_pair_problem(main_path: &str, draft_path: &str) -> Option<String> {
         return None;
     };
     if !main_arch.eq_ignore_ascii_case(draft_arch) {
-        return Some(format!(
-            "architecture differs ({main_arch} vs {draft_arch})"
-        ));
+        if draft_spec_type(&draft).is_none() {
+            return Some(format!(
+                "architecture differs ({main_arch} vs {draft_arch})"
+            ));
+        }
+        if let (Some(main_hidden), Some(draft_hidden)) = (main.hidden_size, draft.hidden_size) {
+            if main_hidden != draft_hidden {
+                return Some(format!(
+                    "target hidden size differs ({main_hidden} vs {draft_hidden})"
+                ));
+            }
+        }
     }
     if let (Some(main_vocab), Some(draft_vocab)) = (main.vocab_size, draft.vocab_size) {
         if main_vocab != draft_vocab {
@@ -1678,6 +1909,7 @@ fn inspect_model_companions_snapshot(
     if !paths.contains(&expanded) {
         paths.push(expanded.clone());
     }
+    push_configured_companions(&mut paths, &settings);
     let library: Vec<String> = paths
         .iter()
         .map(|path| path.to_string_lossy().to_string())
@@ -1712,7 +1944,8 @@ pub async fn library_companions(app: AppHandle) -> LibraryCompanions {
 fn library_companions_snapshot(store: &SettingsStore) -> LibraryCompanions {
     let settings = store.get();
     let root = expand_home(&settings.models_dir);
-    let paths = scan_gguf_files(&root);
+    let mut paths = scan_gguf_files(&root);
+    push_configured_companions(&mut paths, &settings);
     let (infos, warnings) = collect_infos(&paths);
     let pairings = infos
         .iter()
@@ -1863,6 +2096,76 @@ pub fn apply_model_bundle(
     store.save(settings)
 }
 
+/// Point llama.cpp at `path`.
+///
+/// Every caller that activates a GGUF goes through here: a saved bundle is
+/// re-applied in one step, and a model without one drops the previous model's
+/// projector, draft and MTP head. Without that, llama.cpp either loads another
+/// model's vision projector or exits on a draft it cannot pair.
+pub fn select_llama_model(settings: &mut AppSettings, path: &str) -> AppResult<()> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::message("Choose a .gguf model to load."));
+    }
+    let main = expand_home(trimmed);
+    if !main.is_file() {
+        return Err(AppError::message(format!(
+            "The llama.cpp model does not exist: {}",
+            main.display()
+        )));
+    }
+    let main_text = main.to_string_lossy().to_string();
+    let same_model = same_path(&settings.llama_model_path, &main_text);
+
+    if let Some(bundle) = settings
+        .model_bundles
+        .iter()
+        .find(|bundle| same_path(&bundle.main_model_path, &main_text))
+        .cloned()
+    {
+        let before = settings.clone();
+        if apply_bundle(settings, &bundle).is_ok() {
+            settings.active_bundle_id = bundle.id;
+            return Ok(());
+        }
+        // A saved bundle can outlive a projector or draft file the user
+        // deleted. Loading the main model still beats refusing the primary
+        // action, and the broken paths must not survive the attempt either:
+        // the Library then shows the missing companion and the pairing drawer
+        // can repair it.
+        *settings = before;
+        settings.llama_model_path = main_text;
+        clear_llama_companions(settings);
+        return Ok(());
+    }
+
+    settings.llama_model_path = main_text;
+    if !same_model {
+        clear_llama_companions(settings);
+    }
+    Ok(())
+}
+
+/// Drop companion paths that belong to another main model.
+fn clear_llama_companions(settings: &mut AppSettings) {
+    settings.llama_mmproj_path.clear();
+    settings.llama_draft_path.clear();
+    settings.llama_mtp_path.clear();
+    settings.llama_mtp_mode = "auto".into();
+    settings.active_bundle_id.clear();
+}
+
+/// Activate a GGUF for llama.cpp from the UI (Library, composer model picker).
+#[tauri::command]
+pub fn choose_llama_model(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    path: String,
+) -> AppResult<AppSettings> {
+    let mut settings = store.get();
+    select_llama_model(&mut settings, &path)?;
+    store.save(settings)
+}
+
 /// One-click pairing used by the composer guardrail and the library drawer.
 #[tauri::command(rename_all = "snake_case")]
 pub fn pair_model_companions(
@@ -1967,14 +2270,18 @@ mod tests {
         bytes.extend(value.to_le_bytes());
     }
 
-    fn push_tokens(bytes: &mut Vec<u8>, key: &str, tokens: &[&str]) {
+    fn push_kv_string_array(bytes: &mut Vec<u8>, key: &str, values: &[&str]) {
         push_key(bytes, key);
         bytes.extend(TYPE_ARRAY.to_le_bytes());
         bytes.extend(TYPE_STRING.to_le_bytes());
-        bytes.extend((tokens.len() as u64).to_le_bytes());
-        for token in tokens {
-            push_string(bytes, token);
+        bytes.extend((values.len() as u64).to_le_bytes());
+        for value in values {
+            push_string(bytes, value);
         }
+    }
+
+    fn push_tokens(bytes: &mut Vec<u8>, key: &str, tokens: &[&str]) {
+        push_kv_string_array(bytes, key, tokens);
     }
 
     fn push_tensor(bytes: &mut Vec<u8>, name: &str, dims: &[u64], ggml_type: u32) {
@@ -2013,6 +2320,7 @@ mod tests {
             tokenizer_model: Some("gpt2".into()),
             vocab_size: vocab,
             context_length: Some(32_768),
+            hidden_size: None,
             parameter_estimate: Some(params),
             byte_size: size,
             quant: "Q4_K_M".into(),
@@ -2085,6 +2393,7 @@ mod tests {
             parsed.vocab_size,
             parsed.vision_tensor_count,
             &parsed.vision_markers,
+            &parsed.modality_tags,
             parsed.clip_architecture,
             Some(parsed.parameter_estimate),
         );
@@ -2101,6 +2410,7 @@ mod tests {
             Some(152_064),
             0,
             &[],
+            &[],
             false,
             Some(7_600_000_000),
         );
@@ -2114,11 +2424,69 @@ mod tests {
             Some(152_064),
             0,
             &[],
+            &[],
             false,
             Some(7_600_000_000),
         );
         assert_eq!(plain.0, ModelRole::MainLlm);
         assert!(plain.1.is_none());
+    }
+
+    #[test]
+    fn image_pipeline_tag_makes_a_model_vision_without_vision_tensors() {
+        // Qwen3.5-4B ships its vision tower as a separate mmproj, so its own
+        // GGUF has no vision tensors and no `-VL` in the name. Only the Hugging
+        // Face pipeline tag says it accepts images.
+        let mut bytes = header(1, 4);
+        push_kv_string(&mut bytes, "general.architecture", "qwen35");
+        push_kv_string(&mut bytes, "general.name", "Qwen3.5-4B");
+        push_kv_string_array(
+            &mut bytes,
+            "general.tags",
+            &["unsloth", "image-text-to-text"],
+        );
+        push_kv_string(&mut bytes, "tokenizer.ggml.model", "gpt2");
+        push_tensor(&mut bytes, "token_embd.weight", &[248_320, 2560], 1);
+
+        let parsed = parse(bytes);
+        assert_eq!(parsed.vision_tensor_count, 0);
+        assert_eq!(parsed.modality_tags.len(), 2);
+        let (role, family) = classify(
+            "Qwen3.5-4B-Q4_K_M.gguf",
+            parsed.architecture.as_deref(),
+            parsed.name.as_deref(),
+            parsed.vocab_size,
+            parsed.vision_tensor_count,
+            &parsed.vision_markers,
+            &parsed.modality_tags,
+            parsed.clip_architecture,
+            Some(parsed.parameter_estimate),
+        );
+        assert_eq!(role, ModelRole::VisionMain);
+        assert!(family.is_none());
+
+        // A text-only tag stays a plain main model even at the same size.
+        let mut text = header(1, 4);
+        push_kv_string(&mut text, "general.architecture", "qwen35");
+        push_kv_string(&mut text, "general.name", "Qwen3.5-Text-4B");
+        push_kv_string_array(&mut text, "general.tags", &["text-generation"]);
+        push_kv_string(&mut text, "tokenizer.ggml.model", "gpt2");
+        push_tensor(&mut text, "token_embd.weight", &[248_320, 32_768], 1);
+
+        let parsed = parse(text);
+        let (role, family) = classify(
+            "Qwen3.5-Text-4B-Q4_K_M.gguf",
+            parsed.architecture.as_deref(),
+            parsed.name.as_deref(),
+            parsed.vocab_size,
+            parsed.vision_tensor_count,
+            &parsed.vision_markers,
+            &parsed.modality_tags,
+            parsed.clip_architecture,
+            Some(parsed.parameter_estimate),
+        );
+        assert_eq!(role, ModelRole::MainLlm);
+        assert!(family.is_none());
     }
 
     #[test]
@@ -2129,6 +2497,7 @@ mod tests {
             Some("gemma-3-1b-it"),
             Some(262_144),
             0,
+            &[],
             &[],
             false,
             Some(1_000_000_000),
@@ -2141,6 +2510,7 @@ mod tests {
             Some("gemma-3-4b-it"),
             Some(262_144),
             0,
+            &[],
             &[],
             false,
             Some(4_300_000_000),
@@ -2204,6 +2574,109 @@ mod tests {
         assert!(vocab_error.contains("vocabulary size differs"), "{vocab_error}");
         let arch_error = draft_compatibility(&main, &wrong_arch).unwrap_err();
         assert!(arch_error.contains("architecture differs"), "{arch_error}");
+    }
+
+    #[test]
+    fn a_dflash_drafter_pairs_across_architectures_with_the_same_vocab() {
+        let mut main = info(
+            "/models/qwen/Qwen3.5-9B-Q4_K_M.gguf",
+            ModelRole::MainLlm,
+            Some("qwen35"),
+            Some(248_320),
+            9_000_000_000,
+            5_600,
+            None,
+        );
+        main.hidden_size = Some(4_096);
+        let mut drafter = info(
+            "/models/qwen/Qwen3.5-9B-drafter-Q4_K_M.gguf",
+            ModelRole::DraftCandidate,
+            Some("dflash"),
+            Some(248_320),
+            1_600_000_000,
+            900,
+            None,
+        );
+        drafter.hidden_size = Some(4_096);
+        let reasons = draft_compatibility(&main, &drafter).expect("dflash drafter pairs");
+        assert!(
+            reasons.iter().any(|reason| reason.contains("draft-dflash")),
+            "{reasons:?}"
+        );
+        assert_eq!(draft_spec_type(&drafter), Some("draft-dflash"));
+
+        // The vocabulary is still the hard requirement for a cross-arch pair.
+        let wrong_vocab = info(
+            "/models/qwen/Qwen3.5-drafter-other-vocab.gguf",
+            ModelRole::DraftCandidate,
+            Some("dflash"),
+            Some(151_936),
+            1_600_000_000,
+            900,
+            None,
+        );
+        let vocab_error = draft_compatibility(&main, &wrong_vocab).unwrap_err();
+        assert!(vocab_error.contains("vocabulary size differs"), "{vocab_error}");
+
+        // A drafter trained for a narrower target cannot read this model's
+        // hidden states, even with a shared vocabulary.
+        let mut narrow_target = info(
+            "/models/qwen/Qwen3.5-4B-drafter.gguf",
+            ModelRole::DraftCandidate,
+            Some("dflash"),
+            Some(248_320),
+            1_600_000_000,
+            900,
+            None,
+        );
+        narrow_target.hidden_size = Some(2_560);
+        let hidden_error = draft_compatibility(&main, &narrow_target).unwrap_err();
+        assert!(hidden_error.contains("target hidden size differs"), "{hidden_error}");
+
+        // A same-size file from an unrelated architecture is not a drafter.
+        let other = info(
+            "/models/qwen/unrelated-small.gguf",
+            ModelRole::DraftCandidate,
+            Some("llama"),
+            Some(248_320),
+            1_600_000_000,
+            900,
+            None,
+        );
+        let arch_error = draft_compatibility(&main, &other).unwrap_err();
+        assert!(arch_error.contains("architecture differs"), "{arch_error}");
+    }
+
+    #[test]
+    fn a_projector_beside_the_weights_makes_a_main_a_vision_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-sibling-mmproj-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let main = dir.join("model.gguf");
+        std::fs::write(&main, b"GGUF-test").expect("write main");
+        std::fs::write(dir.join("mmproj-F16.gguf"), b"GGUF-mmproj").expect("write projector");
+        assert!(sibling_projector_for(&main, "model.gguf"));
+
+        // A crowded folder needs shared naming before the projector counts.
+        std::fs::write(dir.join("other-model.gguf"), b"GGUF-test").expect("write other");
+        std::fs::write(dir.join("third-model.gguf"), b"GGUF-test").expect("write third");
+        assert!(!sibling_projector_for(&main, "model.gguf"));
+
+        let named = dir.join("Qwen3.5-9B-Uncensored-Q4_K_M.gguf");
+        std::fs::write(&named, b"GGUF-test").expect("write named main");
+        std::fs::write(
+            dir.join("mmproj-Qwen3.5-9B-Uncensored-BF16.gguf"),
+            b"GGUF-mmproj",
+        )
+        .expect("write named projector");
+        assert!(sibling_projector_for(
+            &named,
+            "Qwen3.5-9B-Uncensored-Q4_K_M.gguf"
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2323,6 +2796,166 @@ mod tests {
         assert!(check.ok, "{:?}", check.errors);
         assert!(check.warnings.iter().any(|warning| warning.contains("projector")));
         assert!(check.combined_size_bytes > 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn selecting_a_model_without_a_bundle_drops_the_previous_companions() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-select-model-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create test directory");
+        let first = dir.join("first.gguf");
+        let second = dir.join("second.gguf");
+        fs::write(&first, b"GGUF-first").expect("write first model");
+        fs::write(&second, b"GGUF-second").expect("write second model");
+
+        let mut settings = AppSettings::default();
+        settings.llama_mmproj_path = "/models/mmproj.gguf".into();
+        settings.llama_draft_path = "/models/draft.gguf".into();
+        settings.llama_mtp_path = "/models/head.gguf".into();
+        settings.llama_mtp_mode = "mtp".into();
+        settings.active_bundle_id = "old-bundle".into();
+        select_llama_model(&mut settings, &first.to_string_lossy()).expect("select first");
+
+        // A different model starts clean: nothing here belongs to it yet.
+        assert_eq!(settings.llama_model_path, first.to_string_lossy());
+        assert!(settings.llama_mmproj_path.is_empty());
+        assert!(settings.llama_draft_path.is_empty());
+
+        // Re-selecting the loaded model keeps what the user set for it by hand.
+        settings.llama_mmproj_path = "/models/mmproj.gguf".into();
+        select_llama_model(&mut settings, &first.to_string_lossy()).expect("reselect first");
+        assert_eq!(settings.llama_mmproj_path, "/models/mmproj.gguf");
+
+        settings.llama_draft_path = "/models/draft.gguf".into();
+        settings.llama_mtp_path = "/models/head.gguf".into();
+        settings.llama_mtp_mode = "mtp".into();
+        settings.active_bundle_id = "old-bundle".into();
+        select_llama_model(&mut settings, &second.to_string_lossy()).expect("select second");
+        assert_eq!(settings.llama_model_path, second.to_string_lossy());
+        assert!(settings.llama_mmproj_path.is_empty());
+        assert!(settings.llama_draft_path.is_empty());
+        assert!(settings.llama_mtp_path.is_empty());
+        assert_eq!(settings.llama_mtp_mode, "auto");
+        assert!(settings.active_bundle_id.is_empty());
+
+        assert!(select_llama_model(&mut settings, "/nope/missing.gguf").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bundle_with_a_deleted_projector_still_loads_the_model_bare() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-select-broken-bundle-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create test directory");
+        let main = dir.join("main.gguf");
+        let gone = dir.join("gone-mmproj.gguf");
+        fs::write(&main, b"GGUF-main").expect("write main model");
+        let main_text = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = main_text.clone();
+        settings.llama_mmproj_path = gone.to_string_lossy().to_string();
+        settings.active_bundle_id = "b1".into();
+        settings.model_bundles.push(ModelBundle {
+            id: "b1".into(),
+            name: "test".into(),
+            main_model_path: main_text.clone(),
+            mmproj_path: gone.to_string_lossy().to_string(),
+            ..ModelBundle::default()
+        });
+
+        // Re-selecting the model that is already loaded must still load it:
+        // the bundle's projector is gone, so it is dropped instead of kept.
+        select_llama_model(&mut settings, &main_text).expect("select");
+        assert_eq!(settings.llama_model_path, main_text);
+        assert!(settings.llama_mmproj_path.is_empty());
+        assert!(settings.active_bundle_id.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn fake_info(path: &str, role: ModelRole) -> GgufCompanionInfo {
+        GgufCompanionInfo {
+            path: path.into(),
+            file_name: Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            role,
+            architecture: None,
+            name: None,
+            tokenizer_model: None,
+            vocab_size: None,
+            context_length: None,
+            hidden_size: None,
+            parameter_estimate: None,
+            byte_size: 0,
+            quant: String::new(),
+            tensor_count: 0,
+            vision_tensor_count: 0,
+            vision_markers: Vec::new(),
+            vision_family: None,
+        }
+    }
+
+    #[test]
+    fn a_bound_projector_outside_the_scan_binds_once_it_is_inspected() {
+        let mut main = fake_info(
+            "/models/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+            ModelRole::VisionMain,
+        );
+        main.vision_family = Some("qwen2.5-vl".into());
+        let projector_path = "/elsewhere/mmproj-model-f16.gguf";
+
+        // The path is set but never inspected, so the pairing must say why it
+        // is unusable instead of pretending the model has no projector.
+        let pairing = pair_with_infos(&main, &[], projector_path, "", None, None);
+        assert!(pairing.vision.bound_path.is_none());
+        assert!(pairing.vision.missing);
+        assert!(
+            pairing.vision.message.contains("could not be read"),
+            "{}",
+            pairing.vision.message
+        );
+
+        // Once the companion scan includes the configured file, the same
+        // settings bind it.
+        let projector = fake_info(projector_path, ModelRole::Mmproj);
+        let pairing = pair_with_infos(&main, &[projector], projector_path, "", None, None);
+        assert_eq!(pairing.vision.bound_path.as_deref(), Some(projector_path));
+        assert!(!pairing.vision.missing);
+        assert!(pairing.vision.message.starts_with("Vision ready"));
+    }
+
+    #[test]
+    fn configured_companions_outside_the_models_folder_join_the_scan() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-companion-scan-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).expect("create test directory");
+        let projector = root.join("mmproj-model-f16.gguf");
+        fs::write(&projector, b"GGUF-mmproj").expect("write projector");
+
+        let mut settings = AppSettings::default();
+        settings.llama_mmproj_path = projector.to_string_lossy().to_string();
+        // A stale path that no longer exists is skipped instead of inspected.
+        settings.llama_draft_path = "~/missing-draft-model.gguf".into();
+
+        let mut paths = Vec::new();
+        push_configured_companions(&mut paths, &settings);
+        assert_eq!(paths, vec![projector.clone()]);
+
+        // The same configured file must not be inspected twice.
+        push_configured_companions(&mut paths, &settings);
+        assert_eq!(paths.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }
