@@ -1057,6 +1057,8 @@ export interface GgufCompanionInfo {
   tokenizer_model: string | null;
   vocab_size: number | null;
   context_length: number | null;
+  /** A projector's output width; must match the main model's hidden size. */
+  projection_dim: number | null;
   parameter_estimate: number | null;
   byte_size: number;
   quant: string;

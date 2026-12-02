@@ -21,6 +21,9 @@ interface TelemetryPanelProps {
   collapsed: boolean;
   onToggle: () => void;
   pid: number | null;
+  /** The selected engine's configured model, used when no launch owns the pid. */
+  modelPath: string;
+  modelName: string;
   benchmark: StorageBenchmark | null;
   benchmarkBusy: boolean;
   onBenchmark: () => void;
@@ -32,6 +35,8 @@ export function TelemetryPanel({
   collapsed,
   onToggle,
   pid,
+  modelPath,
+  modelName,
   benchmark,
   benchmarkBusy,
   onBenchmark,
@@ -40,7 +45,7 @@ export function TelemetryPanel({
 }: TelemetryPanelProps) {
   // Sampling lives here so the once-a-second update repaints the panel, not the
   // whole chat transcript above it.
-  const { telemetry, history } = useTelemetry(pid, true);
+  const { telemetry, history } = useTelemetry(pid, true, modelPath);
   const ramBytes = Math.min(
     telemetry.model_bytes,
     Math.round(telemetry.resident_ratio * telemetry.model_bytes),
@@ -80,7 +85,7 @@ export function TelemetryPanel({
           system telemetry
         </span>
         <span className="truncate text-[9px] text-slate-600">
-          engine pid {telemetry.pid ?? "—"} · {telemetry.model_name} ·{" "}
+          engine pid {telemetry.pid ?? "—"} · {modelName || "—"} ·{" "}
           {telemetry.cores} threads
         </span>
         <span className="ml-auto rounded-full border border-amber-400/20 bg-amber-400/5 px-2 py-0.5 text-[8px] uppercase tracking-wider text-amber-300/70">

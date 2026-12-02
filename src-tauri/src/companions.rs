@@ -103,6 +103,10 @@ pub struct GgufCompanionInfo {
     /// `<architecture>.embedding_length`: the width of the hidden states. A
     /// cross-architecture drafter reads them, so the widths must agree.
     pub hidden_size: Option<u32>,
+    /// `clip.vision.projection_dim`: the width a projector projects into. It
+    /// must equal the text model's hidden size; llama.cpp exits with an
+    /// `n_embd` mismatch otherwise, even within one vision family.
+    pub projection_dim: Option<u32>,
     /// Sum of every tensor's element count, read from the tensor directory.
     pub parameter_estimate: Option<u64>,
     pub byte_size: u64,
@@ -240,6 +244,7 @@ struct ParsedHeader {
     vocab_size: Option<u32>,
     context_length: Option<u64>,
     hidden_size: Option<u32>,
+    projection_dim: Option<u32>,
     vision_markers: Vec<String>,
     /// Hugging Face pipeline tags (`general.tags`) that say the model takes
     /// images. A model whose vision tower ships in a separate mmproj carries
@@ -373,6 +378,17 @@ fn read_gguf<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader, String> {
                 }
                 continue;
             }
+        }
+
+        // A projector's output width. llama.cpp refuses the pair when this
+        // differs from the text model's hidden size.
+        if lower.ends_with(".projection_dim") {
+            if let Some(value) = read_unsigned_value(reader, value_type)? {
+                if value > 0 && value <= u32::MAX as u64 {
+                    parsed.projection_dim = Some(value as u32);
+                }
+            }
+            continue;
         }
 
         // The token array can hold hundreds of thousands of strings. Record its
@@ -1040,6 +1056,7 @@ fn inspect_path(path: &Path, use_cache: bool) -> AppResult<GgufCompanionInfo> {
         vocab_size: parsed.vocab_size,
         context_length: parsed.context_length,
         hidden_size: parsed.hidden_size,
+        projection_dim: parsed.projection_dim,
         parameter_estimate,
         byte_size: metadata.len(),
         quant,
@@ -1213,10 +1230,29 @@ fn candidate_from_info(
     }
 }
 
+/// llama.cpp loads a projector only when its projection width equals the text
+/// model's hidden size (`n_embd`). Names cannot show this: two sizes of one
+/// family (Qwen3.5-4B and Qwen3.5-9B) share a family but project to 2560 and
+/// 4096. Files without either header yield no verdict.
+fn projector_mismatch(
+    main: &GgufCompanionInfo,
+    projector: &GgufCompanionInfo,
+) -> Option<String> {
+    match (main.hidden_size, projector.projection_dim) {
+        (Some(main_width), Some(projector_width)) if main_width != projector_width => {
+            Some(format!(
+                "projector width {projector_width} does not match the model's hidden size {main_width}"
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn score_mmproj(main: &GgufCompanionInfo, candidate: &GgufCompanionInfo) -> (i32, bool, Vec<String>) {
     let mut score = 0i32;
     let mut reasons = Vec::new();
     let mut compatible = false;
+    let mismatch = projector_mismatch(main, candidate);
 
     if same_directory(main, candidate) {
         score += 30;
@@ -1226,13 +1262,17 @@ fn score_mmproj(main: &GgufCompanionInfo, candidate: &GgufCompanionInfo) -> (i32
     match (&main.vision_family, &candidate.vision_family) {
         (Some(left), Some(right)) if left == right => {
             score += 70;
-            compatible = true;
+            compatible = mismatch.is_none();
             reasons.push(format!("same vision family ({left})"));
         }
         (Some(left), Some(right)) => {
             reasons.push(format!("different vision family ({left} vs {right})"));
         }
         _ => {}
+    }
+
+    if let Some(reason) = mismatch.as_ref() {
+        reasons.push(reason.clone());
     }
 
     let overlap = token_overlap(
@@ -1249,6 +1289,7 @@ fn score_mmproj(main: &GgufCompanionInfo, candidate: &GgufCompanionInfo) -> (i32
     }
 
     if !compatible
+        && mismatch.is_none()
         && same_directory(main, candidate)
         && (main.vision_family.is_none() || candidate.vision_family.is_none())
     {
@@ -1408,7 +1449,12 @@ fn pair_with_infos(
                     (&main.vision_family, &bound.vision_family),
                     (Some(left), Some(right)) if left != right
                 );
-                if family_mismatch {
+                if let Some(reason) = projector_mismatch(main, bound) {
+                    vision_bound_error = Some(format!(
+                        "The bound projector {} cannot be used: {reason}. Pair a matching mmproj.",
+                        bound.file_name
+                    ));
+                } else if family_mismatch {
                     vision_bound_error = Some(format!(
                         "The bound projector {} is for {}, not {}. Pair a matching mmproj.",
                         bound.file_name,
@@ -1710,6 +1756,9 @@ pub fn vision_pair_problem(main_path: &str, mmproj_path: &str) -> Option<String>
             role_label(projector.role)
         ));
     }
+    if let Some(reason) = projector_mismatch(&main, &projector) {
+        return Some(reason);
+    }
     match (main.vision_family.as_deref(), projector.vision_family.as_deref()) {
         (Some(main_family), Some(projector_family)) if main_family != projector_family => {
             Some(format!(
@@ -1824,6 +1873,11 @@ pub fn validate_bundle(bundle: &ModelBundle) -> BundleCheck {
                         "{} is a {}, not a vision projector.",
                         mmproj.file_name,
                         role_label(mmproj.role)
+                    ));
+                }
+                if let Some(reason) = projector_mismatch(&main, &mmproj) {
+                    check.errors.push(format!(
+                        "The projector cannot be paired: {reason}. llama-server exits at load with an n_embd mismatch."
                     ));
                 }
                 if let (Some(main_family), Some(mmproj_family)) =
@@ -2321,6 +2375,7 @@ mod tests {
             vocab_size: vocab,
             context_length: Some(32_768),
             hidden_size: None,
+            projection_dim: None,
             parameter_estimate: Some(params),
             byte_size: size,
             quant: "Q4_K_M".into(),
@@ -2895,6 +2950,7 @@ mod tests {
             vocab_size: None,
             context_length: None,
             hidden_size: None,
+            projection_dim: None,
             parameter_estimate: None,
             byte_size: 0,
             quant: String::new(),
@@ -2933,6 +2989,51 @@ mod tests {
         assert!(!pairing.vision.missing);
         assert!(pairing.vision.message.starts_with("Vision ready"));
     }
+
+    #[test]
+    fn a_projector_must_match_the_text_model_hidden_size() {
+        let mut main = fake_info("/models/Qwen3.5-4B-Q4_K_M.gguf", ModelRole::VisionMain);
+        main.hidden_size = Some(2_560);
+        main.vision_family = Some("qwen3.5-vl".into());
+
+        let mut matching = fake_info("/models/mmproj-F16.gguf", ModelRole::Mmproj);
+        matching.projection_dim = Some(2_560);
+        matching.vision_family = Some("qwen3.5-vl".into());
+        assert!(projector_mismatch(&main, &matching).is_none());
+        let (_, compatible, _) = score_mmproj(&main, &matching);
+        assert!(compatible);
+
+        // llama.cpp exits at load with "mismatch between text model
+        // (n_embd = 2560) and mmproj (n_embd = 4096)". The family is the same,
+        // so only the widths can catch it.
+        let mut wrong = fake_info(
+            "/models/Qwen3.5-9B/mmproj-Qwen3.5-9B-BF16.gguf",
+            ModelRole::Mmproj,
+        );
+        wrong.projection_dim = Some(4_096);
+        wrong.vision_family = Some("qwen3.5-vl".into());
+        assert!(projector_mismatch(&main, &wrong).is_some());
+        let (_, compatible, reasons) = score_mmproj(&main, &wrong);
+        assert!(
+            !compatible,
+            "a same-family 9B projector must not pair with a 4B model"
+        );
+        assert!(reasons.iter().any(|reason| reason.contains("hidden size")));
+    }
+
+    #[test]
+    fn reads_a_projectors_projection_width() {
+        let mut bytes = header(0, 4);
+        push_kv_string(&mut bytes, "general.architecture", "clip");
+        push_kv_string(&mut bytes, "general.name", "Qwen3.5-4B");
+        push_kv_u32(&mut bytes, "clip.vision.projection_dim", 2_560);
+        push_kv_string(&mut bytes, "tokenizer.ggml.model", "gpt2");
+
+        let parsed = parse(bytes);
+        assert_eq!(parsed.projection_dim, Some(2_560));
+        assert_eq!(parsed.hidden_size, None);
+    }
+
 
     #[test]
     fn configured_companions_outside_the_models_folder_join_the_scan() {

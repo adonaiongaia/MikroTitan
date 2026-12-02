@@ -23,6 +23,7 @@ import { usePersistentState } from "../../hooks/usePersistentState";
 import { usePersonas } from "../../hooks/usePersonas";
 import { useSettings } from "../../hooks/useSettings";
 import { api } from "../../lib/api";
+import { selectedLaunch } from "../../lib/engine-controller";
 import {
   artifactGroupFor,
   collectChatArtifacts,
@@ -412,22 +413,35 @@ export function ChatView({
   ]);
 
   const ready = engine.snapshot.status === "ready";
-  const activeKind = engine.active?.kind ?? null;
+  // Follow the last selected engine even while it is stopped, matching the
+  // engine panel: the running child when there is one, otherwise the user's
+  // last choice. The badge and the not-ready banner must not disagree.
+  const selectedKind = engine.selected;
   const workspaceRoot =
     chat.workspaceRoot || agent.preferences.workspaceRoot;
   const currentModelPath = settings?.model_path ?? "";
   const llamaModelPath = settings?.llama_model_path ?? "";
   const selectedModelPath =
-    activeKind === "llama"
-      ? llamaModelPath
-      : activeKind === "janas"
-        ? currentModelPath
-        : "";
+    selectedKind === "llama" ? llamaModelPath : currentModelPath;
   const modelName = selectedModelPath
     ? basename(selectedModelPath)
-    : activeKind === "llama"
+    : selectedKind === "llama"
       ? "No GGUF selected"
       : "No model selected";
+  // The panel samples one launch by pid, so it may only describe a child that
+  // belongs to the selected engine: during a switch the target is selected
+  // before the old child exits. Stopped, the header falls back to the configured
+  // model, like the badge and the bottom-left card.
+  const telemetryLaunch = selectedLaunch(
+    selectedKind,
+    engine.active,
+    engine.snapshot,
+  );
+  // The backend sizes the launch that owns the sampled pid, or this selected
+  // path while stopped, so the cards agree with the header and engine card.
+  const telemetryModelName = telemetryLaunch?.model
+    ? basename(telemetryLaunch.model)
+    : modelName;
 
   const loadModels = useCallback(async () => {
     try {
@@ -466,7 +480,7 @@ export function ChatView({
   const launchedProjector = engine.active?.mmproj_path?.trim() ?? "";
 
   useEffect(() => {
-    if (!images.length || activeKind !== "llama" || !llamaModelPath) {
+    if (!images.length || selectedKind !== "llama" || !llamaModelPath) {
       setVisionGuard(null);
       setVisionStale(false);
       return;
@@ -498,7 +512,7 @@ export function ChatView({
     };
   }, [
     images.length,
-    activeKind,
+    selectedKind,
     llamaModelPath,
     settings?.llama_mmproj_path,
     engine.active,
@@ -808,7 +822,7 @@ export function ChatView({
   );
 
   const configuredContextMax =
-    activeKind === "llama"
+    selectedKind === "llama"
       ? settings?.llama_ctx_size ?? 16384
       : settings?.ctx_size ?? 16384;
   // Settings can change while the old child is still running. Budget against
@@ -1565,38 +1579,23 @@ export function ChatView({
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                 <div className="min-w-0 flex-1">
                   <p className="text-xs font-medium text-amber-200">
-                    {activeKind === null
-                      ? "No engine selected."
-                      : `The ${
-                          activeKind === "llama" ? "llama.cpp" : "Janas"
-                        } engine is not ready.`}
+                    {`The ${
+                      selectedKind === "llama" ? "llama.cpp" : "Janas"
+                    } engine is not ready.`}
                   </p>
                   <p className="mt-0.5 truncate text-[10px] text-amber-200/60">
-                    {activeKind === null
-                      ? "Select an engine in the Engine panel, then start it."
-                      : engine.snapshot.detail}
+                    {engine.snapshot.detail}
                   </p>
                 </div>
-                {activeKind === null ? (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => setEngineCollapsed(false)}
-                    icon={<Cpu className="h-3 w-3" />}
-                  >
-                    Select engine
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    busy={engine.busy}
-                    onClick={() => void engine.start()}
-                    icon={<Play className="h-3 w-3" />}
-                  >
-                    Start engine
-                  </Button>
-                )}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  busy={engine.busy}
+                  onClick={() => void engine.start()}
+                  icon={<Play className="h-3 w-3" />}
+                >
+                  Start engine
+                </Button>
               </div>
             ) : null}
 
@@ -1611,6 +1610,7 @@ export function ChatView({
               <EmptyState
                 modelName={modelName}
                 ready={ready}
+                hasModel={Boolean(selectedModelPath)}
                 onSuggestion={(prompt) => setInput(prompt)}
               />
             ) : (
@@ -1787,7 +1787,9 @@ export function ChatView({
         <TelemetryPanel
           collapsed={telemetryCollapsed}
           onToggle={() => setTelemetryCollapsed((value) => !value)}
-          pid={engine.snapshot.pid}
+          pid={telemetryLaunch?.pid ?? null}
+          modelPath={selectedModelPath}
+          modelName={telemetryModelName}
           benchmark={benchmark}
           benchmarkBusy={benchmarkBusy}
           onBenchmark={() => void runBenchmark()}
@@ -1822,7 +1824,7 @@ export function ChatView({
         preferences={preferences}
         onUpdate={update}
         settings={settings}
-        activeEngine={activeKind}
+        activeEngine={engine.selected}
         engineTelemetry={engine.telemetry}
         engineRunning={engine.snapshot.pid !== null}
         engineBusy={engine.busy}
@@ -1899,10 +1901,12 @@ export function ChatView({
 function EmptyState({
   modelName,
   ready,
+  hasModel,
   onSuggestion,
 }: {
   modelName: string;
   ready: boolean;
+  hasModel: boolean;
   onSuggestion: (prompt: string) => void;
 }) {
   return (
@@ -1917,7 +1921,9 @@ function EmptyState({
       <p className="mt-2 max-w-md text-[12.5px] leading-6 text-slate-500">
         {ready
           ? `${modelName} is loaded and listening. Every panel collapses; the centre stays pure text.`
-          : "Select a model above to start its engine. Everything runs locally through the selected engine."}
+          : hasModel
+            ? `${modelName} is selected. Start its engine to begin chatting.`
+            : "Select a model above to start its engine. Everything runs locally through the selected engine."}
       </p>
 
       <div className="mt-8 grid w-full max-w-2xl gap-2 sm:grid-cols-3">

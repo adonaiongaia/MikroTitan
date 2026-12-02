@@ -424,9 +424,9 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             build_warnings.push(warning);
         }
         apply_launch_step(&mut args, &effective, &layout);
-        // A CPU launch that leaves the projector on a GPU is the same crash in
-        // a different place: the vision tower's warmup aborts inside a software
-        // Vulkan device. Pin the projector wherever the model is pinned.
+        // An offloaded projector aborts the Vulkan vision warmup even when the
+        // model itself fits the GPU, so keep the projector on the CPU on every
+        // Vulkan launch, not only the CPU-pinned ones.
         if let Some(warning) = guard_mmproj_cpu(&mut args, &effective, &output) {
             build_warnings.push(warning);
         }
@@ -807,18 +807,30 @@ fn guard_vulkan_swa_kv_cache(
     })
 }
 
-/// Keep the multimodal projector on the CPU when the model is already pinned
-/// there. llama.cpp sends the projector to the first GPU device by default,
-/// and a software Vulkan device aborts in `ggml_backend_vk_device_supports_op`
-/// while warming up a vision tower. `--mmproj-device none` (or
-/// `--no-mmproj-offload` on builds without it) avoids that. An explicit choice
-/// in Extra llama arguments always wins.
+/// Keep the multimodal projector on the CPU on Vulkan, even when the model
+/// keeps its GPU layers. llama.cpp sends the projector to the first GPU device
+/// by default, and the Vulkan backend aborts in
+/// `ggml_backend_vk_device_supports_op` while warming up a vision tower; the
+/// crash is in mtmd, so it hits every vision family, not only hybrid models.
+/// `--mmproj-device none` (or `--no-mmproj-offload` on builds without it)
+/// avoids it. An explicit choice in Extra llama arguments always wins.
 fn guard_mmproj_cpu(
     args: &mut Vec<String>,
     settings: &AppSettings,
     output: &ProbeOutput,
 ) -> Option<String> {
-    if settings.llama_mmproj_path.trim().is_empty() || !pins_cpu(args) {
+    if settings.llama_mmproj_path.trim().is_empty()
+        || !(advertises(&output.help_text, "--mmproj")
+            || advertises(&output.help_text, "-mm"))
+    {
+        return None;
+    }
+    let cpu_launch = pins_cpu(args);
+    // A CUDA/Metal launch on a host that also lists Vulkan is not exposed to
+    // the Vulkan vision bug, so leave its projector where the user put it.
+    if !cpu_launch
+        && (!super::reports_vulkan(&output.devices) || targets_non_vulkan_device(args))
+    {
         return None;
     }
     // Already pinned by an earlier step or by the user.
@@ -836,17 +848,36 @@ fn guard_mmproj_cpu(
     {
         return None;
     }
-    if let Some(flag) = first_live_flag(&output.help_text, &["--mmproj-device", "-mmdev"]) {
+    let device_flag = first_live_flag(&output.help_text, &["--mmproj-device", "-mmdev"]);
+    let pinned = if let Some(flag) = device_flag {
         args.push(flag.into());
         args.push("none".into());
+        true
     } else if advertises_option(&output.help_text, "--no-mmproj-offload") {
         args.push("--no-mmproj-offload".into());
+        true
     } else {
-        return None;
+        false
+    };
+    if !pinned {
+        return if cpu_launch {
+            // With `--device none` there is no GPU to offload to, so the
+            // projector already runs on the CPU.
+            None
+        } else {
+            Some(
+                "llama.cpp's Vulkan backend can abort while warming up a GPU-offloaded vision projector, and this llama-server build has no `--mmproj-device` or `--no-mmproj-offload` flag to keep it on the CPU. Update llama.cpp or run this model on the CPU."
+                    .into(),
+            )
+        };
     }
     Some(
-        "This launch runs the model on the CPU, so the multimodal projector is pinned there too. A software Vulkan device aborts while warming up the vision tower. Add an explicit projector device in Extra llama arguments to override."
-            .into(),
+        match (cpu_launch, device_flag.is_some()) {
+            (true, _) => "This launch runs the model on the CPU, so the multimodal projector is pinned there too. Add an explicit projector device in Extra llama arguments to override.",
+            (false, true) => "The model keeps its GPU layers, but the multimodal projector stays on the CPU: llama.cpp's Vulkan backend aborts while warming up an offloaded vision tower. Add an explicit projector device in Extra llama arguments to force GPU offload.",
+            (false, false) => "The model keeps its GPU layers, but the multimodal projector stays on the CPU: llama.cpp's Vulkan backend aborts while warming up an offloaded vision tower. Remove `--no-mmproj-offload` from Extra llama arguments to force GPU offload.",
+        }
+        .into(),
     )
 }
 
@@ -873,8 +904,27 @@ fn extra_args_pin_cpu(raw: &str) -> bool {
 
 /// True when the argument list already pins the launch to the CPU.
 fn pins_cpu(args: &[String]) -> bool {
+    args.windows(2).any(|pair| {
+        matches!(pair[0].as_str(), "--device" | "-dev") && pair[1] == "none"
+    }) || args
+        .iter()
+        .any(|argument| matches!(argument.as_str(), "--device=none" | "-dev=none"))
+}
+
+/// True when the arguments explicitly select a non-Vulkan GPU. A host can
+/// list Vulkan and CUDA at once; pinning the projector on a CUDA launch would
+/// only slow vision down.
+fn targets_non_vulkan_device(args: &[String]) -> bool {
+    let non_vulkan = |value: &str| {
+        value != "none" && !value.to_ascii_lowercase().contains("vulkan")
+    };
     args.windows(2)
-        .any(|pair| pair[0] == "--device" && pair[1] == "none")
+        .any(|pair| matches!(pair[0].as_str(), "--device" | "-dev") && non_vulkan(&pair[1]))
+        || args.iter().any(|argument| {
+            ["--device=", "-dev="]
+                .iter()
+                .any(|prefix| argument.strip_prefix(prefix).is_some_and(non_vulkan))
+        })
 }
 
 /// The GPU rungs still worth trying for this launch, in order.
@@ -1792,7 +1842,7 @@ mod tests {
         ProbeOutput {
             version_line: Some(format!("version: 1.0.0-dev (build {build}, commit a956a852c)")),
             build: Some(build),
-            help_text: "-kvo, --kv-offload, -nkvo, --no-kv-offload\n-dev, --device DEVICE\n-mmdev, --mmproj-device DEVICE\n--mmproj-offload, --no-mmproj-offload\n--list-devices\n--model".into(),
+            help_text: "-kvo, --kv-offload, -nkvo, --no-kv-offload\n-dev, --device DEVICE\n-mmdev, --mmproj-device DEVICE\n--mmproj-offload, --no-mmproj-offload\n-mm, --mmproj FILE\n--list-devices\n--model".into(),
             devices: "Available devices:\n  Vulkan0: AMD Radeon 660M (RADV REMBRANDT) (16173 MiB)".into(),
         }
     }
@@ -2866,7 +2916,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cpu_launch_pins_the_projector_to_the_cpu() {
+    fn a_vision_projector_stays_on_the_cpu_on_vulkan() {
         let mut settings = AppSettings::default();
         settings.llama_mmproj_path = "mmproj-F16.gguf".into();
         let output = vulkan_probe(12_803);
@@ -2882,7 +2932,7 @@ mod tests {
             args[args.len() - 2..].to_vec(),
             vec!["--mmproj-device".to_string(), "none".to_string()]
         );
-        assert!(warning.contains("projector"));
+        assert!(warning.contains("CPU"));
 
         // Running the guard twice must not add the flag twice.
         assert!(guard_mmproj_cpu(&mut args, &settings, &output).is_none());
@@ -2891,9 +2941,43 @@ mod tests {
             1
         );
 
-        // A GPU launch keeps the projector on the GPU.
-        let mut gpu = vec!["--model".to_string()];
-        assert!(guard_mmproj_cpu(&mut gpu, &settings, &output).is_none());
+        // A GPU launch on Vulkan pins the projector too: the abort happens in
+        // mtmd's vision warmup, so it reaches non-hybrid vision families and
+        // the model has no KV-cache problem to pin first.
+        let mut gpu = vec![
+            "--model".to_string(),
+            "--device".to_string(),
+            "Vulkan0".to_string(),
+        ];
+        let warning = guard_mmproj_cpu(&mut gpu, &settings, &output).expect("warning");
+        assert_eq!(
+            gpu[gpu.len() - 2..].to_vec(),
+            vec!["--mmproj-device".to_string(), "none".to_string()]
+        );
+        assert!(warning.contains("keeps its GPU layers"));
+
+        // CUDA keeps the projector on the GPU: the crash is Vulkan-specific.
+        let cuda = ProbeOutput {
+            devices: "Available devices:\n  CUDA0: NVIDIA RTX 4070 (12282 MiB)".into(),
+            ..vulkan_probe(12_803)
+        };
+        let mut cuda_args = vec![
+            "--model".to_string(),
+            "--device".to_string(),
+            "CUDA0".to_string(),
+        ];
+        assert!(guard_mmproj_cpu(&mut cuda_args, &settings, &cuda).is_none());
+
+        // ...and the guard must not pin it just because the same host also
+        // lists Vulkan when the launch explicitly picked CUDA.
+        let mut cuda_on_vulkan = vec![
+            "--model".to_string(),
+            "--device".to_string(),
+            "CUDA0".to_string(),
+        ];
+        assert!(guard_mmproj_cpu(&mut cuda_on_vulkan, &settings, &output).is_none());
+        let mut cuda_equals = vec!["--device=CUDA0".to_string()];
+        assert!(guard_mmproj_cpu(&mut cuda_equals, &settings, &output).is_none());
 
         // No projector configured: nothing to pin.
         let mut no_mmproj = settings.clone();
@@ -2905,5 +2989,47 @@ mod tests {
         settings.llama_extra_args = "--mmproj-device Vulkan0".into();
         let mut explicit = vec!["--device".to_string(), "none".to_string()];
         assert!(guard_mmproj_cpu(&mut explicit, &settings, &output).is_none());
+    }
+
+    #[test]
+    fn a_vulkan_gpu_launch_without_projector_flags_warns() {
+        let mut settings = AppSettings::default();
+        settings.llama_mmproj_path = "mmproj-F16.gguf".into();
+        let mut output = vulkan_probe(12_803);
+        output.help_text = "-dev, --device DEVICE\n-mm, --mmproj FILE\n--model".into();
+
+        let mut gpu = vec!["--device".to_string(), "Vulkan0".to_string()];
+        let warning = guard_mmproj_cpu(&mut gpu, &settings, &output).expect("warning");
+        assert!(warning.contains("no `--mmproj-device`"));
+        assert!(!gpu.iter().any(|argument| argument == "--mmproj-device"));
+
+        // A CPU launch has no GPU to offload to, so it needs no flag.
+        let mut cpu = vec!["--device".to_string(), "none".to_string()];
+        assert!(guard_mmproj_cpu(&mut cpu, &settings, &output).is_none());
+    }
+
+    #[test]
+    fn a_build_without_a_projector_flag_needs_no_pin() {
+        let mut settings = AppSettings::default();
+        settings.llama_mmproj_path = "mmproj-F16.gguf".into();
+        let mut output = vulkan_probe(12_803);
+        output.help_text = "-dev, --device DEVICE\n--mmproj-device DEVICE\n--model".into();
+
+        let mut gpu = vec!["--device".to_string(), "Vulkan0".to_string()];
+        assert!(guard_mmproj_cpu(&mut gpu, &settings, &output).is_none());
+    }
+
+    #[test]
+    fn a_build_with_only_no_mmproj_offload_gets_the_boolean_flag() {
+        let mut settings = AppSettings::default();
+        settings.llama_mmproj_path = "mmproj-F16.gguf".into();
+        let mut output = vulkan_probe(12_803);
+        output.help_text =
+            "-dev, --device DEVICE\n-mm, --mmproj FILE\n--no-mmproj-offload\n--model".into();
+
+        let mut gpu = vec!["--device".to_string(), "Vulkan0".to_string()];
+        let warning = guard_mmproj_cpu(&mut gpu, &settings, &output).expect("warning");
+        assert_eq!(gpu.last().map(String::as_str), Some("--no-mmproj-offload"));
+        assert!(warning.contains("Remove `--no-mmproj-offload`"));
     }
 }
