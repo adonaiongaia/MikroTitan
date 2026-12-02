@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
+    engines::{ActiveEngineInfo, EngineSupervisor},
     error::{AppError, AppResult},
     settings::{expand_home, AppSettings, SettingsStore},
     util::now_ms,
@@ -326,20 +327,44 @@ fn npu_metrics() -> DeviceMetrics {
 /// Sampling reads `/proc` and sysfs, which can block behind a busy or wedged
 /// GPU driver. It runs on the blocking pool so a slow sample can never freeze
 /// the webview; the panel polls this once a second.
-#[tauri::command]
-pub async fn get_telemetry(app: AppHandle, pid: Option<u32>) -> Telemetry {
-    let store = app.state::<std::sync::Arc<SettingsStore>>().inner().clone();
-    tauri::async_runtime::spawn_blocking(move || sample_telemetry(&store, pid))
-        .await
-        .unwrap_or_default()
+#[tauri::command(rename_all = "snake_case")]
+pub async fn get_telemetry(
+    app: AppHandle,
+    pid: Option<u32>,
+    model_path: String,
+) -> Telemetry {
+    let supervisor = app
+        .state::<std::sync::Arc<EngineSupervisor>>()
+        .inner()
+        .clone();
+    // The RAM/disk cards estimate against the model the sampled child loaded,
+    // not the model selected in the UI. Only the supervisor knows which launch
+    // owns this pid; stopped, the selected engine's configured path is used.
+    let launch_model = launch_model_for_pid(supervisor.active_info().await.as_ref(), pid)
+        .map(Path::to_path_buf);
+    tauri::async_runtime::spawn_blocking(move || {
+        sample_telemetry(pid, launch_model.as_deref(), &model_path)
+    })
+    .await
+    .unwrap_or_default()
 }
 
-fn sample_telemetry(store: &SettingsStore, pid: Option<u32>) -> Telemetry {
-    let settings = store.get();
-    let model_bytes = fs::metadata(expand_home(&settings.model_path))
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    let model_name = settings.model_display_name().unwrap_or_else(|| "—".into());
+fn launch_model_for_pid<'a>(
+    active: Option<&'a ActiveEngineInfo>,
+    pid: Option<u32>,
+) -> Option<&'a Path> {
+    active
+        .filter(|info| Some(info.pid) == pid)
+        .map(|info| Path::new(&info.model))
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+fn sample_telemetry(
+    pid: Option<u32>,
+    launch_model: Option<&Path>,
+    selected_model: &str,
+) -> Telemetry {
+    let (model_bytes, model_name) = telemetry_model(launch_model, selected_model);
 
     let mut read_bytes_per_sec = 0.0;
     let mut read_ops_per_sec = 0.0;
@@ -401,6 +426,27 @@ fn sample_telemetry(store: &SettingsStore, pid: Option<u32>) -> Telemetry {
         npu: npu_metrics(),
         sampled_at_ms: now_ms(),
     }
+}
+
+fn telemetry_model(launch_model: Option<&Path>, selected_model: &str) -> (u64, String) {
+    let model_path = if let Some(path) = launch_model {
+        expand_home(&path.to_string_lossy())
+    } else {
+        let path = selected_model.trim();
+        if path.is_empty() {
+            return (0, "—".into());
+        }
+        expand_home(path)
+    };
+    let model_bytes = fs::metadata(&model_path)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let model_name = model_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or_else(|| "—".into());
+    (model_bytes, model_name)
 }
 
 // ---------------------------------------------------------------------------
@@ -2586,6 +2632,65 @@ mod tests {
             .results
             .iter()
             .all(|result| !result.title.eq_ignore_ascii_case("go")));
+    }
+
+    #[test]
+    fn telemetry_prefers_the_launch_then_the_selected_model() {
+        let root = std::env::temp_dir().join(format!(
+            "mt-telemetry-model-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let janas = root.join("janas.jns");
+        let llama = root.join("qwen.gguf");
+        fs::write(&janas, vec![0u8; 128]).unwrap();
+        fs::write(&llama, vec![0u8; 4096]).unwrap();
+
+        assert_eq!(
+            telemetry_model(None, &janas.to_string_lossy()),
+            (128, "janas".into())
+        );
+        let llama_path = llama.to_string_lossy().into_owned();
+        assert_eq!(telemetry_model(None, &llama_path), (4096, "qwen".into()));
+        assert_eq!(telemetry_model(None, ""), (0, "—".into()));
+        assert_eq!(telemetry_model(None, "  "), (0, "—".into()));
+        assert_eq!(
+            telemetry_model(Some(&llama), "/models/other.jns"),
+            (4096, "qwen".into())
+        );
+        assert_eq!(
+            telemetry_model(Some(&root.join("missing.gguf")), &llama_path),
+            (0, "missing".into())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launch_model_requires_the_sampled_pid() {
+        let info = ActiveEngineInfo {
+            kind: crate::engines::EngineKind::Llama,
+            pid: 77,
+            host: "127.0.0.1".into(),
+            port: 8081,
+            model: "/models/qwen.gguf".into(),
+            context_window: 4096,
+            mmproj_path: None,
+            version: None,
+            adapter: "test".into(),
+            warning: None,
+            started_at_ms: 0,
+        };
+
+        assert_eq!(
+            launch_model_for_pid(Some(&info), Some(77)),
+            Some(Path::new("/models/qwen.gguf"))
+        );
+        assert_eq!(launch_model_for_pid(Some(&info), Some(78)), None);
+        assert_eq!(launch_model_for_pid(Some(&info), None), None);
+        assert_eq!(launch_model_for_pid(None, Some(77)), None);
     }
 }
 

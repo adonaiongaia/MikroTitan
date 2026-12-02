@@ -238,7 +238,7 @@ impl FallbackStep {
                 "Add `-kvo` to Extra llama arguments to force GPU KV offload (sliding-window and hybrid models abort), or `--device` to pin a specific device."
             }
             Self::Cpu => {
-                "Add `-nkvo` to Extra llama arguments to keep the weights on the GPU, or `--device` to pin a specific device."
+                "Add `--device` to Extra llama arguments to pin a specific device."
             }
         }
     }
@@ -1392,6 +1392,13 @@ mod hardening_tests {
         assert!(!should_auto_rollback(true, false, ""));
         // Flags the user typed could explain the crash on their own.
         assert!(!should_auto_rollback(true, true, "-nkvo"));
+    }
+
+    #[test]
+    fn cpu_fallback_hint_does_not_recommend_the_host_kv_rung_again() {
+        let hint = FallbackStep::Cpu.override_hint();
+        assert!(!hint.contains("-nkvo"));
+        assert!(hint.contains("--device"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   Bot,
   ChevronDown,
@@ -48,6 +49,7 @@ import type {
 } from "../../types";
 import { Slider } from "../ui/Slider";
 import { GpuOffloadControl } from "../ui/GpuOffloadControl";
+import { StatusPill } from "../ui/StatusPill";
 import { Toggle } from "../ui/Toggle";
 import { TokenTicker } from "./TokenTicker";
 
@@ -117,6 +119,7 @@ interface EngineForm {
   janas_kv_cache: string;
   llama_gpu_layers: number;
   llama_ctx_size: number;
+  llama_mmproj_path: string;
   llama_mtp_mode: string;
   llama_mtp_path: string;
   llama_draft_path: string;
@@ -129,6 +132,7 @@ interface EngineForm {
   llama_kv_cache_v: string;
   llama_direct_cpu_moe: boolean;
   llama_cpu_threads: number;
+  llama_extra_args: string;
   ssd_streaming: boolean;
   ssd_cache_dir: string;
 }
@@ -150,6 +154,7 @@ function formFrom(settings: AppSettings | null): EngineForm {
     janas_kv_cache: settings?.janas_kv_cache ?? "auto",
     llama_gpu_layers: settings?.llama_gpu_layers ?? -1,
     llama_ctx_size: settings?.llama_ctx_size ?? 16384,
+    llama_mmproj_path: settings?.llama_mmproj_path ?? "",
     llama_mtp_mode: settings?.llama_mtp_mode ?? "auto",
     llama_mtp_path: settings?.llama_mtp_path ?? "",
     llama_draft_path: settings?.llama_draft_path ?? "",
@@ -162,18 +167,11 @@ function formFrom(settings: AppSettings | null): EngineForm {
     llama_kv_cache_v: settings?.llama_kv_cache_v ?? "f16",
     llama_direct_cpu_moe: settings?.llama_direct_cpu_moe ?? false,
     llama_cpu_threads: settings?.llama_cpu_threads ?? 0,
+    llama_extra_args: settings?.llama_extra_args ?? "",
     ssd_streaming: settings?.ssd_streaming ?? false,
     ssd_cache_dir: settings?.ssd_cache_dir ?? "",
   };
 }
-
-const DEVICE_OPTIONS = [
-  ["auto", "Auto"],
-  ["cpu", "CPU"],
-  ["gpu", "GPU"],
-  ["npu", "NPU"],
-  ["npu+gpu", "NPU + GPU"],
-];
 
 export function EnginePanel({
   collapsed,
@@ -249,11 +247,25 @@ export function EnginePanel({
   const hiddenParameters = SAMPLING_PARAMETERS.filter(
     (parameter) => capabilities[parameter.key] === false,
   );
-  const adapterNotice = adapterWarning
-    ? adapterWarningView(adapterWarning)
-    : null;
+  const adapterNotice =
+    adapterWarning && adapterWarning.engine === activeEngine
+      ? adapterWarningView(adapterWarning)
+      : null;
   const fallbackStep =
     adapterNotice?.kind === "fallback" ? (adapterWarning?.step ?? null) : null;
+
+  // The selected engine decides which runtime controls exist at all. With no
+  // child running the panel follows the last selection, so a stopped llama.cpp
+  // keeps showing llama.cpp settings instead of falling back to Janas. The
+  // other engine's values stay in `form` (and in settings.json) untouched, so a
+  // switch never discards them; only the visible subtree changes.
+  const isLlama = activeEngine === "llama";
+  const activeModelPath = (
+    isLlama ? (settings?.llama_model_path ?? "") : (settings?.model_path ?? "")
+  ).trim();
+  const activeModelName = activeModelPath
+    ? basename(activeModelPath)
+    : "No model selected";
 
   if (collapsed) {
     return (
@@ -432,51 +444,7 @@ export function EnginePanel({
           startedAtMs={startedAtMs}
         />
 
-        <div className="rounded-xl border border-acid-400/20 bg-acid-400/[0.04] px-3 py-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <p className="flex items-center gap-1.5 text-[10.5px] font-medium text-acid-200">
-              <Zap className="h-3 w-3" /> Hardware fit
-            </p>
-            <button
-              type="button"
-              onClick={() => void autoTune()}
-              disabled={tuning || !settings}
-              title="Set GPU layers, context size and Flash Attention from this machine's RAM and VRAM"
-              className="inline-flex items-center gap-1 rounded-lg border border-acid-400/30 bg-acid-400/10 px-2 py-1 text-[9.5px] font-medium text-acid-200 transition hover:bg-acid-400/20 disabled:opacity-40"
-            >
-              {tuning ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <Zap className="h-3 w-3" />
-              )}
-              Auto-Tune
-            </button>
-          </div>
-          <p className="mt-1 text-[9px] leading-4 text-slate-500">
-            Reads RAM, VRAM and the active model header, then sets the context,
-            Flash Attention and GPU offload to{" "}
-            <span className="font-mono">Auto</span> so llama.cpp fits the
-            remaining layers to this machine. A model larger than RAM is left
-            alone so Janas can stream it.
-          </p>
-          {tuneNotice ? (
-            <div className="mt-2 rounded-lg border border-white/5 bg-ink-950/50 px-2 py-1.5">
-              <p className="text-[9.5px] leading-4 text-slate-300">
-                {tuneNotice}
-              </p>
-              {tuneSwitch ? (
-                <button
-                  type="button"
-                  onClick={() => void onSwitchEngine("janas")}
-                  className="mt-1 text-[9px] font-medium text-acid-300 underline-offset-2 transition hover:underline"
-                >
-                  Switch to Janas
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-
+        {/* Shared: engine switch and live status. */}
         <section className="space-y-2">
           <SectionTitle>Engine</SectionTitle>
           <div className="grid grid-cols-2 gap-2">
@@ -484,7 +452,9 @@ export function EnginePanel({
               <button
                 key={kind}
                 type="button"
-                disabled={engineBusy || activeEngine === kind}
+                disabled={
+                  engineBusy || (engineRunning && activeEngine === kind)
+                }
                 onClick={() => void onSwitchEngine(kind)}
                 className={cn(
                   "rounded-lg border px-2 py-2 text-left transition",
@@ -499,26 +469,67 @@ export function EnginePanel({
                   ) : (
                     <Zap className="h-3 w-3 text-slate-500" />
                   )}
-                  {kind === "janas" ? "Janas" : "llama.cpp"}
+                  {kind === "janas" ? "Janas-LLM" : "llama.cpp"}
                 </span>
                 <span className="mt-0.5 block text-[9px] text-slate-600">
-                  {activeEngine === kind ? "active" : "switch & restart"}
+                  {activeEngine === kind
+                    ? engineRunning
+                      ? "active"
+                      : "selected · click to start"
+                    : "switch & restart"}
                 </span>
               </button>
             ))}
           </div>
-          {fallbackStep ? (
-            <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/25 bg-amber-400/5 px-2 py-0.5 text-[9px] text-amber-200">
-              <Zap className="h-2.5 w-2.5" />
-              {fallbackLabel(fallbackStep)}
-            </span>
-          ) : null}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <StatusPill
+              status={engineStatus}
+              detail={
+                engineRunning
+                  ? "The engine process is running."
+                  : "No engine process is running."
+              }
+            />
+            {fallbackStep ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/25 bg-amber-400/5 px-2 py-0.5 text-[9px] text-amber-200">
+                <Zap className="h-2.5 w-2.5" />
+                {fallbackLabel(fallbackStep)}
+              </span>
+            ) : null}
+          </div>
           <p className="text-[10px] leading-4 text-slate-600">
             Starting one engine stops the other first, so they never contend for
             the same GPU or model lock.
           </p>
         </section>
 
+        {/* Shared: the model the active engine will launch. */}
+        <section className="space-y-1.5">
+          <SectionTitle>Active model</SectionTitle>
+          <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-2.5 py-2">
+            <div className="flex items-center gap-1.5">
+              <Cpu className="h-3 w-3 shrink-0 text-slate-500" />
+              <span className="min-w-0 flex-1 truncate text-[11px] text-slate-200">
+                {activeModelName}
+              </span>
+              <button
+                type="button"
+                onClick={onOpenEngineSetup}
+                className="shrink-0 text-[9px] font-medium text-acid-300 underline-offset-2 transition hover:underline"
+              >
+                Change
+              </button>
+            </div>
+            <p
+              className="mt-1 truncate font-mono text-[9px] text-slate-600"
+              title={activeModelPath || undefined}
+            >
+              {activeModelPath || "No path selected for this engine"}
+            </p>
+          </div>
+        </section>
+
+        {/* Shared: capability-aware sampling. */}
         <section className="space-y-3">
           <SectionTitle>Sampling</SectionTitle>
           <div className="sampling-stack">
@@ -643,6 +654,28 @@ export function EnginePanel({
           />
         </section>
 
+        {/* Only the active engine's runtime controls are mounted. */}
+        {isLlama ? (
+          <LlamaEngineSection
+            form={form}
+            update={update}
+            telemetry={engineTelemetry}
+            modelPath={activeModelPath}
+            canTune={Boolean(settings)}
+            tuning={tuning}
+            tuneNotice={tuneNotice}
+            tuneSwitch={tuneSwitch}
+            onAutoTune={() => void autoTune()}
+            onSwitchEngine={onSwitchEngine}
+          />
+        ) : (
+          <JanasEngineSection
+            form={form}
+            update={update}
+            telemetry={engineTelemetry}
+          />
+        )}
+
         <AgentConfiguration
           preferences={agentPreferences}
           onUpdate={onAgentUpdate}
@@ -684,187 +717,9 @@ export function EnginePanel({
           </div>
           <p className="text-[10px] leading-4 text-slate-600">
             Eviction applies to the studio's local memory index (recalled facts).
-            janas-server keeps its own expert cache below.
+            The engine keeps its own worker cache.
           </p>
         </section>
-
-        {activeEngine !== "llama" ? (
-        <section className="space-y-3">
-          <SectionTitle>Server runtime</SectionTitle>
-          <label className="block space-y-1.5">
-            <span className="flex items-center justify-between text-xs text-slate-300">
-              Context window
-              <span className="font-mono text-[10px] text-slate-500">
-                --ctx {form.ctx_size.toLocaleString()}
-              </span>
-            </span>
-            <input
-              type="number"
-              min={512}
-              step={512}
-              value={form.ctx_size}
-              onChange={(event) =>
-                update("ctx_size", Number(event.target.value) || 512)
-              }
-              className="field !py-1.5 text-[11px]"
-            />
-          </label>
-          <label className="block space-y-1.5">
-            <span className="flex items-center justify-between text-xs text-slate-300">
-              Expert cache
-              <span className="font-mono text-[10px] text-slate-500">
-                --cache
-              </span>
-            </span>
-            <input
-              type="number"
-              min={0}
-              step={0.5}
-              value={form.cache_gib}
-              onChange={(event) =>
-                update("cache_gib", Number(event.target.value) || 0)
-              }
-              className="field !py-1.5 text-[11px]"
-            />
-            <span className="block text-[10px] text-slate-600">
-              0 lets the engine choose based on free memory.
-            </span>
-          </label>
-
-          <div className="grid grid-cols-2 gap-2">
-            <SelectField
-              label="MTP / speculation"
-              value={form.mtp_mode}
-              onChange={(value) => update("mtp_mode", value)}
-              options={[
-                ["auto", "Auto"],
-                ["off", "Off"],
-                ["file", "Custom file"],
-              ]}
-            />
-            <SelectField
-              label="Engine mode"
-              value={form.engine_mode}
-              onChange={(value) => update("engine_mode", value)}
-              options={[
-                ["auto", "Auto"],
-                ["eco", "Eco"],
-                ["max", "Max"],
-              ]}
-            />
-          </div>
-          <SelectField
-            label="Flash attention"
-            value={form.janas_attention}
-            onChange={(value) => update("janas_attention", value)}
-            options={[
-              ["auto", "Auto · let Janas decide"],
-              ["exact", "Exact · float attention"],
-              ["fast", "Fast · 16-bit query"],
-            ]}
-          />
-          <SelectField
-            label="KV cache quantization"
-            value={form.janas_kv_cache}
-            onChange={(value) => update("janas_kv_cache", value)}
-            options={[
-              ["auto", "Auto · model default"],
-              ["8", "8-bit · lower memory"],
-              ["16", "16-bit · higher quality"],
-            ]}
-          />
-          <p className="text-[10px] leading-4 text-slate-600">
-            Janas reads these as JANAS_ATTN and JANAS_KV when the server starts;
-            restart the engine to apply them.
-          </p>
-          {form.mtp_mode === "file" ? (
-            <TextField
-              label="MTP block file"
-              value={form.mtp_path}
-              onChange={(value) => update("mtp_path", value)}
-              placeholder="/models/model-mtp.jns"
-            />
-          ) : null}
-          <TextField
-            label="Draft model"
-            value={form.draft_path}
-            onChange={(value) => update("draft_path", value)}
-            placeholder="optional small same-family .jns"
-          />
-
-          <div className="grid grid-cols-2 gap-2">
-            <SelectField
-              label="Prompt on"
-              value={form.prompt_on}
-              onChange={(value) => update("prompt_on", value)}
-              options={DEVICE_OPTIONS}
-            />
-            <SelectField
-              label="Reply on"
-              value={form.reply_on}
-              onChange={(value) => update("reply_on", value)}
-              options={DEVICE_OPTIONS}
-            />
-            <SelectField
-              label="Drafts on"
-              value={form.drafts_on}
-              onChange={(value) => update("drafts_on", value)}
-              options={DEVICE_OPTIONS}
-            />
-            <SelectField
-              label="Think default"
-              value={form.think}
-              onChange={(value) => update("think", value)}
-              options={[
-                ["auto", "Auto"],
-                ["on", "On"],
-                ["off", "Off"],
-              ]}
-            />
-          </div>
-          <Toggle
-            checked={form.npu_int8}
-            onChange={(value) => update("npu_int8", value)}
-            label="NPU int8 activations"
-            description="Faster NPU prefill on dense Qwen3 models, slightly less exact."
-          />
-          <Toggle
-            checked={form.ssd_streaming}
-            onChange={(value) => update("ssd_streaming", value)}
-            label="SSD streaming"
-            description="Passed only when the probed Janas build advertises --ssd-streaming; otherwise the adapter keeps it out of the command."
-          />
-          <TextField
-            label="SSD cache directory"
-            value={form.ssd_cache_dir}
-            onChange={(value) => update("ssd_cache_dir", value)}
-            placeholder="optional cache path for streamed experts"
-          />
-          {engineTelemetry ? (
-            <div className="grid grid-cols-3 gap-2 rounded-lg border border-white/5 bg-white/[0.02] p-2 text-center">
-              <Metric
-                label="SSD read"
-                value={`${formatBytes(engineTelemetry.read_bytes_per_sec)}/s`}
-              />
-              <Metric
-                label="IOPS"
-                value={engineTelemetry.read_ops_per_sec.toLocaleString()}
-              />
-              <Metric
-                label="KV cache"
-                value={`${Math.round(engineTelemetry.kv_cache_usage * 100)}%`}
-              />
-            </div>
-          ) : null}
-        </section>
-        ) : (
-          <LlamaRuntimeSection
-            form={form}
-            update={update}
-            telemetry={engineTelemetry}
-            modelPath={settings?.llama_model_path ?? ""}
-          />
-        )}
 
         <section className="space-y-2">
           <div className="flex items-center gap-2">
@@ -1048,18 +903,83 @@ export function EnginePanel({
           {settings ? (
             <p className="flex items-center gap-1.5 truncate font-mono text-[9px] text-slate-600">
               <Cpu className="h-2.5 w-2.5" />
-              {activeEngine === "llama"
+              {isLlama
                 ? `${form.llama_ctx_size.toLocaleString()} ctx · ${
                     form.llama_gpu_layers < 0
                       ? "Auto GPU layers"
                       : `${form.llama_gpu_layers} GPU layers`
                   }`
-                : `${formatBytes(settings.cache_gib > 0 ? settings.cache_gib * 1024 ** 3 : 0)} cache`}
+                : `${form.ctx_size.toLocaleString()} ctx · ${form.janas_attention} attn · ${
+                    form.janas_kv_cache === "auto"
+                      ? "auto"
+                      : `${form.janas_kv_cache}-bit`
+                  } KV`}
             </p>
           ) : null}
         </div>
       </div>
     </aside>
+  );
+}
+
+/**
+ * A collapsible sub-card. Each engine owns exactly one parameters card and one
+ * telemetry card, so switching engines replaces the whole subtree instead of
+ * leaving hidden fields, stray dividers or empty grid cells behind.
+ */
+function EngineCard({
+  title,
+  icon,
+  children,
+  tone = "acid",
+  defaultOpen = true,
+}: {
+  title: string;
+  icon: React.ReactNode;
+  children: React.ReactNode;
+  tone?: "acid" | "neutral";
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <section
+      className={cn(
+        "overflow-hidden rounded-xl border",
+        tone === "acid"
+          ? "border-acid-400/15 bg-acid-400/[0.03]"
+          : "border-white/[0.06] bg-white/[0.015]",
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        aria-expanded={open}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-white/[0.03]"
+      >
+        <span
+          className={cn(
+            "shrink-0",
+            tone === "acid" ? "text-acid-300/80" : "text-slate-500",
+          )}
+        >
+          {icon}
+        </span>
+        <span className="text-[9px] font-semibold uppercase tracking-[0.16em] text-slate-300">
+          {title}
+        </span>
+        <ChevronDown
+          className={cn(
+            "ml-auto h-3 w-3 shrink-0 text-slate-600 transition",
+            !open && "-rotate-90",
+          )}
+        />
+      </button>
+      {open ? (
+        <div className="space-y-3 border-t border-white/[0.06] px-3 py-3">
+          {children}
+        </div>
+      ) : null}
+    </section>
   );
 }
 
@@ -1074,6 +994,30 @@ function Metric({ label, value }: { label: string; value: string }) {
   );
 }
 
+function TelemetryCard({
+  icon,
+  metrics,
+  empty,
+}: {
+  icon: React.ReactNode;
+  metrics: Array<{ label: string; value: string }> | null;
+  empty: string;
+}) {
+  return (
+    <EngineCard title="Live telemetry" icon={icon} tone="neutral">
+      {metrics ? (
+        <div className="grid grid-cols-3 gap-2 rounded-lg border border-white/[0.06] bg-ink-950/40 px-2 py-2 text-center">
+          {metrics.map((metric) => (
+            <Metric key={metric.label} label={metric.label} value={metric.value} />
+          ))}
+        </div>
+      ) : (
+        <p className="text-[9px] leading-4 text-slate-600">{empty}</p>
+      )}
+    </EngineCard>
+  );
+}
+
 const KV_CACHE_OPTIONS = [
   ["f16", "f16 · balanced"],
   ["q8_0", "q8_0 · 8-bit"],
@@ -1085,18 +1029,39 @@ const KV_CACHE_OPTIONS = [
   ["f32", "f32 · full"],
 ];
 
-function LlamaRuntimeSection({
+const DEVICE_OPTIONS = [
+  ["auto", "Auto"],
+  ["cpu", "CPU"],
+  ["gpu", "GPU"],
+  ["npu", "NPU"],
+  ["npu+gpu", "NPU + GPU"],
+];
+
+function LlamaEngineSection({
   form,
   update,
   telemetry,
   modelPath,
+  canTune,
+  tuning,
+  tuneNotice,
+  tuneSwitch,
+  onAutoTune,
+  onSwitchEngine,
 }: {
   form: EngineForm;
   update: <K extends keyof EngineForm>(key: K, value: EngineForm[K]) => void;
   telemetry: EngineTelemetry | null;
   modelPath: string;
+  canTune: boolean;
+  tuning: boolean;
+  tuneNotice: string | null;
+  tuneSwitch: boolean;
+  onAutoTune: () => void;
+  onSwitchEngine: (engine: EngineKind) => Promise<void>;
 }) {
   const draftPath = form.llama_draft_path.trim();
+  const projectorPath = form.llama_mmproj_path.trim();
   const [draftMode, setDraftMode] = useState<string | null>(null);
 
   // A cross-architecture drafter runs through its own --spec-type. Read the
@@ -1136,14 +1101,67 @@ function LlamaRuntimeSection({
       : form.llama_mtp_mode === "mtp"
         ? mtpSpec
         : autoSpec;
+  const launchPreview = [
+    projectorPath ? "--mmproj" : null,
+    activeSpec ? `--spec-type ${activeSpec}` : "llama.cpp default",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
-    <section className="space-y-3">
-      <SectionTitle>llama.cpp runtime</SectionTitle>
-      <div className="space-y-3">
+    <>
+      <EngineCard
+        title="Engine parameters"
+        icon={<SlidersHorizontal className="h-3 w-3" />}
+      >
+        <div className="rounded-lg border border-acid-400/20 bg-acid-400/[0.05] px-2.5 py-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="flex items-center gap-1.5 text-[10px] font-medium text-acid-200">
+              <Zap className="h-3 w-3" /> Hardware fit
+            </p>
+            <button
+              type="button"
+              onClick={onAutoTune}
+              disabled={tuning || !canTune}
+              title="Set GPU layers, context size and Flash Attention from this machine's RAM and VRAM"
+              className="inline-flex items-center gap-1 rounded-lg border border-acid-400/30 bg-acid-400/10 px-2 py-1 text-[9.5px] font-medium text-acid-200 transition hover:bg-acid-400/20 disabled:opacity-40"
+            >
+              {tuning ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Zap className="h-3 w-3" />
+              )}
+              Auto-Tune
+            </button>
+          </div>
+          <p className="mt-1 text-[9px] leading-4 text-slate-500">
+            Reads RAM, VRAM and the active model header, then sets the context,
+            Flash Attention and GPU offload to{" "}
+            <span className="font-mono">Auto</span> so llama.cpp fits the
+            remaining layers to this machine. A model larger than RAM is left
+            alone so Janas can stream it.
+          </p>
+          {tuneNotice ? (
+            <div className="mt-2 rounded-lg border border-white/5 bg-ink-950/50 px-2 py-1.5">
+              <p className="text-[9.5px] leading-4 text-slate-300">
+                {tuneNotice}
+              </p>
+              {tuneSwitch ? (
+                <button
+                  type="button"
+                  onClick={() => void onSwitchEngine("janas")}
+                  className="mt-1 text-[9px] font-medium text-acid-300 underline-offset-2 transition hover:underline"
+                >
+                  Switch to Janas
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
         <div className="space-y-1.5">
           <span className="flex items-center justify-between text-[10px] text-slate-500">
-            GPU offload
+            GPU layers
             <span className="font-mono text-[9px]">--n-gpu-layers</span>
           </span>
           <GpuOffloadControl
@@ -1152,10 +1170,11 @@ function LlamaRuntimeSection({
             onChange={(value) => update("llama_gpu_layers", value)}
           />
         </div>
+
         <label className="block space-y-1.5">
           <span className="flex items-center justify-between text-[10px] text-slate-500">
             Context size
-            <span className="font-mono text-[9px]">-c</span>
+            <span className="font-mono text-[9px]">--ctx-size</span>
           </span>
           <input
             type="number"
@@ -1168,36 +1187,70 @@ function LlamaRuntimeSection({
             className="field !py-1.5 font-mono text-[11px]"
           />
         </label>
-      </div>
-      <SelectField
-        label="Flash attention"
-        value={form.llama_flash_attn}
-        onChange={(value) => update("llama_flash_attn", value)}
-        options={[
-          ["auto", "Auto · let llama.cpp decide"],
-          ["on", "On · faster attention"],
-          ["off", "Off · maximum compatibility"],
-        ]}
-      />
-      <div className="grid grid-cols-2 gap-2">
+
         <SelectField
-          label="KV cache K"
-          value={form.llama_kv_cache_k}
-          onChange={(value) => update("llama_kv_cache_k", value)}
-          options={KV_CACHE_OPTIONS}
+          label="Flash attention"
+          value={form.llama_flash_attn}
+          onChange={(value) => update("llama_flash_attn", value)}
+          options={[
+            ["auto", "Auto · let llama.cpp decide"],
+            ["on", "On · faster attention"],
+            ["off", "Off · maximum compatibility"],
+          ]}
         />
-        <SelectField
-          label="KV cache V"
-          value={form.llama_kv_cache_v}
-          onChange={(value) => update("llama_kv_cache_v", value)}
-          options={KV_CACHE_OPTIONS}
+        <div className="grid grid-cols-2 gap-2">
+          <SelectField
+            label="KV cache K"
+            value={form.llama_kv_cache_k}
+            onChange={(value) => update("llama_kv_cache_k", value)}
+            options={KV_CACHE_OPTIONS}
+          />
+          <SelectField
+            label="KV cache V"
+            value={form.llama_kv_cache_v}
+            onChange={(value) => update("llama_kv_cache_v", value)}
+            options={KV_CACHE_OPTIONS}
+          />
+        </div>
+        <p className="text-[9px] leading-4 text-slate-600">
+          KV quantization cuts cache memory, and some models only accept f16 for
+          V. Sent as --flash-attn and --cache-type-k/v.
+        </p>
+
+        <SectionTitle>CPU MoE</SectionTitle>
+        <Toggle
+          checked={form.llama_direct_cpu_moe}
+          onChange={(value) => update("llama_direct_cpu_moe", value)}
+          label="Direct CPU MoE Compute"
+          description="Runs MoE cache misses from host RAM on the CPU while the GPU computes cache hits. Sends --cpu-moe, --moe-cache-mib and --moe-cache-cpu-share. llama.cpp only."
         />
-      </div>
-      <p className="text-[10px] leading-4 text-slate-600">
-        KV quantization cuts cache memory, and some models only accept f16 for
-        V.
-      </p>
-      <div className="space-y-2.5 rounded-xl border border-white/5 bg-white/[0.02] p-2.5">
+        {form.llama_direct_cpu_moe ? (
+          <label className="flex items-center justify-between gap-2">
+            <span className="text-[10px] text-slate-500">
+              Max CPU compute threads
+            </span>
+            <input
+              type="number"
+              min={0}
+              max={256}
+              step={1}
+              value={form.llama_cpu_threads}
+              onChange={(event) =>
+                update("llama_cpu_threads", Number(event.target.value) || 0)
+              }
+              className="field !w-20 !py-1.5 font-mono text-[11px]"
+              title="--threads: 0 keeps llama.cpp's default"
+            />
+          </label>
+        ) : null}
+        <p className="text-[9px] leading-4 text-slate-600">
+          Sets a 2 GiB MoE cache and keeps expert weights in system RAM. Use 0
+          for llama.cpp's thread default; override the cache with{" "}
+          <span className="font-mono text-slate-500">--moe-cache-mib</span> in
+          Extra llama arguments.
+        </p>
+
+        <SectionTitle>Speculation</SectionTitle>
         <SelectField
           label="MTP / speculation"
           value={form.llama_mtp_mode}
@@ -1218,7 +1271,7 @@ function LlamaRuntimeSection({
             Launch preview
           </span>
           <span className="truncate font-mono text-[9px] text-slate-400">
-            {activeSpec ? `--spec-type ${activeSpec}` : "llama.cpp default"}
+            {launchPreview}
           </span>
         </p>
         {form.llama_mtp_mode === "mtp" ? (
@@ -1292,66 +1345,284 @@ function LlamaRuntimeSection({
             ["gpu", "GPU · all draft layers"],
           ]}
         />
-        <p className="text-[10px] leading-4 text-slate-600">
+        <p className="text-[9px] leading-4 text-slate-600">
           Auto names the drafter's own `--spec-type` (`draft-simple` for a plain
           same-family draft, `draft-dflash` and similar for cross-architecture
           drafters); llama.cpp's default is `none`, so the type must be named.
           MTP uses the heads inside the main model or the separate MTP head
-          file; a draft model in the draft slot keeps its own mode instead of
-          `draft-mtp`. Placement only applies once a draft model or head file is
-          loaded. The two paths share one slot, so set just one.
+          file; a draft model in the draft slot keeps its own mode. The two
+          paths share one slot, so set just one.
         </p>
-      </div>
-      <div className="space-y-2.5 rounded-xl border border-white/5 bg-white/[0.02] p-2.5">
-        <Toggle
-          checked={form.llama_direct_cpu_moe}
-          onChange={(value) => update("llama_direct_cpu_moe", value)}
-          label="Direct CPU MoE Compute"
-          description="Runs MoE cache misses from host RAM on the CPU while the GPU computes cache hits. llama.cpp only."
+
+        <SectionTitle>Vision</SectionTitle>
+        <TextField
+          label="Vision projector"
+          value={form.llama_mmproj_path}
+          onChange={(value) => update("llama_mmproj_path", value)}
+          placeholder="/models/mmproj-model-f16.gguf"
         />
-        <label
-          className={cn(
-            "flex items-center justify-between gap-2",
-            !form.llama_direct_cpu_moe && "opacity-50",
-          )}
-        >
-          <span className="text-[10px] text-slate-500">
-            Max CPU compute threads
+        <p className="flex items-center justify-between gap-2 rounded-lg border border-white/5 bg-ink-950/40 px-2 py-1.5">
+          <span className="text-[9px] uppercase tracking-wider text-slate-600">
+            Projector
+          </span>
+          <span
+            className={cn(
+              "truncate font-mono text-[9px]",
+              projectorPath ? "text-acid-300/80" : "text-slate-500",
+            )}
+            title={projectorPath || undefined}
+          >
+            {projectorPath ? "--mmproj bound" : "--mmproj not set"}
+          </span>
+        </p>
+        <p className="text-[9px] leading-4 text-slate-600">
+          Paired with the active model so image attachments work. A projector
+          from another family is refused at launch; pair the matching one in
+          Models → Library.
+        </p>
+
+        <SectionTitle>Extra arguments</SectionTitle>
+        <input
+          value={form.llama_extra_args}
+          onChange={(event) => update("llama_extra_args", event.target.value)}
+          placeholder="-nkvo --threads 8"
+          spellCheck={false}
+          aria-label="Extra llama arguments"
+          className="field !px-2 !py-1.5 font-mono text-[10px]"
+        />
+        <p className="text-[9px] leading-4 text-slate-600">
+          Appended to the launch after these controls and parsed with shell-word
+          rules, so they win. This is the place to override the MoE cache size
+          or thread count.
+        </p>
+      </EngineCard>
+
+      <TelemetryCard
+        icon={<Activity className="h-3 w-3" />}
+        empty="Telemetry appears while llama.cpp is running."
+        metrics={
+          telemetry
+            ? [
+                {
+                  label: "tokens/s",
+                  value: telemetry.tokens_per_second.toFixed(1),
+                },
+                {
+                  label: "KV cache",
+                  value: `${Math.round(telemetry.kv_cache_usage * 100)}%`,
+                },
+                { label: "RSS", value: formatBytes(telemetry.rss_bytes) },
+              ]
+            : null
+        }
+      />
+    </>
+  );
+}
+
+function JanasEngineSection({
+  form,
+  update,
+  telemetry,
+}: {
+  form: EngineForm;
+  update: <K extends keyof EngineForm>(key: K, value: EngineForm[K]) => void;
+  telemetry: EngineTelemetry | null;
+}) {
+  return (
+    <>
+      <EngineCard title="Engine parameters" icon={<HardDrive className="h-3 w-3" />}>
+        <SelectField
+          label="Flash attention"
+          value={form.janas_attention}
+          onChange={(value) => update("janas_attention", value)}
+          options={[
+            ["auto", "Auto · let Janas decide"],
+            ["exact", "Exact · float attention"],
+            ["fast", "Fast · 16-bit query"],
+          ]}
+        />
+        <SelectField
+          label="KV cache quantization"
+          value={form.janas_kv_cache}
+          onChange={(value) => update("janas_kv_cache", value)}
+          options={[
+            ["auto", "Auto · model default"],
+            ["8", "8-bit · lower memory"],
+            ["16", "16-bit · higher quality"],
+          ]}
+        />
+        <p className="text-[9px] leading-4 text-slate-600">
+          Read as JANAS_ATTN and JANAS_KV when the server starts; restart the
+          engine to apply them.
+        </p>
+
+        <SectionTitle>SSD streaming</SectionTitle>
+        <Toggle
+          checked={form.ssd_streaming}
+          onChange={(value) => update("ssd_streaming", value)}
+          label="SSD streaming"
+          description="Passed only when the probed Janas build advertises --ssd-streaming; otherwise the adapter keeps it out of the command."
+        />
+        <TextField
+          label="SSD cache directory"
+          value={form.ssd_cache_dir}
+          onChange={(value) => update("ssd_cache_dir", value)}
+          placeholder="optional cache path for streamed experts"
+        />
+        <p className="text-[9px] leading-4 text-slate-600">
+          Cache streamed experts on a fast local disk. Leave it empty to use
+          Janas's own default location.
+        </p>
+      </EngineCard>
+
+      {/* The rest of the janas-server launch flags stay editable without
+          crowding the panel: collapsed by default, and still part of the same
+          form so Apply saves them with everything else. */}
+      <EngineCard
+        title="Advanced"
+        icon={<Cpu className="h-3 w-3" />}
+        tone="neutral"
+        defaultOpen={false}
+      >
+        <label className="block space-y-1.5">
+          <span className="flex items-center justify-between text-[10px] text-slate-500">
+            Context window
+            <span className="font-mono text-[9px]">--ctx</span>
+          </span>
+          <input
+            type="number"
+            min={512}
+            step={512}
+            value={form.ctx_size}
+            onChange={(event) =>
+              update("ctx_size", Number(event.target.value) || 512)
+            }
+            className="field !py-1.5 font-mono text-[11px]"
+          />
+        </label>
+        <label className="block space-y-1.5">
+          <span className="flex items-center justify-between text-[10px] text-slate-500">
+            Expert cache
+            <span className="font-mono text-[9px]">--cache</span>
           </span>
           <input
             type="number"
             min={0}
-            max={256}
-            step={1}
-            disabled={!form.llama_direct_cpu_moe}
-            value={form.llama_cpu_threads}
+            step={0.5}
+            value={form.cache_gib}
             onChange={(event) =>
-              update("llama_cpu_threads", Number(event.target.value) || 0)
+              update("cache_gib", Number(event.target.value) || 0)
             }
-            className="field !w-20 !py-1.5 font-mono text-[11px] disabled:cursor-not-allowed"
+            className="field !py-1.5 font-mono text-[11px]"
           />
+          <span className="block text-[9px] text-slate-600">
+            0 lets the engine choose based on free memory.
+          </span>
         </label>
-        <p className="text-[10px] leading-4 text-slate-600">
-          Sets a 2 GiB MoE cache and keeps expert weights in system RAM. Use 0
-          for llama.cpp's thread default; override the cache with{" "}
-          <span className="font-mono text-slate-500">--moe-cache-mib</span> in
-          Extra llama arguments.
-        </p>
-      </div>
-      {telemetry ? (
-        <div className="grid grid-cols-3 gap-2 rounded-lg border border-white/5 bg-white/[0.02] p-2 text-center">
-          <Metric
-            label="tokens/s"
-            value={telemetry.tokens_per_second.toFixed(1)}
+
+        <div className="grid grid-cols-2 gap-2">
+          <SelectField
+            label="MTP / speculation"
+            value={form.mtp_mode}
+            onChange={(value) => update("mtp_mode", value)}
+            options={[
+              ["auto", "Auto"],
+              ["off", "Off"],
+              ["file", "Custom file"],
+            ]}
           />
-          <Metric
-            label="KV cache"
-            value={`${Math.round(telemetry.kv_cache_usage * 100)}%`}
+          <SelectField
+            label="Engine mode"
+            value={form.engine_mode}
+            onChange={(value) => update("engine_mode", value)}
+            options={[
+              ["auto", "Auto"],
+              ["eco", "Eco"],
+              ["max", "Max"],
+            ]}
           />
-          <Metric label="RSS" value={formatBytes(telemetry.rss_bytes)} />
         </div>
-      ) : null}
-    </section>
+        {form.mtp_mode === "file" ? (
+          <TextField
+            label="MTP block file"
+            value={form.mtp_path}
+            onChange={(value) => update("mtp_path", value)}
+            placeholder="/models/model-mtp.jns"
+          />
+        ) : null}
+        <TextField
+          label="Draft model"
+          value={form.draft_path}
+          onChange={(value) => update("draft_path", value)}
+          placeholder="optional small same-family .jns"
+        />
+
+        <SectionTitle>Device placement</SectionTitle>
+        <div className="grid grid-cols-2 gap-2">
+          <SelectField
+            label="Prompt on"
+            value={form.prompt_on}
+            onChange={(value) => update("prompt_on", value)}
+            options={DEVICE_OPTIONS}
+          />
+          <SelectField
+            label="Reply on"
+            value={form.reply_on}
+            onChange={(value) => update("reply_on", value)}
+            options={DEVICE_OPTIONS}
+          />
+          <SelectField
+            label="Drafts on"
+            value={form.drafts_on}
+            onChange={(value) => update("drafts_on", value)}
+            options={DEVICE_OPTIONS}
+          />
+          <SelectField
+            label="Think default"
+            value={form.think}
+            onChange={(value) => update("think", value)}
+            options={[
+              ["auto", "Auto"],
+              ["on", "On"],
+              ["off", "Off"],
+            ]}
+          />
+        </div>
+        <Toggle
+          checked={form.npu_int8}
+          onChange={(value) => update("npu_int8", value)}
+          label="NPU int8 activations"
+          description="Faster NPU prefill on dense Qwen3 models, slightly less exact."
+        />
+        <p className="text-[9px] leading-4 text-slate-600">
+          Launch flags for janas-server; restart the engine to apply them.
+        </p>
+      </EngineCard>
+
+      <TelemetryCard
+        icon={<Activity className="h-3 w-3" />}
+        empty="Telemetry appears while janas-server is running."
+        metrics={
+          telemetry
+            ? [
+                {
+                  label: "SSD read",
+                  value: `${formatBytes(telemetry.read_bytes_per_sec)}/s`,
+                },
+                {
+                  label: "IOPS",
+                  value: telemetry.read_ops_per_sec.toLocaleString(),
+                },
+                {
+                  label: "KV cache",
+                  value: `${Math.round(telemetry.kv_cache_usage * 100)}%`,
+                },
+              ]
+            : null
+        }
+      />
+    </>
   );
 }
 

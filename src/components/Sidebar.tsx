@@ -19,6 +19,7 @@ import { engineLabel } from "../lib/engine-controller";
 import { basename } from "../lib/format";
 import { shortcutKeys, shortcutLabel } from "../lib/shortcuts";
 import type { EngineController } from "../hooks/useEngine";
+import { useEngineSelection } from "../hooks/useSettings";
 import type { ViewId } from "../types";
 import { Logo } from "./Logo";
 import { Button } from "./ui/Button";
@@ -65,6 +66,23 @@ export function Sidebar({
 }: SidebarProps) {
   const { snapshot, busy } = engine;
   const running = snapshot.status !== "disconnected";
+  // Follow the same selection as the panel and the composer badge. While the
+  // child is stopped the snapshot has no model or live port, so read the
+  // selected engine's configured values instead of falling back to Janas.
+  const selection = useEngineSelection();
+  const kind = engine.selected;
+  // Only trust the snapshot while it belongs to the selected engine. During a
+  // switch the old child is still alive, so use the target's configured model
+  // and port until the new process publishes its own.
+  const launched = engine.active?.kind === kind && snapshot.pid !== null;
+  const modelPath =
+    (launched ? snapshot.model : "") ||
+    (kind === "llama" ? selection.llamaModel : selection.janasModel);
+  const port = launched
+    ? snapshot.port
+    : kind === "llama"
+      ? selection.llamaPort
+      : selection.janasPort;
 
   return (
     <aside className="flex w-[248px] shrink-0 flex-col border-r border-white/5 bg-ink-900/50">
@@ -128,16 +146,20 @@ export function Sidebar({
             />
             <span className="flex items-center gap-1 text-[10px] text-slate-600">
               <Cpu className="h-3 w-3" />
-              :{snapshot.port}
+              :{port}
             </span>
           </div>
 
           <p className="mt-3 flex items-center gap-1.5 text-[9px] uppercase tracking-[0.16em] text-slate-600">
             <Cpu className="h-2.5 w-2.5" />
-            {engineLabel(engine.active?.kind, "engine idle")}
+            {engineLabel(kind)}
           </p>
           <p className="mt-1.5 truncate text-xs font-medium text-slate-300">
-            {snapshot.model ? basename(snapshot.model) : "No model selected"}
+            {modelPath
+              ? basename(modelPath)
+              : kind === "llama"
+                ? "No GGUF selected"
+                : "No model selected"}
           </p>
           <p className="mt-0.5 line-clamp-2 text-[10px] leading-4 text-slate-600">
             {snapshot.detail}

@@ -19,6 +19,20 @@ export function engineLabel(
   return kind ? ENGINE_LABELS[kind] : fallback;
 }
 
+/**
+ * The running launch that belongs to the selected engine, if any. A
+ * cross-engine switch records the target before the old child exits, so a
+ * snapshot counts only while its kind matches the selection. Null means there
+ * is no launch to describe, and surfaces should use the configured model.
+ */
+export function selectedLaunch(
+  selected: EngineKind,
+  active: ActiveEngineInfo | null,
+  snapshot: EngineSnapshot,
+): ActiveEngineInfo | null {
+  return active?.kind === selected && snapshot.pid !== null ? active : null;
+}
+
 /** The sampling block the Rust proxy forwards to either engine. Both engines
  * accept the OpenAI-compatible fields plus the integer `top_k`. */
 export function samplingForRequest(preferences: EnginePreferences) {
@@ -141,7 +155,6 @@ export function llamaRuntimePreview(
 export const engineController = {
   current: (): Promise<ActiveEngineInfo | null> => api.getActiveEngine(),
   currentStatus: (): Promise<EngineSnapshot> => api.getEngineStatus(),
-  start: (): Promise<EngineSnapshot> => api.startEngine(),
   stop: (): Promise<void> => api.stopEngine(),
   switchTo: (kind: EngineKind | "none"): Promise<EngineSnapshot> =>
     api.switchEngine(kind),

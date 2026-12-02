@@ -40,7 +40,11 @@ const EMPTY: Telemetry = {
   sampled_at_ms: 0,
 };
 
-export function useTelemetry(pid: number | null, enabled: boolean) {
+export function useTelemetry(
+  pid: number | null,
+  enabled: boolean,
+  modelPath: string,
+) {
   const [telemetry, setTelemetry] = useState<Telemetry>(EMPTY);
   const [history, setHistory] = useState<TelemetryPoint[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -55,7 +59,7 @@ export function useTelemetry(pid: number | null, enabled: boolean) {
 
   const sample = useCallback(async () => {
     try {
-      const next = await api.getTelemetry(pid);
+      const next = await api.getTelemetry(pid, modelPath);
       if (!mounted.current) return;
       setTelemetry(next);
       setError(null);
@@ -74,7 +78,7 @@ export function useTelemetry(pid: number | null, enabled: boolean) {
         setError(err instanceof Error ? err.message : String(err));
       }
     }
-  }, [pid]);
+  }, [modelPath, pid]);
 
   useEffect(() => {
     if (!enabled) return;

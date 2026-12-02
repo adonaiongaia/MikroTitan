@@ -120,7 +120,6 @@ export const api = {
   getActiveEngine: () => invoke<ActiveEngineInfo | null>("get_active_engine"),
   getBackendCapabilities: () =>
     invoke<BackendCapabilities>("get_backend_capabilities"),
-  startEngine: () => invoke<EngineSnapshot>("start_engine"),
   stopEngine: () => invoke<void>("stop_engine"),
   switchEngine: (engine: EngineKind | "none") =>
     invoke<EngineSnapshot>("switch_engine", { engine }),
@@ -287,8 +286,9 @@ export const api = {
   memoryClear: () => invoke<void>("memory_clear"),
   openExternal: (url: string) => invoke<void>("open_external", { url }),
 
-  getTelemetry: (pid: number | null) =>
-    invoke<Telemetry>("get_telemetry", { pid }),
+  getTelemetry: (pid: number | null, modelPath: string) =>
+    invoke<Telemetry>("get_telemetry", { pid, model_path: modelPath }),
+
   benchmarkStorage: (directory?: string) =>
     invoke<StorageBenchmark>("benchmark_storage", {
       directory: directory ?? null,

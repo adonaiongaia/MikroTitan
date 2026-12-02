@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Events } from "../lib/api";
 import { engineController } from "../lib/engine-controller";
 import { errorMessage } from "../lib/format";
+import { persistentStore } from "../lib/persistentStore";
 import type {
   ActiveEngineInfo,
   AdapterWarningEvent,
@@ -14,6 +15,16 @@ import type {
 } from "../types";
 
 const MAX_ENGINE_LOGS = 500;
+
+/**
+ * The engine the user last selected. `active` is null whenever the child is
+ * stopped, so the panel reads this instead of falling back to Janas and
+ * showing the wrong engine's settings after a stopped llama.cpp.
+ */
+const selectedEngineStore = persistentStore<EngineKind>(
+  "engine.selected",
+  "janas",
+);
 
 const INITIAL: EngineSnapshot = {
   status: "disconnected",
@@ -27,6 +38,8 @@ const INITIAL: EngineSnapshot = {
 export interface EngineController {
   snapshot: EngineSnapshot;
   active: ActiveEngineInfo | null;
+  /** Running engine, else the engine the user last selected. */
+  selected: EngineKind;
   telemetry: EngineTelemetry | null;
   adapterWarning: AdapterWarningEvent | null;
   logs: EngineLog[];
@@ -48,8 +61,32 @@ export function useEngine(): EngineController {
   const [adapterWarning, setAdapterWarning] =
     useState<AdapterWarningEvent | null>(null);
   const [logs, setLogs] = useState<EngineLog[]>([]);
+  // Only llama is unambiguous; a missing or legacy stored value falls back to
+  // Janas instead of leaking an unexpected string into the panel and badge.
+  const [selectedKind, setSelectedKind] = useState<EngineKind>(() =>
+    selectedEngineStore.get() === "llama" ? "llama" : "janas",
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const rememberSelected = useCallback((kind: EngineKind) => {
+    setSelectedKind(kind);
+    selectedEngineStore.set(kind);
+  }, []);
+
+  // A successful launch is the strongest signal; record it so the panel and
+  // the next app start keep showing the same engine.
+  useEffect(() => {
+    if (active?.kind) rememberSelected(active.kind);
+  }, [active?.kind, rememberSelected]);
+
+  // Adapter warnings describe one launch. Once another engine is selected the
+  // old child is stopped, so its warning must not linger in the panel.
+  useEffect(() => {
+    setAdapterWarning((warning) =>
+      warning && warning.engine !== selectedKind ? null : warning,
+    );
+  }, [selectedKind]);
 
   const refresh = useCallback(async () => {
     try {
@@ -135,19 +172,6 @@ export function useEngine(): EngineController {
     };
   }, [refresh]);
 
-  const start = useCallback(async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      setSnapshot(await engineController.start());
-      setActive(await engineController.current());
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
   const stop = useCallback(async () => {
     setBusy(true);
     setError(null);
@@ -164,6 +188,9 @@ export function useEngine(): EngineController {
   }, []);
 
   const switchTo = useCallback(async (kind: EngineKind | "none") => {
+    // Follow the click immediately: the panel shows the target engine's
+    // controls while the other child is still shutting down.
+    if (kind !== "none") rememberSelected(kind);
     setBusy(true);
     setError(null);
     try {
@@ -175,7 +202,14 @@ export function useEngine(): EngineController {
     } finally {
       setBusy(false);
     }
-  }, [refresh]);
+  }, [refresh, rememberSelected]);
+
+  // The backend's start command uses its preferred engine — the last one that
+  // spawned successfully. After a restart that can differ from the selection
+  // the panel and badge show, so start the selected engine itself.
+  const start = useCallback(async () => {
+    await switchTo(active?.kind ?? selectedKind);
+  }, [active?.kind, selectedKind, switchTo]);
 
   const clearError = useCallback(() => setError(null), []);
   const clearAdapterWarning = useCallback(() => setAdapterWarning(null), []);
@@ -184,6 +218,9 @@ export function useEngine(): EngineController {
   return {
     snapshot,
     active,
+    // A switch records the target first and then stops the old child, so the
+    // panel and badge follow the click instead of the process being replaced.
+    selected: busy ? selectedKind : (active?.kind ?? selectedKind),
     telemetry,
     adapterWarning,
     logs,
