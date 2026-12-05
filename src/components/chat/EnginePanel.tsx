@@ -1934,8 +1934,9 @@ function AgentConfiguration({
             </p>
             {workspaceLocked ? (
               <p className="text-[9px] leading-4 text-amber-300/70">
-                Locked while a run or pending undo exists. Undo or keep its
-                changes before switching workspaces.
+                Locked by an earlier run that still has pending files. Use
+                Restore or Keep on that run's Agent card in the chat, then
+                switch workspaces.
               </p>
             ) : null}
           </div>

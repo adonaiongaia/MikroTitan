@@ -644,23 +644,22 @@ function UndoFileRow({
             )}
             Restore
           </button>
-          {file.state === "skipped" ? (
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() =>
-                void run("keep", () => actions.keepFile(runId, file.path))
-              }
-              className="inline-flex h-6 items-center gap-1 rounded-md border border-sky-400/20 bg-sky-400/5 px-2 text-[9.5px] text-sky-300 transition hover:bg-sky-400/10 disabled:opacity-50"
-            >
-              {busy === "keep" ? (
-                <Loader2 className="h-2.5 w-2.5 animate-spin" />
-              ) : (
-                <Check className="h-2.5 w-2.5" />
-              )}
-              Keep my version
-            </button>
-          ) : null}
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() =>
+              void run("keep", () => actions.keepFile(runId, file.path))
+            }
+            title="Leave this file as it is and resolve its pending undo"
+            className="inline-flex h-6 items-center gap-1 rounded-md border border-sky-400/20 bg-sky-400/5 px-2 text-[9.5px] text-sky-300 transition hover:bg-sky-400/10 disabled:opacity-50"
+          >
+            {busy === "keep" ? (
+              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+            ) : (
+              <Check className="h-2.5 w-2.5" />
+            )}
+            Keep my version
+          </button>
         </div>
       ) : null}
 
@@ -696,6 +695,7 @@ function UndoFileRow({
 
 export function AgentTraceView({ trace, streaming, actions }: AgentTraceProps) {
   const [undoing, setUndoing] = useState(false);
+  const [keepingAll, setKeepingAll] = useState(false);
   const items = buildTimeline(trace);
   const liveText = trace.live_text.trim();
   const liveReasoning = trace.live_reasoning.trim();
@@ -728,6 +728,23 @@ export function AgentTraceView({ trace, streaming, actions }: AgentTraceProps) {
       // useChat records the failure on this trace.
     } finally {
       setUndoing(false);
+    }
+  };
+
+  // Keeping resolves the run without touching the files, which is the only
+  // way out of the workspace lock besides restoring. The backend accepts a
+  // keep for any unresolved file, so the UI offers it for every pending row.
+  const keepAll = async () => {
+    if (keepingAll || trace.status === "running") return;
+    setKeepingAll(true);
+    try {
+      for (const file of undoFiles.filter(undoFilePending)) {
+        await actions.keepFile(trace.run_id, file.path);
+      }
+    } catch {
+      // useChat records the failure on this trace.
+    } finally {
+      setKeepingAll(false);
     }
   };
 
@@ -924,9 +941,24 @@ export function AgentTraceView({ trace, streaming, actions }: AgentTraceProps) {
                 }`
               : "Undo run changes"}
           </button>
+          {canResolveFiles && pendingUndo > 0 ? (
+            <button
+              type="button"
+              disabled={keepingAll || undoing}
+              onClick={() => void keepAll()}
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-sky-400/20 bg-sky-400/5 px-2.5 text-[10px] text-sky-300 transition hover:bg-sky-400/10 disabled:opacity-50"
+            >
+              {keepingAll ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Check className="h-3 w-3" />
+              )}
+              Keep {pendingUndo} pending file{pendingUndo === 1 ? "" : "s"}
+            </button>
+          ) : null}
           <span className="text-[9px] text-slate-600">
             {pendingUndo > 0
-              ? "Retries every file that still needs a restore"
+              ? "Restore reverts; Keep leaves each file as it is"
               : "Restores the workspace to before this run"}
           </span>
         </div>

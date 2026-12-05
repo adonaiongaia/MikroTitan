@@ -9,11 +9,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - **Context-isolated sub-agents for verification and review.** Agent Mode gains two delegating tools that run in their own bounded, context-isolated loop and return only a capped report, so their raw file reads and command logs never enter the main conversation. `verify_changes` runs the workspace build or test check once — `cargo check --message-format=short`, `npm run build` or `tsc --noEmit` are auto-detected when no command is given — reads the code a failure points at, and answers `STATUS: PASS` or `STATUS: FAIL` with one root cause per `file:line:col`. `review_diff` audits the uncommitted diff against the pinned objective, the active `<plan>` and the files this run changed, and answers `APPROVED` or `file:line` issues covering leftover TODOs and debug prints, missed checklist items, and broken adjacent callers.
+- **Unlimited agent iterations.** Engine Settings → Agent configuration adds a **No iteration limit (∞)** toggle. The step slider now runs 1–100, and the toggle stores `0`, which the backend treats as no hard stop (`u32::MAX`) until the run finishes or is stopped. The trace shows `n/∞` instead of a step ceiling.
 - **Every sub-agent shares one guarded runner.** `explore_codebase`, `verify_changes` and `review_diff` now use the same execution engine: a strict tool whitelist, a per-run duplicate-call breaker, inherited Stop cancellation that also kills running child process groups, a hard turn cap, and head/tail truncation of the final report. A sub-agent never opens its own approval card: `verify_changes` inherits `run_command`'s approval policy, remembered workspace rules and sensitive-path guard, and its inner loop may run only that exact command; `review_diff` is read-only and auto-runs under every policy, with its shell restricted to `git status`, `git diff`, `git log` and `git show`.
 
 ### Changed
 
+- **The workspace lock is per chat and no longer a dead end.** A pending undo or live run in another chat no longer pins this chat's workspace picker. Pending files offer **Restore** and **Keep my version** per file, plus **Keep N pending files**, so a run can be accepted without reverting anything; the lock text points to the run's Agent card.
+- **The agent prompt says when to delegate.** With a workspace pinned, the operating rules now require `verify_changes` after code edits (a FAIL means the task is not done) and `review_diff` before the final answer on a non-trivial change, then verification again. Without a workspace the rules are omitted along with the tools.
 - **The agent trace badges sub-agent steps.** A delegating step shows which sub-agent ran next to its inner turn count and terminal state (`Explorer · 3`, `Verifier · 2 · failed`), with the full detail in the tooltip. Traces written before sub-agents existed load unchanged.
+
+### Fixed
+
+- **Clean up keeps two recovery points and the recovery buttons work.** `revert_app_update`, `restore_update_park` and `cleanup_update_backups` now declare `rename_all = "snake_case"`, matching the frontend's `file_name` / `expected_preview` arguments instead of failing the invoke. Cleanup keeps up to two valid `.bak` points, newest first and preferring ones older than the installed build, returns every kept name, and revalidates each file before removing it. The same `MAX_BACKUPS` cap is pruned automatically after an install; invalid files and parked builds stay for the explicit action.
 
 ## [0.2.5] - 2026-12-02
 

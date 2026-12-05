@@ -38,6 +38,7 @@ import {
   reconcileCollectionScope,
 } from "../../lib/rag";
 import { recallFacts, useMemory } from "../../lib/memory";
+import { workspacePinned } from "../../lib/workspaceLock";
 import {
   ARTIFACT_TAGS_INSTRUCTION,
   buildWebContext,
@@ -312,19 +313,13 @@ export function ChatView({
   const [sourceChunk, setSourceChunk] = useState<RagChunk | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
 
+  // The pin protects this chat's workspace and its pending undo. Another
+  // chat's old checkpoint must not block choosing a folder here, because its
+  // Restore/Keep controls live on that chat's own Agent card.
+  const activeSessionId = chat.activeSession?.id ?? null;
   const workspaceLocked = useMemo(
-    () =>
-      chat.sessions.some((session) =>
-        session.messages.some((message) => {
-          const trace = message.agentTrace;
-          return Boolean(
-            trace &&
-              (trace.status === "running" ||
-                (trace.undo_available && !trace.undone)),
-          );
-        }),
-      ),
-    [chat.sessions],
+    () => workspacePinned(chat.sessions, activeSessionId),
+    [chat.sessions, activeSessionId],
   );
 
   const attachedCollectionIds = useMemo(
@@ -604,7 +599,7 @@ export function ChatView({
   const pickWorkspace = useCallback(async () => {
     if (workspaceLocked) {
       chat.setError(
-        "The agent workspace is locked while a run or pending undo exists.",
+        "The agent workspace is locked while a run or pending undo exists. Resolve it with Restore or Keep on that run's Agent card.",
       );
       return;
     }
@@ -628,7 +623,7 @@ export function ChatView({
   const clearWorkspace = useCallback(() => {
     if (workspaceLocked) {
       chat.setError(
-        "The agent workspace is locked while a run or pending undo exists.",
+        "The agent workspace is locked while a run or pending undo exists. Resolve it with Restore or Keep on that run's Agent card.",
       );
       return;
     }

@@ -3606,6 +3606,10 @@ async fn summarize(
 // System prompt
 // ---------------------------------------------------------------------------
 
+/// The tool descriptions explain how the context-isolated sub-agents work;
+/// the prompt has to explain when to reach for them.
+const SUBAGENT_TOOL_RULES: &str = "\n- After you edit code, verify it with `verify_changes` before claiming it works: omit `command` to run the workspace's detected build/test check, or pass the exact command. A FAIL means the task is not done — fix the cause and verify again. Skip it for documentation-only edits or when the workspace has no check.\n- Before your final answer on a non-trivial code change, call `review_diff` and fix what it flags (unfinished TODOs, debug output, missed requirements), then verify again. Skip it for questions and trivial edits.";
+
 fn build_system_prompt(
     request: &AgentRequest,
     workspace: Option<&Path>,
@@ -3626,6 +3630,11 @@ Operating rules:\n\
 - When the task is complete, write a concise final answer and stop calling tools.\n\
 - Prefer reading before editing. Keep edits minimal and purposeful."
     );
+    // Both tools only exist when a workspace is pinned, so do not advertise
+    // them in a run that cannot call them.
+    if workspace.is_some() {
+        prompt.push_str(SUBAGENT_TOOL_RULES);
+    }
 
     if request.planning_step {
         prompt.push_str(
@@ -8753,6 +8762,30 @@ mod tests {
             rag_top_k: None,
             rag_max_tokens: None,
         }
+    }
+
+    #[test]
+    fn system_prompt_says_when_to_verify_and_review() {
+        let workspace = std::env::temp_dir();
+        let request = agent_request(&workspace);
+        let prompt = build_system_prompt(&request, Some(&workspace), None);
+
+        assert!(prompt.contains("`verify_changes`"), "{prompt}");
+        assert!(
+            prompt.contains("A FAIL means the task is not done"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("`review_diff`"), "{prompt}");
+        assert!(prompt.contains("non-trivial code change"), "{prompt}");
+    }
+
+    #[test]
+    fn system_prompt_hides_subagent_rules_without_a_workspace() {
+        let request = agent_request(Path::new(""));
+        let prompt = build_system_prompt(&request, None, None);
+
+        assert!(!prompt.contains("verify_changes"), "{prompt}");
+        assert!(!prompt.contains("review_diff"), "{prompt}");
     }
 
     #[test]
