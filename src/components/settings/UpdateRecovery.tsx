@@ -286,9 +286,11 @@ export function UpdateRecovery({ refreshKey = 0 }: UpdateRecoveryProps) {
                 Removed {cleanup.removed.length} managed file
                 {cleanup.removed.length === 1 ? "" : "s"} and freed{" "}
                 {formatBytes(cleanup.freed_bytes)}.
-                {cleanup.kept
-                  ? " One recovery point was kept."
-                  : " No recovery point remains."}
+                {cleanup.kept.length === 0
+                  ? " No recovery point remains."
+                  : cleanup.kept.length === 1
+                    ? " One recovery point was kept."
+                    : ` ${cleanup.kept.length} recovery points were kept.`}
               </span>
             </p>
           ) : null}

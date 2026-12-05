@@ -7,7 +7,7 @@ function preview(
   overrides: Partial<AppUpdateCleanupPreview> = {},
 ): AppUpdateCleanupPreview {
   return {
-    kept: null,
+    kept: [],
     other_backup_count: 0,
     parked_count: 0,
     invalid_count: 0,
@@ -45,7 +45,7 @@ describe("cleanupConfirmation", () => {
   it("names the kept point and every other removal", () => {
     const message = cleanupConfirmation(
       preview({
-        kept: ".MikroTitan_0.2.2_amd64.AppImage.bak",
+        kept: [".MikroTitan_0.2.2_amd64.AppImage.bak"],
         other_backup_count: 1,
         parked_count: 1,
         invalid_count: 1,
@@ -64,10 +64,29 @@ describe("cleanupConfirmation", () => {
     );
   });
 
+  it("names both kept recovery points", () => {
+    const message = cleanupConfirmation(
+      preview({
+        kept: [
+          ".MikroTitan_0.2.2_amd64.AppImage.bak",
+          ".MikroTitan_0.2.1_amd64.AppImage.bak",
+        ],
+        other_backup_count: 1,
+      }),
+    );
+
+    expect(message).toContain(
+      ".MikroTitan_0.2.2_amd64.AppImage.bak and .MikroTitan_0.2.1_amd64.AppImage.bak will be kept as recovery points.",
+    );
+    expect(message).toContain(
+      "1 other valid .bak recovery point will also be removed.",
+    );
+  });
+
   it("pluralizes multiple other backups and invalid files", () => {
     const message = cleanupConfirmation(
       preview({
-        kept: ".MikroTitan_0.2.2_amd64.AppImage.bak",
+        kept: [".MikroTitan_0.2.2_amd64.AppImage.bak"],
         other_backup_count: 2,
         invalid_count: 2,
       }),
@@ -83,7 +102,7 @@ describe("cleanupConfirmation", () => {
 
   it("keeps a same-version or newer point when the backend names it", () => {
     const message = cleanupConfirmation(
-      preview({ kept: ".MikroTitan_0.2.3_amd64.AppImage.bak" }),
+      preview({ kept: [".MikroTitan_0.2.3_amd64.AppImage.bak"] }),
     );
 
     expect(message).toContain(

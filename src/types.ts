@@ -125,12 +125,12 @@ export interface AppUpdateRemovedBackup {
 
 export interface AppUpdateCleanupResult {
   removed: AppUpdateRemovedBackup[];
-  kept: string | null;
+  kept: string[];
   freed_bytes: number;
 }
 
 export interface AppUpdateCleanupPreview {
-  kept: string | null;
+  kept: string[];
   other_backup_count: number;
   parked_count: number;
   invalid_count: number;
@@ -1384,6 +1384,7 @@ export interface AgentTrace {
 /** Persisted per machine, next to the sampling preferences. */
 export interface AgentPreferences {
   enabled: boolean;
+  /** Hard stop for the agent loop. `0` means unlimited (∞). */
   maxIterations: number;
   approvalPolicy: AgentApprovalPolicy;
   workspaceRoot: string;

@@ -754,6 +754,10 @@ fn finalize_install_with_dirs(
             }
         }
     }
+    // Keep the recovery folder bounded without waiting for the manual Clean up
+    // action. Only valid .bak files above the cap are removed; parked builds and
+    // invalid files stay for the explicit cleanup.
+    let _ = backups::prune_backups_for(installed);
     result
 }
 

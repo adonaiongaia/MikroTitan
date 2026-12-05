@@ -48,7 +48,9 @@ use crate::{
 };
 
 const DEFAULT_MAX_ITERATIONS: u32 = 10;
-const MAX_ITERATIONS_LIMIT: u32 = 25;
+const MAX_ITERATIONS_LIMIT: u32 = 100;
+/// A request value of zero means no cap; it is not an iteration count.
+const UNLIMITED_ITERATIONS: u32 = 0;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 30;
 const MAX_COMMAND_TIMEOUT_SECS: u64 = 300;
 const MAX_TOOL_OUTPUT_CHARS: usize = 2_000;
@@ -6604,6 +6606,9 @@ fn pretty_arguments(value: &Value, raw: &str) -> String {
 }
 
 fn effective_max_iterations(value: u32) -> u32 {
+    if value == UNLIMITED_ITERATIONS {
+        return u32::MAX;
+    }
     value.clamp(1, MAX_ITERATIONS_LIMIT)
 }
 
@@ -7623,10 +7628,10 @@ mod tests {
     }
 
     #[test]
-    fn iteration_limit_is_clamped_to_the_supported_range() {
-        assert_eq!(effective_max_iterations(0), 1);
+    fn iteration_limit_is_clamped_or_unlimited() {
+        assert_eq!(effective_max_iterations(0), u32::MAX);
         assert_eq!(effective_max_iterations(10), 10);
-        assert_eq!(effective_max_iterations(25), 25);
+        assert_eq!(effective_max_iterations(100), 100);
         assert_eq!(effective_max_iterations(900), MAX_ITERATIONS_LIMIT);
     }
 

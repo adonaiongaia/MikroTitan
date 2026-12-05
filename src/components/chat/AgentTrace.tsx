@@ -701,7 +701,8 @@ export function AgentTraceView({ trace, streaming, actions }: AgentTraceProps) {
         <span className={cn("h-1.5 w-1.5 rounded-full", statusTone(trace))} />
         <span className="text-[10px] text-slate-300">{statusLabel(trace)}</span>
         <span className="ml-auto font-mono text-[9px] text-slate-600">
-          {trace.iterations}/{trace.max_iterations} steps
+          {trace.iterations}/
+          {trace.max_iterations === 0 ? "∞" : trace.max_iterations} steps
         </span>
       </div>
 

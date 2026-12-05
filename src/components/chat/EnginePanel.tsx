@@ -1649,6 +1649,10 @@ function AgentConfiguration({
   const [open, setOpen] = useState(true);
   const [remembered, setRemembered] = useState<string[]>([]);
   const [rulesError, setRulesError] = useState<string | null>(null);
+  const [lastFiniteIterations, setLastFiniteIterations] = useState(() =>
+    preferences.maxIterations > 0 ? preferences.maxIterations : 25,
+  );
+  const unlimitedIterations = preferences.maxIterations === 0;
 
   useEffect(() => {
     let cancelled = false;
@@ -1716,15 +1720,40 @@ function AgentConfiguration({
         <div className="space-y-3">
           <Slider
             label="Max iterations"
-            value={preferences.maxIterations}
+            value={
+              unlimitedIterations ? lastFiniteIterations : preferences.maxIterations
+            }
             min={1}
-            max={25}
+            max={100}
             step={1}
-            onChange={(value) => onUpdate("maxIterations", Math.round(value))}
-            formatValue={(value) => `${Math.round(value)} steps`}
+            onChange={(value) => {
+              const next = Math.round(value);
+              setLastFiniteIterations(next);
+              onUpdate("maxIterations", next);
+            }}
+            formatValue={(value) =>
+              unlimitedIterations ? "∞ Unlimited" : `${Math.round(value)} steps`
+            }
             leftHint="1 · single step"
-            rightHint="25 · long tasks"
-            description="Hard stop for the Think → Act → Observe loop."
+            rightHint="100 · long tasks"
+            description={
+              unlimitedIterations
+                ? "No hard stop: the agent runs until it finishes or you stop it."
+                : "Hard stop for the Think → Act → Observe loop."
+            }
+            disabled={unlimitedIterations}
+          />
+
+          <Toggle
+            checked={unlimitedIterations}
+            onChange={(checked) =>
+              onUpdate(
+                "maxIterations",
+                checked ? 0 : Math.max(1, lastFiniteIterations),
+              )
+            }
+            label="No iteration limit (∞)"
+            description="Let long tasks run until they finish. You can still stop a run at any time."
           />
 
           <label className="block space-y-1">

@@ -1209,7 +1209,8 @@ export function useChat() {
         run_id: requestId,
         status: "running",
         iterations: 0,
-        max_iterations: Math.min(25, Math.max(1, options.agent.maxIterations)),
+        // 0 is the sentinel for unlimited (∞); the backend raises its cap to 100.
+        max_iterations: Math.min(100, Math.max(0, options.agent.maxIterations)),
         plan: [],
         steps: [],
         compactions: [],

@@ -1,5 +1,8 @@
 //! Managed AppImage backups, revert and retention cleanup.
 //!
+//! At most [`MAX_BACKUPS`] validated `.bak` recovery points are retained by
+//! both the Clean up action and the automatic prune after an update.
+//!
 //! A backup is deliberately narrow: a regular, non-symlink file beside the
 //! running AppImage whose name matches
 //! `.MikroTitan_<major>.<minor>.<patch>_(amd64|x86_64).AppImage.bak`.
@@ -27,6 +30,10 @@ use super::{
     version_from_asset_name, AppVersion, UpdaterState, UpdateInstallResult, INSTALL_GATE,
 };
 
+/// Recovery points kept by both Clean up and the automatic prune after an
+/// update. Newer `.bak` files are kept first.
+pub(crate) const MAX_BACKUPS: usize = 2;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateBackup {
     pub file_name: String,
@@ -47,7 +54,7 @@ pub struct RemovedBackup {
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateCleanupResult {
     pub removed: Vec<RemovedBackup>,
-    pub kept: Option<String>,
+    pub kept: Vec<String>,
     pub freed_bytes: u64,
 }
 
@@ -55,7 +62,7 @@ pub struct UpdateCleanupResult {
 /// recreating the retention rule from the backup list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCleanupPreview {
-    pub kept: Option<String>,
+    pub kept: Vec<String>,
     pub other_backup_count: usize,
     pub parked_count: usize,
     pub invalid_count: usize,
@@ -404,43 +411,47 @@ pub fn list_backups_for(target: &Path) -> AppResult<Vec<UpdateBackup>> {
         .collect())
 }
 
-fn cleanup_keep(
-    backups: &[ManagedBackup],
-    installed: AppVersion,
-) -> Option<&ManagedBackup> {
-    backups
+/// Names of the recovery points cleanup keeps: up to [`MAX_BACKUPS`] valid
+/// backups, preferring ones older than the installed build so they can still
+/// be reverted to. Newest first.
+fn cleanup_keep(backups: &[ManagedBackup], installed: AppVersion) -> Vec<String> {
+    let mut candidates: Vec<&ManagedBackup> = backups
         .iter()
-        .filter(|backup| {
-            backup.kind == ManagedBackupKind::Backup
-                && backup.valid
-                && backup.version < installed
-        })
-        .max_by(|left, right| {
-            left.version
-                .cmp(&right.version)
-                .then_with(|| left.modified_ms.cmp(&right.modified_ms))
-        })
-        .or_else(|| {
-            backups
-                .iter()
-                .filter(|backup| backup.kind == ManagedBackupKind::Backup && backup.valid)
-                .max_by(|left, right| {
-                    left.version
-                        .cmp(&right.version)
-                        .then_with(|| left.modified_ms.cmp(&right.modified_ms))
-                })
-        })
+        .filter(|backup| backup.kind == ManagedBackupKind::Backup && backup.valid)
+        .collect();
+    candidates.sort_by(|left, right| {
+        right
+            .version
+            .cmp(&left.version)
+            .then_with(|| right.modified_ms.cmp(&left.modified_ms))
+    });
+
+    let mut kept: Vec<String> = candidates
+        .iter()
+        .filter(|backup| backup.version < installed)
+        .take(MAX_BACKUPS)
+        .map(|backup| backup.file_name.clone())
+        .collect();
+    for backup in candidates {
+        if kept.len() == MAX_BACKUPS {
+            break;
+        }
+        if !kept.iter().any(|name| name == &backup.file_name) {
+            kept.push(backup.file_name.clone());
+        }
+    }
+    kept
 }
 
 struct CleanupPlan {
     backups: Vec<ManagedBackup>,
-    keep: Option<String>,
+    keep: Vec<String>,
 }
 
 fn cleanup_plan(target: &Path) -> AppResult<CleanupPlan> {
     let installed = installed_version(target)?;
     let backups = scan_backups(target)?;
-    let keep = cleanup_keep(&backups, installed).map(|backup| backup.file_name.clone());
+    let keep = cleanup_keep(&backups, installed);
     Ok(CleanupPlan { backups, keep })
 }
 
@@ -452,7 +463,7 @@ fn cleanup_preview_from_plan(plan: &CleanupPlan) -> UpdateCleanupPreview {
         .filter(|backup| {
             backup.kind == ManagedBackupKind::Backup
                 && backup.valid
-                && plan.keep.as_deref() != Some(backup.file_name.as_str())
+                && !plan.keep.iter().any(|name| name == &backup.file_name)
         })
         .count();
     let parked_count = plan
@@ -492,6 +503,38 @@ fn cleanup_if_unchanged(
     cleanup_from_plan(target, &plan)
 }
 
+/// Remove one scanned managed file after revalidating its name, location and
+/// type. Returns its size when it was removed, `None` when the entry no longer
+/// matches the managed shape (for example, it changed mid-cleanup).
+fn remove_managed_file(target: &Path, backup: &ManagedBackup) -> AppResult<Option<u64>> {
+    let parsed = match backup.kind {
+        ManagedBackupKind::Backup => managed_backup_version(&backup.file_name),
+        ManagedBackupKind::Park => managed_park_version(&backup.file_name),
+    };
+    if parsed != Some(backup.version) {
+        return Ok(None);
+    }
+    let Some(parent) = target.parent() else {
+        return Ok(None);
+    };
+    if backup.path.parent() != Some(parent) {
+        return Ok(None);
+    }
+    let Ok(metadata) = fs::symlink_metadata(&backup.path) else {
+        return Ok(None);
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Ok(None);
+    }
+    fs::remove_file(&backup.path).map_err(|err| {
+        AppError::message(format!(
+            "Could not remove the old backup {}: {err}",
+            backup.path.display()
+        ))
+    })?;
+    Ok(Some(backup.bytes))
+}
+
 fn cleanup_from_plan(
     target: &Path,
     plan: &CleanupPlan,
@@ -499,38 +542,16 @@ fn cleanup_from_plan(
     let mut removed = Vec::new();
     let mut freed_bytes = 0u64;
     for backup in &plan.backups {
-        if plan.keep.as_deref() == Some(backup.file_name.as_str()) {
+        if plan.keep.iter().any(|name| name == &backup.file_name) {
             continue;
         }
-        let parsed = match backup.kind {
-            ManagedBackupKind::Backup => managed_backup_version(&backup.file_name),
-            ManagedBackupKind::Park => managed_park_version(&backup.file_name),
-        };
-        if parsed != Some(backup.version) {
-            continue;
-        }
-        let Some(parent) = target.parent() else {
+        let Some(bytes) = remove_managed_file(target, backup)? else {
             continue;
         };
-        if backup.path.parent() != Some(parent) {
-            continue;
-        }
-        let Ok(metadata) = fs::symlink_metadata(&backup.path) else {
-            continue;
-        };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            continue;
-        }
-        fs::remove_file(&backup.path).map_err(|err| {
-            AppError::message(format!(
-                "Could not remove the old backup {}: {err}",
-                backup.path.display()
-            ))
-        })?;
-        freed_bytes = freed_bytes.saturating_add(backup.bytes);
+        freed_bytes = freed_bytes.saturating_add(bytes);
         removed.push(RemovedBackup {
             file_name: backup.file_name.clone(),
-            bytes: backup.bytes,
+            bytes,
         });
     }
     Ok(UpdateCleanupResult {
@@ -538,6 +559,28 @@ fn cleanup_from_plan(
         kept: plan.keep.clone(),
         freed_bytes,
     })
+}
+
+/// Enforce the backup cap after an install. Invalid files and parked builds stay
+/// for the explicit Clean up action: a revert may still need a park, and an
+/// invalid file is not a recovery point.
+pub(crate) fn prune_backups_for(target: &Path) -> AppResult<usize> {
+    let installed = installed_version(target)?;
+    let backups = scan_backups(target)?;
+    let keep = cleanup_keep(&backups, installed);
+    let mut removed = 0;
+    for backup in backups
+        .iter()
+        .filter(|backup| backup.kind == ManagedBackupKind::Backup && backup.valid)
+    {
+        if keep.iter().any(|name| name == &backup.file_name) {
+            continue;
+        }
+        if remove_managed_file(target, backup)?.is_some() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -673,7 +716,7 @@ fn revert_for_target(
     })
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn revert_app_update(
     state: State<'_, Arc<UpdaterState>>,
     file_name: String,
@@ -686,7 +729,7 @@ pub async fn revert_app_update(
     revert_for_target(&target, &file_name, state.inner(), &dirs)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn restore_update_park(
     state: State<'_, Arc<UpdaterState>>,
     file_name: String,
@@ -699,7 +742,7 @@ pub async fn restore_update_park(
     restore_for_target(&target, &file_name, state.inner(), &dirs)
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 pub async fn cleanup_update_backups(
     expected_preview: UpdateCleanupPreview,
 ) -> AppResult<UpdateCleanupResult> {
@@ -795,20 +838,28 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_keeps_the_highest_older_backup_and_removes_invalid_ones() {
+    fn cleanup_keeps_the_two_newest_older_backups_and_removes_the_rest() {
         let root = root("cleanup");
         let target = target(&root);
         fs::write(&target, b"target").expect("write target");
-        let keep = backup(&root, "0.2.1", b"\x7fELF keep");
-        let remove = backup(&root, "0.2.0", b"\x7fELF remove");
+        let keep_newest = backup(&root, "0.2.1", b"\x7fELF keep newest");
+        let keep_older = backup(&root, "0.2.0", b"\x7fELF keep older");
+        let remove = backup(&root, "0.1.9", b"\x7fELF remove");
         let invalid = backup(&root, "0.1.0", b"not an elf");
         let foreign = root.join("foreign.AppImage.bak");
         fs::write(&foreign, b"\x7fELF foreign").expect("write foreign");
 
         let result = cleanup_backups_for(&target).expect("cleanup backups");
 
-        assert_eq!(result.kept.as_deref(), Some(".MikroTitan_0.2.1_amd64.AppImage.bak"));
-        assert!(keep.exists());
+        assert_eq!(
+            result.kept,
+            vec![
+                ".MikroTitan_0.2.1_amd64.AppImage.bak".to_string(),
+                ".MikroTitan_0.2.0_amd64.AppImage.bak".to_string(),
+            ]
+        );
+        assert!(keep_newest.exists());
+        assert!(keep_older.exists());
         assert!(!remove.exists());
         assert!(!invalid.exists());
         assert!(foreign.exists());
@@ -946,7 +997,10 @@ mod tests {
 
         assert!(keep.exists());
         assert!(!parked.exists());
-        assert_eq!(result.kept.as_deref(), Some(".MikroTitan_0.2.1_amd64.AppImage.bak"));
+        assert_eq!(
+            result.kept,
+            vec![".MikroTitan_0.2.1_amd64.AppImage.bak".to_string()]
+        );
         assert_eq!(result.removed.len(), 1);
         assert_eq!(result.removed[0].file_name, ".MikroTitan_0.2.2_amd64.AppImage.park");
         let _ = fs::remove_dir_all(root);
@@ -959,14 +1013,18 @@ mod tests {
         fs::write(&target, b"target").expect("write target");
         backup(&root, "0.2.1", b"\x7fELF keep");
         backup(&root, "0.2.0", b"\x7fELF older");
+        backup(&root, "0.1.9", b"\x7fELF removed");
         park(&root, "0.2.2", "", b"\x7fELF parked");
         backup(&root, "0.1.0", b"not an elf");
 
         let preview = cleanup_preview_for(&target).expect("cleanup preview");
 
         assert_eq!(
-            preview.kept.as_deref(),
-            Some(".MikroTitan_0.2.1_amd64.AppImage.bak")
+            preview.kept,
+            vec![
+                ".MikroTitan_0.2.1_amd64.AppImage.bak".to_string(),
+                ".MikroTitan_0.2.0_amd64.AppImage.bak".to_string(),
+            ]
         );
         assert_eq!(preview.other_backup_count, 1);
         assert_eq!(preview.parked_count, 1);
@@ -984,7 +1042,7 @@ mod tests {
 
         let preview = cleanup_preview_for(&target).expect("cleanup preview");
 
-        assert!(preview.kept.is_none());
+        assert!(preview.kept.is_empty());
         assert_eq!(preview.other_backup_count, 0);
         assert_eq!(preview.parked_count, 1);
         assert_eq!(preview.invalid_count, 1);
@@ -1004,7 +1062,7 @@ mod tests {
         let preview = cleanup_preview_for(&target).expect("cleanup preview");
         let cleanup = cleanup_backups_for(&target).expect("cleanup");
 
-        assert_eq!(preview.kept.as_deref(), cleanup.kept.as_deref());
+        assert_eq!(preview.kept, cleanup.kept);
         assert_eq!(
             preview.other_backup_count + preview.parked_count + preview.invalid_count,
             cleanup.removed.len()
@@ -1042,26 +1100,56 @@ mod tests {
         let result = cleanup_backups_for(&target).expect("cleanup");
 
         assert!(!invalid.exists());
-        assert!(result.kept.is_none());
+        assert!(result.kept.is_empty());
         assert_eq!(result.removed.len(), 1);
         assert!(result.freed_bytes > 0);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn cleanup_keeps_the_newest_valid_backup_when_none_are_older() {
+    fn cleanup_keeps_two_newest_valid_backups_when_none_are_older() {
         let root = root("cleanup-no-older");
         let target = target(&root);
         fs::write(&target, b"target").expect("write target");
         let remove = backup(&root, "0.2.2", b"\x7fELF same");
-        let keep = backup(&root, "0.2.3", b"\x7fELF newer");
+        let keep_newer = backup(&root, "0.2.3", b"\x7fELF newer");
+        let keep_newest = backup(&root, "0.2.4", b"\x7fELF newest");
 
         let result = cleanup_backups_for(&target).expect("cleanup");
 
-        assert!(keep.exists());
+        assert!(keep_newest.exists());
+        assert!(keep_newer.exists());
         assert!(!remove.exists());
-        assert_eq!(result.kept.as_deref(), Some(".MikroTitan_0.2.3_amd64.AppImage.bak"));
+        assert_eq!(
+            result.kept,
+            vec![
+                ".MikroTitan_0.2.4_amd64.AppImage.bak".to_string(),
+                ".MikroTitan_0.2.3_amd64.AppImage.bak".to_string(),
+            ]
+        );
         assert_eq!(result.removed.len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prune_keeps_two_backups_and_leaves_parks_and_invalid_files_alone() {
+        let root = root("prune");
+        let target = target(&root);
+        fs::write(&target, b"target").expect("write target");
+        let keep_newest = backup(&root, "0.2.1", b"\x7fELF keep newest");
+        let keep_older = backup(&root, "0.2.0", b"\x7fELF keep older");
+        let remove = backup(&root, "0.1.9", b"\x7fELF removed");
+        let invalid = backup(&root, "0.1.0", b"not an elf");
+        let parked = park(&root, "0.2.2", "", b"\x7fELF parked");
+
+        let removed = prune_backups_for(&target).expect("prune backups");
+
+        assert_eq!(removed, 1);
+        assert!(keep_newest.exists());
+        assert!(keep_older.exists());
+        assert!(!remove.exists());
+        assert!(invalid.exists());
+        assert!(parked.exists());
         let _ = fs::remove_dir_all(root);
     }
 
