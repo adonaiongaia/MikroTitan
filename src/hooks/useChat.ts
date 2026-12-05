@@ -650,6 +650,7 @@ export function useChat() {
               duration_ms: null,
               truncated: false,
               created_at: Date.now(),
+              subagent: null,
             };
             return {
               ...trace,
@@ -713,6 +714,7 @@ export function useChat() {
                 output: event.payload.output,
                 duration_ms: event.payload.duration_ms,
                 truncated: Boolean(event.payload.truncated),
+                subagent: event.payload.subagent ?? null,
               }),
             };
           });

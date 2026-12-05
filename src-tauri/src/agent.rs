@@ -101,6 +101,12 @@ const MAX_UNDO_RUNS: usize = 20;
 const MAX_UNDO_FILES: usize = 200;
 const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SUBAGENT_ITERATIONS: u32 = 5;
+/// A verification or review sub-agent only needs to run one command, read the
+/// failures it names, and answer.
+const MAX_SUBAGENT_TOOL_ITERATIONS: usize = 4;
+/// Below this remaining context a sub-agent cannot do useful work, so the
+/// outer agent is told to inspect the files itself instead.
+const MIN_SUBAGENT_CONTEXT: usize = 800;
 /// Inner-loop observations stay small; only the final report goes back to the
 /// outer conversation. The outer tool-output truncation applies again.
 const MAX_SUBAGENT_TOOL_CHARS: usize = 1_200;
@@ -570,6 +576,22 @@ pub struct AgentApprovalEvent {
     pub workspace_root: Option<String>,
 }
 
+/// What a sub-agent run did, attached to the tool_result of the outer call
+/// that delegated to it. Optional so schema-v2 traces written before
+/// sub-agents existed still load.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubAgentTrace {
+    /// `explore_codebase`, `verify_changes` or `review_diff`.
+    #[serde(default)]
+    pub name: String,
+    /// Inner turns actually consumed.
+    #[serde(default)]
+    pub iterations: u32,
+    /// `completed`, `iteration_limit`, `error` or `aborted`.
+    #[serde(default)]
+    pub status: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentToolResultEvent {
     pub run_id: String,
@@ -582,6 +604,10 @@ pub struct AgentToolResultEvent {
     pub truncated: bool,
     pub blocked: bool,
     pub rejected: bool,
+    /// Set when the tool was a sub-agent, so the trace can badge which one ran
+    /// and how many inner turns it used.
+    #[serde(default)]
+    pub subagent: Option<SubAgentTrace>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1844,10 +1870,10 @@ fn normalized_arguments_hash(canonical: &str) -> u64 {
 fn duplicate_epoch(tool: &str, calls: &CallGuard) -> u64 {
     match tool {
         "read_file" | "search_files" | "list_directory" | "search_knowledge_base"
-        | "explore_codebase" => calls.mutation_epoch,
+        | "explore_codebase" | "review_diff" => calls.mutation_epoch,
         // A shell command can change the workspace, but rerunning a test after
         // an edit is not a loop. File revision distinguishes those cases.
-        "run_command" => calls.file_revision,
+        "run_command" | "verify_changes" => calls.file_revision,
         _ => 0,
     }
 }
@@ -1957,6 +1983,9 @@ struct RunContext<'a> {
     run_state: PinnedRunState,
     /// Per-run loop and read-before-write guard state.
     guards: AgentGuards,
+    /// Set by the most recent sub-agent run so its outer `tool_result` can
+    /// carry the sub-agent's name, turn count and status to the trace.
+    subagent_trace: Mutex<Option<SubAgentTrace>>,
 }
 
 /// The payload of a finished tool call, kept separate from the event struct so
@@ -2012,8 +2041,24 @@ impl RunContext<'_> {
                 truncated: signal.truncated,
                 blocked: signal.blocked,
                 rejected: signal.rejected,
+                subagent: self.take_subagent_trace(),
             },
         );
+    }
+
+    /// Records the badge data for the sub-agent call that is about to finish.
+    /// Called on every exit path, including aborts and failures.
+    fn set_subagent_trace(&self, trace: SubAgentTrace) {
+        if let Ok(mut guard) = self.subagent_trace.lock() {
+            *guard = Some(trace);
+        }
+    }
+
+    fn take_subagent_trace(&self) -> Option<SubAgentTrace> {
+        self.subagent_trace
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 
     fn approval_needed(
@@ -2150,6 +2195,7 @@ async fn run_agent(
         knowledge_sources: KnowledgeSources::default(),
         run_state: PinnedRunState::default(),
         guards: AgentGuards::default(),
+        subagent_trace: Mutex::new(None),
     };
 
     if let Some(note) = note {
@@ -2669,7 +2715,15 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 workspace.as_deref(),
             );
             let requires_approval = decision.requires_approval;
-            let arguments_display = pretty_arguments(&arguments_value, &call.arguments);
+            // verify_changes may auto-detect its command. The trace step and the
+            // approval card must show the command that will actually run, not an
+            // empty argument object.
+            let display_arguments = if tool_name == "verify_changes" {
+                verify_approval_arguments(&arguments_value, workspace.as_deref())
+            } else {
+                arguments_value.clone()
+            };
+            let arguments_display = pretty_arguments(&display_arguments, &call.arguments);
             context.tool_start(
                 &step_id,
                 iterations,
@@ -2804,7 +2858,11 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                     "\n\n[Guardrail] This is the second identical `{tool_name}` call with the same arguments in this workspace state. A third identical call will be blocked before execution; if this result adds nothing, change the arguments or inspect another file."
                 ));
             }
-            if ok && !matches!(risk, Risk::ReadOnly) {
+            // verify_changes reports on the workspace instead of changing it:
+            // counting it as a mutation would re-trigger the configured
+            // verification command and suppress the "claimed but never made a
+            // change" retry.
+            if ok && !matches!(risk, Risk::ReadOnly) && tool_name != "verify_changes" {
                 mutating_successes += 1;
             }
             let (output, truncated) = truncate_tool_output(&text);
@@ -3705,6 +3763,33 @@ fn workspace_tools(has_workspace: bool, web_search: bool, knowledge: bool) -> Ve
         tools.push(json!({
             "type": "function",
             "function": {
+                "name": "verify_changes",
+                "description": "Run the workspace build or test check in a bounded, context-isolated sub-agent and return only a structured STATUS: PASS/FAIL report grouped by file:line:col. The sub-agent can run the check, read files to explain a failure, and nothing else; it never edits files. The check runs once under the same approval policy as run_command.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Exact shell command to run, such as `cargo test` or `npm run build`. Omit to auto-detect the workspace's check." },
+                        "focus": { "type": "string", "description": "Optional detail about what changed, so the report can point at the relevant failures." }
+                    }
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "review_diff",
+                "description": "Delegate a read-only review of the uncommitted diff to a fresh, isolated context before finishing. Returns APPROVED or a short list of file:line issues (unfinished TODOs, debug prints, missed plan items, broken callers). It can only inspect via read_file, search_files and read-only git commands.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "goal": { "type": "string", "description": "Optional review focus, such as a requirement to double-check." }
+                    }
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
                 "name": "write_file",
                 "description": "Create or replace a text file in the workspace. Parent directories are created when missing.",
                 "parameters": {
@@ -3850,7 +3935,19 @@ fn approval_decision(
     arguments: &Value,
     workspace: Option<&Path>,
 ) -> ApprovalDecision {
-    if let Some(reason) = irreversible_command_reason(tool, arguments) {
+    // verify_changes executes a shell command inside a sub-agent, so it goes
+    // through run_command's approval policy: the same remembered rules,
+    // sensitive-path guard and irreversible classification apply to the exact
+    // command the inner loop will run. Resolving an auto-detected command here
+    // also means "always allow" stores a rule that can match next time.
+    let effective_arguments;
+    let (policy_tool, arguments) = if tool == "verify_changes" {
+        effective_arguments = verify_approval_arguments(arguments, workspace);
+        ("run_command", &effective_arguments)
+    } else {
+        (tool, arguments)
+    };
+    if let Some(reason) = irreversible_command_reason(policy_tool, arguments) {
         return ApprovalDecision {
             requires_approval: true,
             risk: Risk::Irreversible,
@@ -3858,7 +3955,7 @@ fn approval_decision(
             rememberable: None,
         };
     }
-    let sensitive = sensitive_access_reason(tool, arguments, workspace).or_else(|| {
+    let sensitive = sensitive_access_reason(policy_tool, arguments, workspace).or_else(|| {
         // MCP tools live outside the workspace, but their arguments often
         // carry paths. Apply the same guard when a protected name is visible.
         if is_mcp {
@@ -3875,7 +3972,7 @@ fn approval_decision(
             rememberable: None,
         };
     }
-    let rememberable = rememberable_command(tool, arguments, workspace);
+    let rememberable = rememberable_command(policy_tool, arguments, workspace);
     let remembered = rememberable.as_deref().is_some_and(|command| {
         allowed_commands
             .iter()
@@ -3887,7 +3984,7 @@ fn approval_decision(
         true
     } else if remembered
         || risk == Risk::ReadOnly
-        || (file_edits_allowed && is_file_edit_tool(tool))
+        || (file_edits_allowed && is_file_edit_tool(policy_tool))
     {
         false
     } else {
@@ -4239,9 +4336,11 @@ fn irreversible_command_text(command: &str) -> Option<&'static str> {
 fn classify_risk(tool: &str, mcp: Option<&Arc<Mutex<McpRuntime>>>) -> Risk {
     match tool {
         "read_file" | "list_directory" | "search_files" | "web_search"
-        | "explore_codebase" => Risk::ReadOnly,
+        | "explore_codebase" | "review_diff" => Risk::ReadOnly,
         "write_file" | "edit_file" => Risk::Mutating,
-        "run_command" => Risk::Destructive,
+        // verify_changes runs a shell command, so it inherits run_command's
+        // approval tier. Its inner loop can only run that one command.
+        "run_command" | "verify_changes" => Risk::Destructive,
         _ => {
             let routed = mcp
                 .and_then(|runtime| runtime.lock().ok())
@@ -4461,34 +4560,21 @@ async fn execute_read_only_tool(
     }
 }
 
-fn subagent_tool_allowed(tool: &str, knowledge_available: bool) -> bool {
-    matches!(tool, "read_file" | "list_directory" | "search_files")
-        || (tool == "search_knowledge_base" && knowledge_available)
-}
+/// Tools the exploration sub-agent may use. Kept as a slice so the whitelist
+/// has one definition shared by the config and its tests.
+const EXPLORE_SUBAGENT_TOOLS: &[&str] =
+    &["read_file", "list_directory", "search_files", "search_knowledge_base"];
 
-fn subagent_tools(knowledge_available: bool) -> Vec<Value> {
-    workspace_tools(true, false, knowledge_available)
-        .into_iter()
-        .filter(|tool| {
-            tool.pointer("/function/name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| subagent_tool_allowed(name, knowledge_available))
-        })
-        .collect()
+/// One whitelist check for every sub-agent. `search_knowledge_base` is only
+/// reachable when the chat actually has collections attached.
+fn subagent_allowed(allowed: &[&str], tool: &str, knowledge_available: bool) -> bool {
+    allowed.iter().any(|entry| *entry == tool)
+        && (tool != "search_knowledge_base" || knowledge_available)
 }
 
 fn subagent_base_prompt() -> String {
     "You are a read-only codebase exploration sub-agent working inside a pinned workspace. You cannot edit files, write files, run shell commands, call MCP tools, or start another sub-agent. Use only list_directory, search_files, read_file and, when available, search_knowledge_base.\n\n".to_string()
         + "Answer the outer agent's question by searching narrowly and reading only the ranges you need. Keep raw file contents and grep dumps out of your answer. Return ONLY a concise report in this shape:\nFindings:\n- <concise fact> — `relative/path:line` (and line range when useful)\nRelevant files:\n- `relative/path:line`\nOpen questions:\n- <anything unresolved, or \"none\">\n"
-}
-
-fn subagent_system_prompt(prompt_tools: bool, tools: &[Value], context_window: usize) -> String {
-    let base = subagent_base_prompt();
-    if prompt_tools {
-        system_prompt_for_mode(&base, tools, true, context_window)
-    } else {
-        base
-    }
 }
 
 fn trim_subagent_messages(messages: &mut Vec<Value>, tools: &[Value], budget: usize) {
@@ -4508,44 +4594,181 @@ fn trim_subagent_messages(messages: &mut Vec<Value>, tools: &[Value], budget: us
     }
 }
 
-/// Runs a bounded, read-only inner agent loop and returns only its final report.
-/// The inner transcript never enters the outer messages; that is the context
-/// isolation this tool exists for.
-async fn explore_codebase(
+/// Shell access granted to a sub-agent's inner loop. A sub-agent never opens
+/// its own approval card: the outer tool call is the one the user approved, so
+/// the inner loop may only run what this rule admits.
+#[derive(Debug, Clone)]
+enum SubAgentCommandRule {
+    /// No shell at all.
+    Forbidden,
+    /// Exactly one command, fixed when the sub-agent started.
+    Exact(String),
+    /// Read-only Git inspection: `git status`, `git diff`, `git log`, peers.
+    ReadOnlyGit,
+}
+
+/// How a sub-agent run ended, so the trace badge can say more than "done".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubAgentStatus {
+    Completed,
+    IterationLimit,
+    Failed,
+    Aborted,
+}
+
+impl SubAgentStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            SubAgentStatus::Completed => "completed",
+            SubAgentStatus::IterationLimit => "iteration_limit",
+            SubAgentStatus::Failed => "error",
+            SubAgentStatus::Aborted => "aborted",
+        }
+    }
+}
+
+/// A bounded, context-isolated sub-agent run. `explore_codebase`,
+/// `verify_changes` and `review_diff` all describe themselves with this config
+/// and share `run_subagent`, so the loop, cancellation, tool whitelist,
+/// duplicate-call breaker and output truncation exist exactly once.
+struct SubAgentConfig {
+    /// Trace label and outer tool name.
+    name: &'static str,
+    /// Inner system prompt. It must demand a concise, structured report with
+    /// exact paths and line numbers: that report is all the outer agent sees.
+    system_prompt: String,
+    /// Strict whitelist, enforced before a tool is executed.
+    allowed_tools: Vec<&'static str>,
+    /// Hard cap on inner turns.
+    max_iterations: usize,
+    /// Final report cap, applied with `truncate_head_tail`.
+    max_output_chars: usize,
+    /// The only shell access this sub-agent may use.
+    command_rule: SubAgentCommandRule,
+}
+
+impl SubAgentConfig {
+    fn allows(&self, tool: &str, knowledge_available: bool) -> bool {
+        subagent_allowed(&self.allowed_tools, tool, knowledge_available)
+    }
+
+    fn allowed_list(&self) -> String {
+        self.allowed_tools.join(", ")
+    }
+}
+
+/// Final report cap: the config's own limit, further bounded by the remaining
+/// context budget so a small window still gets a usable (if short) report.
+fn subagent_summary_chars(config: &SubAgentConfig, budget: usize) -> usize {
+    config.max_output_chars.min((budget / 2).max(600))
+}
+
+/// Builds the inner tool list from the shared workspace catalogue, filtered by
+/// the sub-agent's whitelist. Filtering the catalogue (rather than a separate
+/// list) keeps the native schema and the prompt-mode JSON catalogue in sync.
+fn subagent_tools_for(allowed: &[&str], knowledge_available: bool) -> Vec<Value> {
+    workspace_tools(true, false, knowledge_available)
+        .into_iter()
+        .filter(|tool| {
+            tool.pointer("/function/name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| subagent_allowed(allowed, name, knowledge_available))
+        })
+        .collect()
+}
+
+fn explore_codebase_config() -> SubAgentConfig {
+    SubAgentConfig {
+        name: "explore_codebase",
+        system_prompt: subagent_base_prompt(),
+        allowed_tools: EXPLORE_SUBAGENT_TOOLS.to_vec(),
+        max_iterations: MAX_SUBAGENT_ITERATIONS as usize,
+        max_output_chars: MAX_SUBAGENT_SUMMARY_CHARS,
+        command_rule: SubAgentCommandRule::Forbidden,
+    }
+}
+
+/// Runs a bounded, context-isolated inner agent loop and returns only its final
+/// report. The inner transcript never enters the outer messages; that is the
+/// context isolation every sub-agent exists for.
+async fn run_subagent(
     context: &RunContext<'_>,
     root: &Path,
-    question: &str,
+    config: &SubAgentConfig,
+    task: &str,
     remaining_context: usize,
 ) -> Result<String, String> {
-    let question = question.trim();
-    if question.is_empty() {
-        return Err("explore_codebase needs a non-empty question.".into());
+    let task = task.trim();
+    if task.is_empty() {
+        return Err(format!("{} needs a non-empty task.", config.name));
     }
-    if remaining_context < 800 {
-        return Err(
-            "There is not enough remaining context budget for a read-only sub-agent. Inspect the files directly with read_file or search_files, or narrow the question."
-                .into(),
-        );
+    if remaining_context < MIN_SUBAGENT_CONTEXT {
+        return Err(format!(
+            "There is not enough remaining context budget for the {} sub-agent. Inspect the files directly with read_file or search_files, or narrow the request.",
+            config.name
+        ));
     }
-    let knowledge_available = context.knowledge.is_some() && !context.request.rag_collections.is_empty();
-    let tools = subagent_tools(knowledge_available);
+    let (report, iterations, status) =
+        run_subagent_loop(context, root, config, task, remaining_context).await;
+    // Written on every exit path, including aborts, so the trace badge is
+    // accurate instead of silently missing.
+    context.set_subagent_trace(SubAgentTrace {
+        name: config.name.to_string(),
+        iterations,
+        status: status.as_str().to_string(),
+    });
+    report
+}
+
+async fn run_subagent_loop(
+    context: &RunContext<'_>,
+    root: &Path,
+    config: &SubAgentConfig,
+    task: &str,
+    remaining_context: usize,
+) -> (Result<String, String>, u32, SubAgentStatus) {
+    let knowledge_available =
+        context.knowledge.is_some() && !context.request.rag_collections.is_empty();
+    let tools = subagent_tools_for(&config.allowed_tools, knowledge_available);
     if tools.is_empty() {
-        return Err("No read-only tools are available for this sub-agent.".into());
+        return (
+            Err(format!(
+                "No tools are available for the {} sub-agent.",
+                config.name
+            )),
+            0,
+            SubAgentStatus::Failed,
+        );
     }
     let budget = remaining_context.min(8_000);
     let max_tokens = (budget / 4).clamp(128, 512) as u32;
     let output_chars = MAX_SUBAGENT_TOOL_CHARS.min((budget / 6).max(400));
-    let summary_chars = MAX_SUBAGENT_SUMMARY_CHARS.min((budget / 2).max(600));
+    let summary_chars = subagent_summary_chars(config, budget);
     let mut prompt_tools = false;
-    let mut system = subagent_system_prompt(false, &tools, context.config.context_window);
+    let mut system = system_prompt_for_mode(
+        &config.system_prompt,
+        &tools,
+        prompt_tools,
+        context.config.context_window,
+    );
     let mut messages = vec![
         json!({ "role": "system", "content": system.clone() }),
-        json!({ "role": "user", "content": question }),
+        json!({ "role": "user", "content": task }),
     ];
+    // Every sub-agent run gets its own duplicate-call breaker. Sharing the
+    // outer run's history would make a first inner call look like a repeat.
+    let guards = AgentGuards::default();
     let mut iterations = 0u32;
-    while iterations < MAX_SUBAGENT_ITERATIONS {
+    let aborted = |iterations: u32| {
+        (
+            Err(format!("The run was aborted during {}.", config.name)),
+            iterations,
+            SubAgentStatus::Aborted,
+        )
+    };
+    while (iterations as usize) < config.max_iterations {
         if context.control.is_cancelled() {
-            return Err("The run was aborted during read-only exploration.".into());
+            return aborted(iterations);
         }
         iterations += 1;
         trim_subagent_messages(&mut messages, &tools, budget);
@@ -4561,18 +4784,26 @@ async fn explore_codebase(
         .await
         {
             Ok(completion) => completion,
-            Err(CompleteFailure::Cancelled) => {
-                return Err("The run was aborted during read-only exploration.".into())
-            }
+            Err(CompleteFailure::Cancelled) => return aborted(iterations),
             Err(CompleteFailure::ToolsUnsupported) => {
+                // The retry is not a turn: the model never answered.
                 prompt_tools = true;
-                system = subagent_system_prompt(true, &tools, context.config.context_window);
+                system = system_prompt_for_mode(
+                    &config.system_prompt,
+                    &tools,
+                    true,
+                    context.config.context_window,
+                );
                 messages[0] = json!({ "role": "system", "content": system });
-                iterations -= 1;
+                iterations = iterations.saturating_sub(1);
                 continue;
             }
             Err(CompleteFailure::Fatal(error)) => {
-                return Err(format!("Read-only exploration failed: {error}"))
+                return (
+                    Err(format!("The {} sub-agent failed: {error}", config.name)),
+                    iterations,
+                    SubAgentStatus::Failed,
+                )
             }
         };
 
@@ -4587,7 +4818,7 @@ async fn explore_codebase(
             messages.push(json!({
                 "role": "user",
                 "content": format!(
-                    "Your read-only tool call could not be parsed: {error}. Re-emit one valid JSON tool call and continue."
+                    "Your tool call could not be parsed: {error}. Re-emit one valid JSON tool call and continue."
                 )
             }));
             continue;
@@ -4595,9 +4826,22 @@ async fn explore_codebase(
         if calls.is_empty() {
             let summary = content.trim();
             if summary.is_empty() {
-                return Err("The read-only sub-agent returned an empty report.".into());
+                return (
+                    Err(format!(
+                        "The {} sub-agent returned an empty report.",
+                        config.name
+                    )),
+                    iterations,
+                    SubAgentStatus::Failed,
+                );
             }
-            return Ok(truncate_head_tail(summary, summary_chars));
+            // The only thing that crosses back into the outer context: capped
+            // with `truncate_head_tail` so a verbose report cannot bloat it.
+            return (
+                Ok(truncate_head_tail(summary, summary_chars)),
+                iterations,
+                SubAgentStatus::Completed,
+            );
         }
 
         for call in calls.iter_mut() {
@@ -4629,36 +4873,50 @@ async fn explore_codebase(
 
         for call in &calls {
             if context.control.is_cancelled() {
-                return Err("The run was aborted during read-only exploration.".into());
+                return aborted(iterations);
             }
             let tool_name = call.name.trim();
-            let output = if !subagent_tool_allowed(tool_name, knowledge_available) {
+            let output = if !config.allows(tool_name, knowledge_available) {
                 format!(
-                    "Read-only sub-agent blocked `{tool_name}` before execution. Only list_directory, search_files, read_file and search_knowledge_base are allowed."
+                    "The {} sub-agent blocked `{tool_name}` before execution. Allowed tools: {}.",
+                    config.name,
+                    config.allowed_list()
                 )
             } else {
                 match parse_tool_arguments(&call.arguments) {
                     Ok(arguments) if arguments.is_object() => {
-                        if let Some(reason) =
+                        let canonical = canonical_json(&arguments);
+                        if guards.check_duplicate(tool_name, &canonical)
+                            == DuplicateVerdict::Block
+                        {
+                            format!(
+                                "Duplicate-call guardrail blocked `{tool_name}`: this is the third identical call with the same arguments in the current workspace state. Change the arguments or the strategy."
+                            )
+                        } else if let Some(reason) =
                             sensitive_access_reason(tool_name, &arguments, Some(root))
                         {
                             format!(
-                                "Read-only sub-agent skipped a sensitive path: {reason}. The outer agent must request it explicitly."
+                                "The {} sub-agent skipped a sensitive path: {reason}. The outer agent must request it explicitly.",
+                                config.name
                             )
                         } else if let Some(error) =
                             validate_tool_arguments(tool_name, &arguments, None)
                         {
                             format!("Invalid arguments for `{tool_name}`: {error}")
                         } else {
-                            match execute_read_only_tool(
+                            match execute_subagent_tool(
                                 context,
-                                Some(root),
+                                root,
+                                config,
                                 tool_name,
                                 &arguments,
                             )
                             .await
                             {
-                                Ok(text) => text,
+                                Ok(text) => {
+                                    guards.record_mutation(tool_name);
+                                    text
+                                }
                                 Err(error) => {
                                     serde_json::json!({ "ok": false, "error": error }).to_string()
                                 }
@@ -4674,7 +4932,7 @@ async fn explore_codebase(
                 }
             };
             if context.control.is_cancelled() {
-                return Err("The run was aborted during read-only exploration.".into());
+                return aborted(iterations);
             }
             let output = truncate_head_tail_with_lines(
                 &redact_secrets(&output),
@@ -4684,9 +4942,373 @@ async fn explore_codebase(
             messages.push(tool_message(&call.id, tool_name, &output));
         }
     }
-    Err(format!(
-        "The read-only sub-agent reached its {MAX_SUBAGENT_ITERATIONS}-step limit without a report. Ask a narrower question."
+    (
+        Err(format!(
+            "The {} sub-agent reached its {}-step limit without a report. Narrow the request.",
+            config.name, config.max_iterations
+        )),
+        iterations,
+        SubAgentStatus::IterationLimit,
+    )
+}
+
+/// Dispatches one inner tool call. Only the whitelisted, side-effect-bounded
+/// tools are reachable here; file mutations and nested sub-agents never are.
+async fn execute_subagent_tool(
+    context: &RunContext<'_>,
+    root: &Path,
+    config: &SubAgentConfig,
+    tool: &str,
+    arguments: &Value,
+) -> Result<String, String> {
+    match tool {
+        "read_file" | "list_directory" | "search_files" | "search_knowledge_base" => {
+            execute_read_only_tool(context, Some(root), tool, arguments).await
+        }
+        "run_command" => {
+            let command = arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Err(reason) = subagent_command_allowed(&config.command_rule, command) {
+                return Err(format!(
+                    "The {} sub-agent cannot run that command: {reason}",
+                    config.name
+                ));
+            }
+            run_subagent_command(context, root, arguments).await
+        }
+        _ => Err(format!(
+            "The {} sub-agent cannot call `{tool}`. Only {} are allowed.",
+            config.name,
+            config.allowed_list()
+        )),
+    }
+}
+
+/// Enforces a sub-agent's shell rule. The returned reason is fed back to the
+/// inner model as an observation and never executed.
+fn subagent_command_allowed(rule: &SubAgentCommandRule, command: &str) -> Result<(), String> {
+    let command = normalize_shell_command(command);
+    if command.is_empty() {
+        return Err("the command is empty".into());
+    }
+    match rule {
+        SubAgentCommandRule::Forbidden => Err("this sub-agent has no shell access".into()),
+        SubAgentCommandRule::Exact(expected) => {
+            if command == normalize_shell_command(expected) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "only the approved verification command `{expected}` may run"
+                ))
+            }
+        }
+        SubAgentCommandRule::ReadOnlyGit => {
+            if is_read_only_git_inspection(&command) {
+                Ok(())
+            } else {
+                Err(
+                    "only read-only `git status`, `git diff`, `git log` and `git show` inspection is allowed"
+                        .into(),
+                )
+            }
+        }
+    }
+}
+
+/// True for one plain `git` inspection command. Redirections, chained commands
+/// and mutating subcommands are rejected, so a read-only reviewer cannot change
+/// the workspace or reach another program.
+fn is_read_only_git_inspection(command: &str) -> bool {
+    if command.chars().any(|character| {
+        matches!(
+            character,
+            ';' | '|' | '&' | '>' | '<' | '`' | '$' | '\n' | '\r' | '(' | ')'
+        )
+    }) {
+        return false;
+    }
+    let words: Vec<&str> = command.split_whitespace().collect();
+    if words.first().copied() != Some("git") {
+        return false;
+    }
+    let mut index = 1;
+    while matches!(words.get(index).copied(), Some("--no-pager")) {
+        index += 1;
+    }
+    let Some(subcommand) = words.get(index).copied() else {
+        return false;
+    };
+    if !matches!(subcommand, "diff" | "status" | "log" | "show") {
+        return false;
+    }
+    // `git diff --output=<file>` and `--ext-diff` write or execute outside the
+    // pure-inspection boundary.
+    !words
+        .iter()
+        .any(|word| *word == "-o" || word.starts_with("--output") || *word == "--ext-diff")
+}
+
+/// Runs one inner command and keeps the exit status in the observation, so the
+/// inner model can tell a passing check from a failing one instead of guessing
+/// from truncated logs.
+async fn run_subagent_command(
+    context: &RunContext<'_>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<String, String> {
+    let command = arguments
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "`run_command` needs a non-empty command.".to_string())?;
+    let cwd = match arguments.get("cwd").and_then(Value::as_str) {
+        Some(path) if !path.trim().is_empty() => sandbox_path(root, path)?,
+        _ => root.to_path_buf(),
+    };
+    if !cwd.is_dir() {
+        return Err(format!("{} is not a directory.", cwd.display()));
+    }
+    let timeout = arguments
+        .get("timeout_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+        .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
+    let outcome = run_shell(
+        command,
+        &cwd,
+        Duration::from_secs(timeout),
+        context.control,
+        context.config.sandbox,
+    )
+    .await?;
+    Ok(format!(
+        "exit_status: {}\n{}",
+        if outcome.ok { "success" } else { "failure" },
+        outcome.output
     ))
+}
+
+/// Runs a bounded, read-only exploration loop and returns only its report.
+async fn explore_codebase(
+    context: &RunContext<'_>,
+    root: &Path,
+    question: &str,
+    remaining_context: usize,
+) -> Result<String, String> {
+    let question = question.trim();
+    if question.is_empty() {
+        return Err("explore_codebase needs a non-empty question.".into());
+    }
+    run_subagent(
+        context,
+        root,
+        &explore_codebase_config(),
+        question,
+        remaining_context,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Verification and review sub-agents
+// ---------------------------------------------------------------------------
+
+/// Picks the narrowest useful check for a workspace. A compile check comes
+/// first because it is fast and its diagnostics carry exact file:line:col
+/// locations; the project's own build script is the next best signal.
+fn detect_verify_command(root: &Path) -> Option<String> {
+    if root.join("Cargo.toml").is_file() {
+        return Some("cargo check --message-format=short".into());
+    }
+    let package = root.join("package.json");
+    if package.is_file() {
+        let scripts = std::fs::read_to_string(&package)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| value.get("scripts").cloned());
+        if scripts
+            .as_ref()
+            .and_then(|scripts| scripts.get("build"))
+            .is_some()
+        {
+            return Some("npm run build".into());
+        }
+        if scripts
+            .as_ref()
+            .and_then(|scripts| scripts.get("typecheck"))
+            .is_some()
+        {
+            return Some("npm run typecheck".into());
+        }
+    }
+    if root.join("tsconfig.json").is_file() {
+        return Some("npx --no-install tsc --noEmit".into());
+    }
+    // A nested Rust crate (the Tauri backend in this project) still gets a
+    // precise compile check rather than falling back to nothing.
+    if root.join("src-tauri/Cargo.toml").is_file() {
+        return Some("cargo check --manifest-path src-tauri/Cargo.toml --message-format=short".into());
+    }
+    None
+}
+
+fn resolve_verify_command(arguments: &Value, workspace: &Path) -> Result<String, String> {
+    if let Some(raw) = arguments
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if raw.chars().count() > MAX_VERIFY_COMMAND_CHARS {
+            return Err(format!(
+                "The verification command is longer than the {MAX_VERIFY_COMMAND_CHARS}-character limit."
+            ));
+        }
+        return Ok(raw.to_string());
+    }
+    detect_verify_command(workspace).ok_or_else(|| {
+        "verify_changes could not detect a build or test command in this workspace. Pass `command` explicitly, for example `cargo check` or `npm run build`."
+            .to_string()
+    })
+}
+
+/// Resolves the command an approval card is about. An auto-detected command is
+/// materialised here so a remembered rule stores the exact command the inner
+/// loop will run.
+fn verify_approval_arguments(arguments: &Value, workspace: Option<&Path>) -> Value {
+    let command = arguments
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| workspace.and_then(detect_verify_command));
+    json!({ "command": command })
+}
+
+fn verify_changes_prompt(command: &str) -> String {
+    format!(
+        "You are a build-and-test verification sub-agent working inside a pinned workspace. You cannot edit or write files and you cannot start another sub-agent. The only shell command you may run is `{command}`; use read_file and search_files to inspect the code a failure points at.\n\n\
+Run the verification command, then report ONLY this structure:\n\
+STATUS: PASS\n\
+Failures: none\n\
+(or)\n\
+STATUS: FAIL\n\
+Failures:\n\
+- `relative/path:line:col` — <one-sentence root-cause diagnosis>\n\n\
+Rules:\n\
+- Run the command at most twice; a second run only confirms a root cause you found in the source.\n\
+- One bullet per distinct `file:line:col`. Never repeat the same failure twice.\n\
+- Strip passing test logs, download/progress output, and duplicate warning headers.\n\
+- Quote only the single decisive diagnostic line for each failure.\n\
+- Never claim PASS unless the command actually exited successfully.\n\
+- Report FAIL when the command cannot start, times out, or the workspace has no runnable check.\n"
+    )
+}
+
+/// Build-and-test runner. The command runs once, inside an isolated loop, with
+/// no file mutations: its report is the only thing the outer agent sees.
+async fn verify_changes(
+    context: &RunContext<'_>,
+    root: &Path,
+    arguments: &Value,
+    remaining_context: usize,
+) -> Result<String, String> {
+    let command = resolve_verify_command(arguments, root)?;
+    let focus = arguments
+        .get("focus")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let task = match focus {
+        Some(focus) => format!(
+            "Verification command: `{command}`\nChange under test: {focus}\n\nRun the verification command now and report the result."
+        ),
+        None => format!(
+            "Verification command: `{command}`\n\nRun the verification command now and report the result."
+        ),
+    };
+    let config = verify_changes_config(command);
+    run_subagent(context, root, &config, &task, remaining_context).await
+}
+
+fn verify_changes_config(command: String) -> SubAgentConfig {
+    SubAgentConfig {
+        name: "verify_changes",
+        system_prompt: verify_changes_prompt(&command),
+        allowed_tools: vec!["run_command", "read_file", "search_files"],
+        max_iterations: MAX_SUBAGENT_TOOL_ITERATIONS,
+        max_output_chars: MAX_SUBAGENT_SUMMARY_CHARS,
+        command_rule: SubAgentCommandRule::Exact(command),
+    }
+}
+
+fn review_diff_prompt() -> String {
+    "You are a pre-completion review sub-agent working inside a pinned workspace. You cannot edit or write files and you cannot start another sub-agent. Your shell access is limited to read-only Git inspection: `git status`, `git diff`, `git log`, `git show`.\n\n\
+Inspect the uncommitted changes with `git status` and `git diff`, then audit them against the objective and checklist in the pinned workspace state for:\n\
+- unfinished work: TODO/FIXME markers, placeholder stubs, `unimplemented!()`, `todo!()`, and leftover debug output such as `println!`, `eprintln!`, `dbg!` or `console.log`;\n\
+- requirements from the checklist that the diff does not implement;\n\
+- edge cases or broken callers in adjacent files: changed signatures, dropped error handling, unreachable branches the change created.\n\n\
+Read only the files and ranges you need. Return ONLY one of:\n\
+APPROVED\n\
+(or)\n\
+Issues:\n\
+- `relative/path:line` — <what is wrong and the concrete fix>\n\n\
+Rules:\n\
+- Every issue needs a `file:line`; drop a finding you cannot locate.\n\
+- Report only real problems in the uncommitted diff or the code it touches, never style preferences.\n\
+- If the diff is empty, answer `APPROVED` and note that no uncommitted changes were found.\n"
+        .to_string()
+}
+
+/// Pre-completion critic. The pinned block is built from the same data the
+/// compactor uses, so the reviewer sees the objective, the active plan and the
+/// files this run changed without the outer transcript leaking in.
+async fn review_diff(
+    context: &RunContext<'_>,
+    root: &Path,
+    arguments: &Value,
+    remaining_context: usize,
+) -> Result<String, String> {
+    let focus = arguments
+        .get("goal")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let files = context
+        .recorder
+        .as_ref()
+        .map(|recorder| recorder.changed_paths())
+        .unwrap_or_default();
+    let pinned = pinned_state_block(
+        &context.request.goal,
+        &context.run_state.plan(),
+        &files,
+        &[],
+        pinned_state_char_budget(context.config.context_window),
+    );
+    let task = match focus {
+        Some(goal) => format!(
+            "{pinned}\n\nReview focus from the outer agent:\n{goal}\n\nAudit the uncommitted diff now."
+        ),
+        None => format!("{pinned}\n\nAudit the uncommitted diff now against the objective above."),
+    };
+    let config = review_diff_config();
+    run_subagent(context, root, &config, &task, remaining_context).await
+}
+
+fn review_diff_config() -> SubAgentConfig {
+    SubAgentConfig {
+        name: "review_diff",
+        system_prompt: review_diff_prompt(),
+        allowed_tools: vec!["run_command", "read_file", "search_files"],
+        max_iterations: MAX_SUBAGENT_TOOL_ITERATIONS,
+        max_output_chars: MAX_SUBAGENT_SUMMARY_CHARS,
+        command_rule: SubAgentCommandRule::ReadOnlyGit,
+    }
 }
 
 async fn execute_tool(
@@ -4713,6 +5335,14 @@ async fn execute_tool(
             let root = require_workspace(workspace)?;
             let question = string_arg(arguments, "question")?;
             explore_codebase(context, root, question, remaining_context).await
+        }
+        "verify_changes" => {
+            let root = require_workspace(workspace)?;
+            verify_changes(context, root, arguments, remaining_context).await
+        }
+        "review_diff" => {
+            let root = require_workspace(workspace)?;
+            review_diff(context, root, arguments, remaining_context).await
         }
         "run_command" => {
             let root = require_workspace(workspace)?;
@@ -8065,7 +8695,7 @@ mod tests {
 
     #[test]
     fn subagent_tools_are_read_only_and_prompt_mode_lists_them() {
-        let tools = subagent_tools(false);
+        let tools = subagent_tools_for(EXPLORE_SUBAGENT_TOOLS, false);
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
@@ -8078,14 +8708,317 @@ mod tests {
         assert!(!names.contains(&"run_command"));
         assert!(!names.contains(&"explore_codebase"));
         assert!(!names.contains(&"search_knowledge_base"));
-        assert!(!subagent_tool_allowed("write_file", false));
-        assert!(!subagent_tool_allowed("search_knowledge_base", false));
-        assert!(subagent_tool_allowed("search_knowledge_base", true));
+        assert!(!subagent_allowed(EXPLORE_SUBAGENT_TOOLS, "write_file", false));
+        assert!(!subagent_allowed(
+            EXPLORE_SUBAGENT_TOOLS,
+            "search_knowledge_base",
+            false
+        ));
+        assert!(subagent_allowed(
+            EXPLORE_SUBAGENT_TOOLS,
+            "search_knowledge_base",
+            true
+        ));
 
-        let prompt = subagent_system_prompt(true, &tools, 16_384);
+        let prompt = system_prompt_for_mode(&subagent_base_prompt(), &tools, true, 16_384);
         assert!(prompt.contains("read_file"), "{prompt}");
         assert!(prompt.contains("Return ONLY"), "{prompt}");
         assert!(!prompt.contains("write_file"), "{prompt}");
+    }
+
+    fn agent_request(workspace: &Path) -> AgentRequest {
+        AgentRequest {
+            run_id: "unit-subagent".into(),
+            conversation_id: "unit".into(),
+            goal: "Test the sub-agent runner.".into(),
+            history: Vec::new(),
+            system_prompt: None,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
+            thinking: Some(false),
+            max_tokens: Some(64),
+            max_iterations: 4,
+            approval_policy: ApprovalPolicy::Auto,
+            workspace_root: workspace.to_string_lossy().to_string(),
+            planning_step: false,
+            auto_compact: false,
+            compaction_threshold: 0.75,
+            web_search: false,
+            verify_command: String::new(),
+            mcp_servers: Vec::new(),
+            rag_collections: Vec::new(),
+            rag_top_k: None,
+            rag_max_tokens: None,
+        }
+    }
+
+    #[test]
+    fn subagent_whitelists_are_strict_per_tool() {
+        let explore = explore_codebase_config();
+        assert!(explore.allows("read_file", false));
+        assert!(explore.allows("search_files", false));
+        assert!(!explore.allows("write_file", false));
+        assert!(!explore.allows("edit_file", false));
+        assert!(!explore.allows("run_command", false));
+        assert!(!explore.allows("explore_codebase", false));
+        assert!(!explore.allows("search_knowledge_base", false));
+        assert!(explore.allows("search_knowledge_base", true));
+
+        let verify = verify_changes_config("cargo check".into());
+        assert!(verify.allows("run_command", false));
+        assert!(verify.allows("read_file", false));
+        assert!(verify.allows("search_files", false));
+        assert!(!verify.allows("write_file", false));
+        assert!(!verify.allows("edit_file", false));
+        assert!(!verify.allows("list_directory", false));
+        assert!(!verify.allows("verify_changes", false));
+        assert_eq!(verify.max_iterations, MAX_SUBAGENT_TOOL_ITERATIONS);
+
+        let review = review_diff_config();
+        assert!(review.allows("run_command", false));
+        assert!(review.allows("read_file", false));
+        assert!(review.allows("search_files", false));
+        assert!(!review.allows("write_file", false));
+        assert!(!review.allows("edit_file", false));
+        assert!(!review.allows("list_directory", false));
+        assert!(!review.allows("review_diff", false));
+        assert_eq!(review.max_iterations, MAX_SUBAGENT_TOOL_ITERATIONS);
+
+        // The whitelist is also what the inner tool catalogue advertises.
+        let tools = subagent_tools_for(&review.allowed_tools, false);
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"run_command"));
+        assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"search_files"));
+        assert!(!names.contains(&"write_file"));
+        assert!(!names.contains(&"explore_codebase"));
+    }
+
+    #[test]
+    fn subagent_command_rules_reject_unapproved_shell() {
+        let forbidden = SubAgentCommandRule::Forbidden;
+        assert!(subagent_command_allowed(&forbidden, "echo hi").is_err());
+
+        let exact = SubAgentCommandRule::Exact("cargo check --message-format=short".into());
+        assert!(
+            subagent_command_allowed(&exact, "  cargo check --message-format=short ").is_ok()
+        );
+        assert!(subagent_command_allowed(&exact, "cargo check").is_err());
+        assert!(subagent_command_allowed(&exact, "rm -rf .").is_err());
+        assert!(subagent_command_allowed(&exact, "cargo test").is_err());
+
+        let git = SubAgentCommandRule::ReadOnlyGit;
+        assert!(subagent_command_allowed(&git, "git status --short").is_ok());
+        assert!(subagent_command_allowed(&git, "git diff --stat").is_ok());
+        assert!(subagent_command_allowed(&git, "git --no-pager log -3 --oneline").is_ok());
+        assert!(subagent_command_allowed(&git, "git commit -m done").is_err());
+        assert!(subagent_command_allowed(&git, "git push").is_err());
+        assert!(subagent_command_allowed(&git, "git checkout -- .").is_err());
+        assert!(subagent_command_allowed(&git, "git diff > out.txt").is_err());
+        assert!(subagent_command_allowed(&git, "git status; rm -rf .").is_err());
+        assert!(subagent_command_allowed(&git, "git diff --output=out.txt").is_err());
+        assert!(subagent_command_allowed(&git, "rm -rf .").is_err());
+        assert!(subagent_command_allowed(&git, "").is_err());
+    }
+
+    #[test]
+    fn subagent_abort_propagates_before_the_first_turn() {
+        let root = temp_workspace("subagent-abort");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let http = reqwest::Client::new();
+        let config = AgentRuntimeConfig {
+            // Never reached: a cancelled run must return before any request.
+            base_url: "http://127.0.0.1:1".into(),
+            api_key: String::new(),
+            model: "fake-model".into(),
+            context_window: 16_384,
+            sandbox: SandboxMode::Off,
+        };
+        let request = agent_request(&root);
+        let events = AgentEvents::capture();
+        let control = RunControl::default();
+        control.cancel();
+        let journal = RunJournal::default();
+
+        runtime.block_on(async {
+            let context = RunContext {
+                events: &events,
+                control: &control,
+                journal: &journal,
+                http: &http,
+                config: &config,
+                request: &request,
+                run_id: &request.run_id,
+                conversation_id: &request.conversation_id,
+                recorder: None,
+                knowledge: None,
+                knowledge_sources: KnowledgeSources::default(),
+                run_state: PinnedRunState::default(),
+                guards: AgentGuards::default(),
+                subagent_trace: Mutex::new(None),
+            };
+            let error = run_subagent(
+                &context,
+                &root,
+                &explore_codebase_config(),
+                "Where is main defined?",
+                4_000,
+            )
+            .await
+            .expect_err("a cancelled outer run must abort the sub-agent");
+            assert!(error.contains("aborted during explore_codebase"), "{error}");
+
+            // The badge data is recorded on the failure path too.
+            let trace = context.take_subagent_trace().expect("trace recorded");
+            assert_eq!(trace.name, "explore_codebase");
+            assert_eq!(trace.iterations, 0);
+            assert_eq!(trace.status, "aborted");
+            assert!(events.captured().is_empty(), "no step may run after Stop");
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_report_is_truncated_to_its_configured_cap() {
+        let mut config = explore_codebase_config();
+        config.max_output_chars = 400;
+        let cap = subagent_summary_chars(&config, 8_000);
+        assert_eq!(cap, 400);
+
+        let mut report = String::from("Findings:\n");
+        report.push_str(&"middle detail that must not survive\n".repeat(120));
+        report.push_str("Open questions:\n- none\n");
+        let capped = truncate_head_tail(&report, cap);
+        assert!(capped.chars().count() <= cap, "{}", capped.chars().count());
+        assert!(capped.starts_with("Findings:"), "{capped}");
+        assert!(capped.trim_end().ends_with("- none"), "{capped}");
+        assert!(capped.contains("characters omitted"), "{capped}");
+
+        // A short remaining window shrinks the cap instead of overflowing it.
+        let tight = subagent_summary_chars(&config, 1_000);
+        assert_eq!(tight, 400);
+        let tiny = subagent_summary_chars(&config, 400);
+        assert!(tiny >= 200 && tiny <= 400, "{tiny}");
+    }
+
+    #[test]
+    fn verify_and_review_are_registered_and_approval_policy_matches_run_command() {
+        let tools = workspace_tools(true, false, false);
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"verify_changes"));
+        assert!(names.contains(&"review_diff"));
+
+        // The prompt-mode catalogue is built from the same schemas.
+        let prompt = system_prompt_for_mode("base", &tools, true, 16_384);
+        assert!(prompt.contains("verify_changes"), "{prompt}");
+        assert!(prompt.contains("review_diff"), "{prompt}");
+
+        // review_diff inspects only, so every policy auto-runs it.
+        assert_eq!(classify_risk("review_diff", None), Risk::ReadOnly);
+        for policy in [
+            ApprovalPolicy::Destructive,
+            ApprovalPolicy::All,
+            ApprovalPolicy::Auto,
+        ] {
+            assert!(
+                !approval_decision(
+                    Risk::ReadOnly,
+                    "review_diff",
+                    false,
+                    policy,
+                    false,
+                    &[],
+                    &json!({}),
+                    None,
+                )
+                .requires_approval,
+                "review_diff must not open an approval card"
+            );
+        }
+
+        // verify_changes runs a shell command, so it inherits run_command's
+        // tier, remembered rules and Full-auto shortcut.
+        assert_eq!(classify_risk("verify_changes", None), Risk::Destructive);
+        let root = temp_workspace("verify-approval");
+        let arguments = json!({ "command": "cargo check" });
+        let asked = approval_decision(
+            Risk::Destructive,
+            "verify_changes",
+            false,
+            ApprovalPolicy::Destructive,
+            false,
+            &[],
+            &arguments,
+            Some(&root),
+        );
+        assert!(asked.requires_approval);
+        assert_eq!(asked.rememberable.as_deref(), Some("cargo check"));
+
+        let remembered = approval_decision(
+            Risk::Destructive,
+            "verify_changes",
+            false,
+            ApprovalPolicy::Destructive,
+            false,
+            &["cargo check".to_string()],
+            &arguments,
+            Some(&root),
+        );
+        assert!(!remembered.requires_approval);
+
+        assert!(!approval_decision(
+            Risk::Destructive,
+            "verify_changes",
+            false,
+            ApprovalPolicy::Auto,
+            false,
+            &[],
+            &arguments,
+            Some(&root),
+        )
+        .requires_approval);
+
+        assert!(validate_tool_arguments("verify_changes", &json!({ "command": 7 }), None)
+            .expect("wrong type")
+            .contains("command"));
+        assert!(validate_tool_arguments("verify_changes", &json!({}), None).is_none());
+        assert!(validate_tool_arguments("review_diff", &json!({}), None).is_none());
+
+        let review_prompt = review_diff_prompt();
+        assert!(review_prompt.contains("APPROVED"));
+        assert!(review_prompt.contains("`relative/path:line`"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_a_workspace_check_command() {
+        let root = temp_workspace("detect-verify");
+        assert_eq!(detect_verify_command(&root), None);
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"build":"vite build"}}"#,
+        )
+        .expect("write package.json");
+        assert_eq!(detect_verify_command(&root).as_deref(), Some("npm run build"));
+        std::fs::remove_file(root.join("package.json")).expect("remove package.json");
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"x\"\n").expect("cargo");
+        assert_eq!(
+            detect_verify_command(&root).as_deref(),
+            Some("cargo check --message-format=short")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

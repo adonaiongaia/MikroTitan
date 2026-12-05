@@ -276,6 +276,7 @@ fn execute_headless_with_recorder(
             knowledge_sources: Default::default(),
             run_state: PinnedRunState::default(),
             guards: AgentGuards::default(),
+            subagent_trace: Mutex::new(None),
         };
         execute(&context).await
     })
@@ -1367,7 +1368,7 @@ fn explore_codebase_isolates_its_transcript_and_rejects_writes() {
         .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
         .collect::<Vec<_>>();
     assert!(outer_tools.contains(&"explore_codebase"));
-    assert!(requests[2].to_string().contains("Read-only sub-agent blocked `write_file`"));
+    assert!(requests[2].to_string().contains("blocked `write_file`"));
 
     for inner in &requests[1..4] {
         let system = inner["messages"][0]["content"]
@@ -1389,6 +1390,261 @@ fn explore_codebase_isolates_its_transcript_and_rejects_writes() {
         assert!(!inner_tools.contains(&"explore_codebase"));
         assert!(!inner.to_string().contains("Inspect the workspace and report what you find"));
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn verify_changes_runs_the_approved_command_and_blocks_other_shells() {
+    let root = workspace("verify-subagent");
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    std::fs::write(root.join("src/lib.rs"), "pub fn broken( {\n").expect("write source");
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| {
+        match engine_turns.fetch_add(1, Ordering::SeqCst) {
+            0 => sse_tool(
+                "verify_changes",
+                r#"{"command":"echo VERIFY_MARKER; exit 1","focus":"the parser"}"#,
+                "call_verify",
+            ),
+            1 => sse_tool(
+                "run_command",
+                r#"{"command":"echo VERIFY_MARKER; exit 1"}"#,
+                "call_cmd",
+            ),
+            2 => sse_tool(
+                "run_command",
+                r#"{"command":"rm -rf src"}"#,
+                "call_other",
+            ),
+            3 => sse_text(
+                "STATUS: FAIL\nFailures:\n- `src/lib.rs:1:15` — the function signature is unfinished.",
+            ),
+            _ => sse_text("Verification finished; one failure is reported."),
+        }
+    });
+
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let _approvals = approve_when_requested(events.clone(), control.clone());
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Destructive);
+    request.max_iterations = 6;
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    assert_eq!(
+        finish.final_content,
+        "Verification finished; one failure is reported."
+    );
+    // The sub-agent cannot mutate: the unapproved command is refused and the
+    // source file is untouched.
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/lib.rs")).expect("read source"),
+        "pub fn broken( {\n"
+    );
+    assert!(root.join("src").is_dir(), "rm -rf src must never run");
+    assert_eq!(journal.pending_count(), 0);
+
+    let captured = events.captured();
+    let approvals: Vec<&Value> = captured
+        .iter()
+        .filter(|event| event.name == "agent:approval_needed")
+        .map(|event| &event.payload)
+        .collect();
+    assert_eq!(approvals.len(), 1, "the verification run asks exactly once");
+    assert_eq!(approvals[0]["tool"], "verify_changes");
+    assert_eq!(
+        approvals[0]["arguments"].as_str().unwrap_or_default(),
+        "{\n  \"command\": \"echo VERIFY_MARKER; exit 1\"\n}",
+        "the card shows the command that will run"
+    );
+
+    let result = captured
+        .iter()
+        .find(|event| {
+            event.name == "agent:tool_result" && event.payload["tool"] == "verify_changes"
+        })
+        .expect("verify tool result");
+    assert_eq!(result.payload["ok"], true);
+    let output = result.payload["output"].as_str().unwrap_or_default();
+    assert!(output.contains("STATUS: FAIL"), "{output}");
+    assert!(output.contains("src/lib.rs:1:15"), "{output}");
+    assert_eq!(result.payload["subagent"]["name"], "verify_changes");
+    assert_eq!(result.payload["subagent"]["iterations"], 3);
+    assert_eq!(result.payload["subagent"]["status"], "completed");
+
+    let requests = engine.requests();
+    assert_eq!(requests.len(), 5, "outer, three inner turns, outer final");
+    let inner_system = requests[1]["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        inner_system.contains("build-and-test verification sub-agent"),
+        "{inner_system}"
+    );
+    assert!(inner_system.contains("echo VERIFY_MARKER"), "{inner_system}");
+    let inner_tools: Vec<&str> = requests[1]["tools"]
+        .as_array()
+        .expect("inner tools")
+        .iter()
+        .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+        .collect();
+    assert!(inner_tools.contains(&"run_command"));
+    assert!(inner_tools.contains(&"read_file"));
+    assert!(inner_tools.contains(&"search_files"));
+    assert!(!inner_tools.contains(&"write_file"));
+    assert!(!inner_tools.contains(&"edit_file"));
+
+    // The observation carries the real exit status and the command output.
+    let after_command = requests[2].to_string();
+    assert!(after_command.contains("exit_status: failure"), "{after_command}");
+    assert!(after_command.contains("VERIFY_MARKER"), "{after_command}");
+    // A different command is refused before it can execute.
+    assert!(
+        requests[3]
+            .to_string()
+            .contains("verify_changes sub-agent cannot run that command"),
+        "{}",
+        requests[3]
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn review_diff_injects_pinned_state_and_only_inspects_git() {
+    let root = workspace("review-subagent");
+    std::fs::create_dir_all(root.join("src")).expect("create src");
+    let source = "pub fn answer() -> u32 {\n    println!(\"debug\");\n    42\n}\n";
+    std::fs::write(root.join("src/lib.rs"), source).expect("write source");
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| {
+        match engine_turns.fetch_add(1, Ordering::SeqCst) {
+            0 => sse_tool(
+                "review_diff",
+                r#"{"goal":"Check the println! removal"}"#,
+                "call_review",
+            ),
+            1 => sse_tool(
+                "run_command",
+                r#"{"command":"git status --short"}"#,
+                "call_status",
+            ),
+            2 => sse_tool(
+                "run_command",
+                r#"{"command":"git checkout -- ."}"#,
+                "call_restore",
+            ),
+            3 => sse_text(
+                "Issues:\n- `src/lib.rs:2` — the leftover println! must be removed.",
+            ),
+            _ => sse_text("Review returned one actionable issue."),
+        }
+    });
+
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    // Even the strictest policy must not open an approval card for a review.
+    let mut request = request_with(&root, ApprovalPolicy::All);
+    request.max_iterations = 6;
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    assert_eq!(finish.final_content, "Review returned one actionable issue.");
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/lib.rs")).expect("read source"),
+        source,
+        "a restoring git command must never run"
+    );
+
+    let captured = events.captured();
+    assert!(
+        !captured
+            .iter()
+            .any(|event| event.name == "agent:approval_needed"),
+        "review_diff is read-only and must auto-run"
+    );
+
+    let result = captured
+        .iter()
+        .find(|event| {
+            event.name == "agent:tool_result" && event.payload["tool"] == "review_diff"
+        })
+        .expect("review tool result");
+    assert_eq!(result.payload["ok"], true);
+    let output = result.payload["output"].as_str().unwrap_or_default();
+    assert!(output.contains("Issues:"), "{output}");
+    assert!(output.contains("src/lib.rs:2"), "{output}");
+    assert_eq!(result.payload["subagent"]["name"], "review_diff");
+    assert_eq!(result.payload["subagent"]["iterations"], 3);
+    assert_eq!(result.payload["subagent"]["status"], "completed");
+
+    let requests = engine.requests();
+    assert_eq!(requests.len(), 5, "outer, three inner turns, outer final");
+    let first_inner = &requests[1];
+    let inner_system = first_inner["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        inner_system.contains("pre-completion review sub-agent"),
+        "{inner_system}"
+    );
+    let task = first_inner["messages"][1]["content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(task.contains("[PINNED WORKSPACE STATE]"), "{task}");
+    assert!(
+        task.contains("Inspect the workspace and report what you find."),
+        "the original objective must be injected: {task}"
+    );
+    assert!(
+        task.contains("Check the println! removal"),
+        "the review goal must be injected: {task}"
+    );
+    assert!(task.contains("Files changed"), "{task}");
+
+    let inner_tools: Vec<&str> = first_inner["tools"]
+        .as_array()
+        .expect("inner tools")
+        .iter()
+        .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+        .collect();
+    assert!(inner_tools.contains(&"run_command"));
+    assert!(inner_tools.contains(&"read_file"));
+    assert!(inner_tools.contains(&"search_files"));
+    assert!(!inner_tools.contains(&"write_file"));
+    assert!(!inner_tools.contains(&"edit_file"));
+    assert!(!inner_tools.contains(&"list_directory"));
+
+    // `git status` is admitted; a restoring command is refused instead of run.
+    assert!(requests[2].to_string().contains("git status --short"));
+    assert!(
+        requests[3]
+            .to_string()
+            .contains("review_diff sub-agent cannot run that command"),
+        "{}",
+        requests[3]
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
