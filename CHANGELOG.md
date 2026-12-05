@@ -4,6 +4,12 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [0.2.7] - 2026-12-05
+
+### Changed
+
+- **Voice settings save on click.** The three composer toggles — **Enable voice input in the composer**, **Auto-send transcripts** and **Strip non-speech annotations** — now persist immediately through the same optimistic save path as the gateway switches instead of waiting for **Save changes**, so switching tabs or closing the window cannot discard them. A failed write reverts the switch and shows the error, and all three are briefly disabled while one is saving so a second click cannot post a stale snapshot. The whisper model, language and activation controls still use **Save changes**.
+
 ## [0.2.6] - 2026-12-05
 
 ### Added
