@@ -43,6 +43,9 @@ function trace(overrides: Partial<AgentTrace> = {}): AgentTrace {
     ],
     workspace_root: "/home/chris/Desktop/LLM data/test project",
     changes: [],
+    stop_reason: null,
+    started_at: 1_700_000_000_000,
+    finished_at: 1_700_000_065_000,
     ...overrides,
   } as unknown as AgentTrace;
 }
@@ -60,6 +63,19 @@ describe("AgentTraceView workspace undo controls", () => {
     expect(html).toContain("Restore 1 pending file");
     expect(html).toContain("Keep my version");
     expect(html).toContain("Keep 1 pending file");
+  });
+
+  it("shows elapsed time and the guardrail that stopped the run", () => {
+    const html = render(
+      trace({
+        status: "budget_exceeded",
+        stop_reason: "the 30-minute time budget was reached",
+      }),
+    );
+
+    expect(html).toContain("Budget reached");
+    expect(html).toContain("the 30-minute time budget was reached");
+    expect(html).toContain("1:05");
   });
 
   it("hides both controls once the undo is applied", () => {

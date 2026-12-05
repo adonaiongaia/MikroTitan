@@ -810,6 +810,7 @@ export function useChat() {
                   live_text: "",
                   live_reasoning: "",
                   notice: null,
+                  stop_reason: event.payload.stop_reason ?? null,
                   undo_available: event.payload.changed_files > 0,
                   undo_files: [],
                   workspace_root:
@@ -1221,6 +1222,7 @@ export function useChat() {
         live_reasoning: "",
         notice: null,
         error: null,
+        stop_reason: null,
         undo_available: false,
         undone: false,
         undo_error: null,
@@ -1301,6 +1303,11 @@ export function useChat() {
           thinking: options.thinking,
           max_tokens: options.maxTokens,
           max_iterations: trace.max_iterations,
+          runtime_budget_secs: Math.max(
+            0,
+            Math.round(options.agent.runtimeBudgetMinutes * 60),
+          ),
+          token_budget: Math.max(0, Math.round(options.agent.tokenBudget)),
           approval_policy: options.agent.approvalPolicy,
           workspace_root: options.agent.workspaceRoot.trim(),
           planning_step: options.agent.planningStep,

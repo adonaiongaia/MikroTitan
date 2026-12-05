@@ -252,6 +252,8 @@ export function normalizeAgentTrace(value: unknown): AgentTrace | undefined {
     trace.status === "completed" ||
     trace.status === "verification_failed" ||
     trace.status === "max_iterations" ||
+    trace.status === "budget_exceeded" ||
+    trace.status === "no_progress" ||
     trace.status === "aborted" ||
     trace.status === "error"
       ? trace.status
@@ -307,6 +309,8 @@ export function normalizeAgentTrace(value: unknown): AgentTrace | undefined {
     live_reasoning: "",
     notice: null,
     error: typeof trace.error === "string" ? trace.error : null,
+    stop_reason:
+      typeof trace.stop_reason === "string" ? trace.stop_reason : null,
     // The startup availability query fills this in for traces whose on-disk
     // checkpoint still exists; live runs set it when agent:done arrives.
     undo_available: false,

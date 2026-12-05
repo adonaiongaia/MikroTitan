@@ -6,6 +6,8 @@ import type { AgentPreferences } from "../types";
 export const DEFAULT_AGENT_PREFERENCES: AgentPreferences = {
   enabled: false,
   maxIterations: 10,
+  runtimeBudgetMinutes: 30,
+  tokenBudget: 0,
   approvalPolicy: "destructive",
   workspaceRoot: "",
   planningStep: false,

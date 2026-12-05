@@ -66,6 +66,13 @@ const MAX_CLAIM_RETRIES: usize = 1;
 /// Identical calls allowed in one workspace state. The second is a warning;
 /// the third is blocked before execution.
 const MAX_IDENTICAL_CALLS: u32 = 2;
+/// Consecutive failed tool calls that end a run as stalled. A successful call
+/// resets the count, so ordinary edit → test → fix cycles never trip it.
+const MAX_CONSECUTIVE_TOOL_FAILURES: u32 = 3;
+/// Consecutive tool calls that neither change the workspace nor return an
+/// observation this run has not already seen. Fresh reads and mutations reset
+/// the count, so exploration and edit/test cycles keep running.
+const MAX_NO_PROGRESS_CALLS: u32 = 8;
 const MAX_VERIFY_ATTEMPTS: usize = 2;
 const VERIFY_TIMEOUT_SECS: u64 = 120;
 /// How long the engine may take to answer with response headers. Prompt
@@ -201,6 +208,14 @@ pub struct AgentRequest {
     pub max_tokens: Option<u32>,
     #[serde(default = "default_max_iterations")]
     pub max_iterations: u32,
+    /// Wall-clock budget in seconds. `0` disables it. Time spent waiting for
+    /// an approval card is excluded.
+    #[serde(default)]
+    pub runtime_budget_secs: u64,
+    /// Estimated cumulative token budget (prompt plus reply per turn). `0`
+    /// disables it.
+    #[serde(default)]
+    pub token_budget: u64,
     #[serde(default)]
     pub approval_policy: ApprovalPolicy,
     #[serde(default)]
@@ -646,6 +661,9 @@ pub struct AgentDoneEvent {
     pub status: String,
     pub iterations: u32,
     pub elapsed_ms: u64,
+    /// Why a guardrail stopped the run, when one did.
+    #[serde(default)]
+    pub stop_reason: Option<String>,
     pub final_content: String,
     /// Number of files whose pre-images are available for a per-run undo.
     pub changed_files: u32,
@@ -1721,6 +1739,8 @@ struct AgentFinish {
     status: &'static str,
     final_content: String,
     iterations: u32,
+    /// Set when a guardrail stopped the run, so the trace can name the reason.
+    stop_reason: Option<String>,
 }
 
 #[derive(Default)]
@@ -1925,6 +1945,160 @@ impl AgentGuards {
             .lock()
             .map(|paths| paths.contains(path))
             .unwrap_or(false)
+    }
+}
+
+/// Consecutive-call guard for unlimited runs. The duplicate breaker stops an
+/// identical call; this guard ends the whole run when nothing is moving.
+#[derive(Default)]
+struct RunawayGuard {
+    seen: HashSet<u64>,
+    failures: u32,
+    no_progress: u32,
+}
+
+impl RunawayGuard {
+    fn failed(&mut self) -> Option<String> {
+        self.failures = self.failures.saturating_add(1);
+        self.blocked()
+    }
+
+    fn blocked(&mut self) -> Option<String> {
+        self.no_progress = self.no_progress.saturating_add(1);
+        self.reason()
+    }
+
+    fn succeeded(
+        &mut self,
+        tool: &str,
+        arguments: &str,
+        output: &str,
+        mutated: bool,
+    ) -> Option<String> {
+        self.failures = 0;
+        let mut hasher = DefaultHasher::new();
+        tool.hash(&mut hasher);
+        arguments.hash(&mut hasher);
+        output.hash(&mut hasher);
+        let fresh = self.seen.insert(hasher.finish());
+        // Bound the memory a very long run can accumulate. Dropping the set
+        // only makes a later repeat look fresh, never the reverse.
+        if self.seen.len() > 4_096 {
+            self.seen.clear();
+        }
+        if mutated || fresh {
+            self.no_progress = 0;
+        } else {
+            self.no_progress = self.no_progress.saturating_add(1);
+        }
+        self.reason()
+    }
+
+    fn reason(&self) -> Option<String> {
+        if self.failures >= MAX_CONSECUTIVE_TOOL_FAILURES {
+            return Some(format!(
+                "{MAX_CONSECUTIVE_TOOL_FAILURES} consecutive tool calls failed"
+            ));
+        }
+        if self.no_progress >= MAX_NO_PROGRESS_CALLS {
+            return Some(format!(
+                "{MAX_NO_PROGRESS_CALLS} consecutive tool calls produced no new observation or workspace change"
+            ));
+        }
+        None
+    }
+}
+
+/// Tracks the wall-clock and estimated-token spend of one run.
+struct RunBudget {
+    started: Instant,
+    approval_wait: Duration,
+    tokens_used: usize,
+}
+
+impl RunBudget {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            approval_wait: Duration::ZERO,
+            tokens_used: 0,
+        }
+    }
+
+    fn add_approval_wait(&mut self, wait: Duration) {
+        self.approval_wait = self.approval_wait.saturating_add(wait);
+    }
+
+    fn add_completion(&mut self, messages: &[Value], tools: &[Value], completion: &Completion) {
+        // Every turn resends the whole prompt, so count it each time. The
+        // engine does not report usage on this streaming path; this estimate
+        // is what the token budget uses.
+        self.tokens_used = self
+            .tokens_used
+            .saturating_add(account_tokens(messages, tools))
+            .saturating_add(estimate_tokens(&completion.content))
+            .saturating_add(
+                completion
+                    .tool_calls
+                    .iter()
+                    .map(|call| estimate_tokens(&call.arguments))
+                    .sum::<usize>(),
+            );
+    }
+
+    fn stop_reason(&self, request: &AgentRequest) -> Option<String> {
+        budget_stop_reason(
+            request.runtime_budget_secs,
+            self.started.elapsed().saturating_sub(self.approval_wait),
+            request.token_budget,
+            self.tokens_used,
+        )
+    }
+}
+
+/// True when a configured wall-clock or token budget has been spent. Approval
+/// waiting time is removed by the caller before it calls this.
+fn budget_stop_reason(
+    runtime_budget_secs: u64,
+    active: Duration,
+    token_budget: u64,
+    tokens_used: usize,
+) -> Option<String> {
+    if runtime_budget_secs > 0 && active.as_secs() >= runtime_budget_secs {
+        let label = if runtime_budget_secs >= 60 && runtime_budget_secs % 60 == 0 {
+            format!("{}-minute", runtime_budget_secs / 60)
+        } else {
+            format!("{runtime_budget_secs}-second")
+        };
+        return Some(format!("the {label} time budget was reached"));
+    }
+    if token_budget > 0 && tokens_used as u64 >= token_budget {
+        return Some(format!(
+            "the estimated {token_budget}-token budget was reached ({tokens_used} tokens used)"
+        ));
+    }
+    None
+}
+
+fn budget_finish(reason: String, iterations: u32) -> AgentFinish {
+    AgentFinish {
+        status: "budget_exceeded",
+        final_content: format!(
+            "Stopped automatically: {reason}. Raise or disable the budget in Engine Settings → Agent configuration to continue."
+        ),
+        iterations,
+        stop_reason: Some(reason),
+    }
+}
+
+fn no_progress_finish(reason: String, iterations: u32) -> AgentFinish {
+    AgentFinish {
+        status: "no_progress",
+        final_content: format!(
+            "Stopped automatically: {reason}. The run ended before it could loop further. Review the trace, then retry with a narrower task or a different approach."
+        ),
+        iterations,
+        stop_reason: Some(reason),
     }
 }
 
@@ -2203,9 +2377,14 @@ async fn run_agent(
     }
 
     let outcome = execute(&context).await;
-    let (status, final_content, iterations) = match outcome {
-        Ok(finish) => (finish.status, finish.final_content, finish.iterations),
-        Err(AgentFailure::Aborted) => ("aborted", String::new(), 0),
+    let (status, final_content, iterations, stop_reason) = match outcome {
+        Ok(finish) => (
+            finish.status,
+            finish.final_content,
+            finish.iterations,
+            finish.stop_reason,
+        ),
+        Err(AgentFailure::Aborted) => ("aborted", String::new(), 0, None),
         Err(AgentFailure::Fatal(message)) => {
             let _ = app.emit(
                 "agent:error",
@@ -2215,7 +2394,7 @@ async fn run_agent(
                     message,
                 },
             );
-            ("error", String::new(), 0)
+            ("error", String::new(), 0, None)
         }
     };
 
@@ -2275,6 +2454,7 @@ async fn run_agent(
             status: status.to_string(),
             iterations,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            stop_reason,
             final_content,
             changed_files,
             changes,
@@ -2341,10 +2521,15 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
     let mut verification_failed = false;
     let mut plan_emitted = false;
     let mut iterations = 0u32;
+    let mut budget = RunBudget::new();
+    let mut runaway = RunawayGuard::default();
 
     while iterations < max_iterations {
         if context.control.is_cancelled() {
             return Err(AgentFailure::Aborted);
+        }
+        if let Some(reason) = budget.stop_reason(request) {
+            return Ok(budget_finish(reason, iterations));
         }
         iterations += 1;
 
@@ -2390,6 +2575,8 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             Err(CompleteFailure::Fatal(message)) => return Err(AgentFailure::Fatal(message)),
         };
 
+        budget.add_completion(&messages, &tools, &completion);
+
         let (plan, content) = split_plan(&completion.content);
         if !plan.is_empty() {
             // Keep the latest checklist so a later compaction can restate it.
@@ -2413,6 +2600,15 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
         } else {
             (content, completion.tool_calls, None)
         };
+
+        // A long completion can exhaust the budget after the loop-top check.
+        // Stop before running its tools; a plain final answer is still allowed
+        // to complete normally below.
+        if !calls.is_empty() {
+            if let Some(reason) = budget.stop_reason(request) {
+                return Ok(budget_finish(reason, iterations));
+            }
+        }
 
         if let Some(error) = parse_error {
             self_corrections += 1;
@@ -2495,6 +2691,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                             status: "verification_failed",
                             final_content: content,
                             iterations,
+                            stop_reason: None,
                         });
                     }
                     if verified_revision != Some(mutating_successes) {
@@ -2514,6 +2711,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                                 status: "completed",
                                 final_content: content,
                                 iterations,
+                                stop_reason: None,
                             });
                         }
                         verification_attempts += 1;
@@ -2536,6 +2734,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 status: "completed",
                 final_content: content,
                 iterations,
+                stop_reason: None,
             });
         }
 
@@ -2570,6 +2769,9 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
         for call in &calls {
             if context.control.is_cancelled() {
                 return Err(AgentFailure::Aborted);
+            }
+            if let Some(reason) = budget.stop_reason(request) {
+                return Ok(budget_finish(reason, iterations));
             }
             let step_id = format!("step_{}", uuid::Uuid::new_v4().simple());
             let parsed = parse_tool_arguments(&call.arguments);
@@ -2623,6 +2825,9 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                     },
                 );
                 messages.push(tool_message(&call.id, &tool_name, &output));
+                if let Some(reason) = runaway.failed() {
+                    return Ok(no_progress_finish(reason, iterations));
+                }
                 self_corrections += 1;
                 if self_corrections >= MAX_SELF_CORRECTIONS {
                     return Err(AgentFailure::Fatal(
@@ -2659,6 +2864,9 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 );
                 messages.push(tool_message(&call.id, &tool_name, &hint));
                 messages.push(json!({ "role": "user", "content": hint }));
+                if let Some(reason) = runaway.blocked() {
+                    return Ok(no_progress_finish(reason, iterations));
+                }
                 continue;
             }
             let duplicate_warning = duplicate == DuplicateVerdict::Warn;
@@ -2691,6 +2899,9 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                         },
                     );
                     messages.push(tool_message(&call.id, &tool_name, &hint));
+                    if let Some(reason) = runaway.blocked() {
+                        return Ok(no_progress_finish(reason, iterations));
+                    }
                     continue;
                 }
             }
@@ -2761,7 +2972,10 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                     preview.as_ref(),
                     workspace.as_deref(),
                 );
-                match await_approval(context, receiver).await {
+                let wait_started = Instant::now();
+                let resolution = await_approval(context, receiver).await;
+                budget.add_approval_wait(wait_started.elapsed());
+                match resolution {
                     Resolution::Aborted => return Err(AgentFailure::Aborted),
                     Resolution::Rejected(feedback) => {
                         let output = rejection_observation(&tool_name, &feedback);
@@ -2778,6 +2992,9 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                             },
                         );
                         messages.push(tool_message(&call.id, &tool_name, &output));
+                        if let Some(reason) = runaway.blocked() {
+                            return Ok(no_progress_finish(reason, iterations));
+                        }
                         continue;
                     }
                     Resolution::Approved => {}
@@ -2879,6 +3096,15 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 },
             );
             messages.push(tool_message(&call.id, &tool_name, &output));
+            let guard_reason = if ok {
+                let mutated = !matches!(risk, Risk::ReadOnly) && tool_name != "verify_changes";
+                runaway.succeeded(&tool_name, &canonical, &text, mutated)
+            } else {
+                runaway.failed()
+            };
+            if let Some(reason) = guard_reason {
+                return Ok(no_progress_finish(reason, iterations));
+            }
         }
 
         // The loop continues so the model can read the observations.
@@ -2909,6 +3135,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
         status: "max_iterations",
         final_content,
         iterations,
+        stop_reason: None,
     })
 }
 
@@ -8750,6 +8977,8 @@ mod tests {
             thinking: Some(false),
             max_tokens: Some(64),
             max_iterations: 4,
+            runtime_budget_secs: 0,
+            token_budget: 0,
             approval_policy: ApprovalPolicy::Auto,
             workspace_root: workspace.to_string_lossy().to_string(),
             planning_step: false,
@@ -8786,6 +9015,67 @@ mod tests {
 
         assert!(!prompt.contains("verify_changes"), "{prompt}");
         assert!(!prompt.contains("review_diff"), "{prompt}");
+    }
+
+    #[test]
+    fn runaway_guard_stops_after_three_consecutive_failures() {
+        let mut guard = RunawayGuard::default();
+        assert!(guard.failed().is_none());
+        assert!(guard.failed().is_none());
+        let reason = guard.failed().expect("third failure stops the run");
+        assert!(reason.contains("3 consecutive"), "{reason}");
+    }
+
+    #[test]
+    fn runaway_guard_resets_failures_after_a_success() {
+        let mut guard = RunawayGuard::default();
+        guard.failed();
+        guard.failed();
+        assert!(guard
+            .succeeded("read_file", "{}", "content", false)
+            .is_none());
+        assert_eq!(guard.failures, 0);
+        assert!(guard.failed().is_none());
+        assert!(guard.failed().is_none());
+    }
+
+    #[test]
+    fn runaway_guard_stops_after_eight_calls_without_progress() {
+        let mut guard = RunawayGuard::default();
+        // The first call is a new observation; the next one starts the streak.
+        assert!(guard.succeeded("read_file", "a", "same", false).is_none());
+        for _ in 0..(MAX_NO_PROGRESS_CALLS - 1) {
+            assert!(guard.succeeded("read_file", "a", "same", false).is_none());
+        }
+        let reason = guard
+            .succeeded("read_file", "a", "same", false)
+            .expect("the repeated observation stops the run");
+        assert!(reason.contains("no new observation"), "{reason}");
+    }
+
+    #[test]
+    fn runaway_guard_counts_fresh_observations_and_mutations_as_progress() {
+        let mut guard = RunawayGuard::default();
+        guard.succeeded("read_file", "a", "same", false);
+        guard.succeeded("read_file", "a", "same", false);
+        assert_eq!(guard.no_progress, 1);
+        assert!(guard.succeeded("read_file", "b", "new", false).is_none());
+        assert_eq!(guard.no_progress, 0);
+        guard.succeeded("read_file", "b", "new", false);
+        assert_eq!(guard.no_progress, 1);
+        assert!(guard.succeeded("edit_file", "c", "new", true).is_none());
+        assert_eq!(guard.no_progress, 0);
+    }
+
+    #[test]
+    fn budget_reason_names_the_configured_budget() {
+        assert!(budget_stop_reason(0, Duration::from_secs(9_999), 0, 9_999).is_none());
+        assert!(budget_stop_reason(1_800, Duration::from_secs(1_800), 0, 0)
+            .expect("time budget")
+            .contains("30-minute"));
+        assert!(budget_stop_reason(0, Duration::ZERO, 10_000, 10_000)
+            .expect("token budget")
+            .contains("10000-token"));
     }
 
     #[test]

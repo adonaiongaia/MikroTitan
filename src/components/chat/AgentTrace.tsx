@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Ban,
@@ -59,6 +59,10 @@ function statusLabel(trace: AgentTrace): string {
       return "Verification failed";
     case "max_iterations":
       return "Step limit reached";
+    case "budget_exceeded":
+      return "Budget reached";
+    case "no_progress":
+      return "Stopped: no progress";
     case "aborted":
       return "Stopped";
     case "error":
@@ -75,6 +79,36 @@ function statusLabel(trace: AgentTrace): string {
   return "Thinking…";
 }
 
+function formatElapsed(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return hours > 0
+    ? `${hours}:${pad(minutes)}:${pad(seconds)}`
+    : `${minutes}:${pad(seconds)}`;
+}
+
+/** Live wall-clock time for a running trace, frozen once it finishes. */
+function ElapsedLabel({ trace }: { trace: AgentTrace }) {
+  const running = trace.status === "running";
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+  // A terminal trace without a finish time was interrupted before one was
+  // recorded; show 0:00 rather than the time since it started.
+  const end = trace.finished_at ?? (running ? now : trace.started_at);
+  return (
+    <span title={running ? "Elapsed time" : "Total run time"}>
+      {formatElapsed(end - trace.started_at)}
+    </span>
+  );
+}
+
 function statusTone(trace: AgentTrace): string {
   if (trace.pending) return "bg-amber-400";
   switch (trace.status) {
@@ -87,6 +121,8 @@ function statusTone(trace: AgentTrace): string {
     case "aborted":
       return "bg-slate-500";
     case "max_iterations":
+    case "budget_exceeded":
+    case "no_progress":
       return "bg-amber-400";
     default:
       return "bg-acid-400 animate-pulse-soft";
@@ -757,11 +793,22 @@ export function AgentTraceView({ trace, streaming, actions }: AgentTraceProps) {
         </span>
         <span className={cn("h-1.5 w-1.5 rounded-full", statusTone(trace))} />
         <span className="text-[10px] text-slate-300">{statusLabel(trace)}</span>
-        <span className="ml-auto font-mono text-[9px] text-slate-600">
-          {trace.iterations}/
-          {trace.max_iterations === 0 ? "∞" : trace.max_iterations} steps
+        <span className="ml-auto flex items-center gap-1.5 font-mono text-[9px] text-slate-600">
+          <ElapsedLabel trace={trace} />
+          <span aria-hidden>·</span>
+          <span>
+            {trace.iterations}/
+            {trace.max_iterations === 0 ? "∞" : trace.max_iterations} steps
+          </span>
         </span>
       </div>
+
+      {trace.stop_reason ? (
+        <p className="flex items-start gap-1.5 border-b border-amber-400/15 bg-amber-400/5 px-3 py-1.5 text-[9.5px] leading-4 text-amber-200/80">
+          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+          {trace.stop_reason}
+        </p>
+      ) : null}
 
       {trace.plan.length ? (
         <div className="border-b border-white/5 px-3 py-2">

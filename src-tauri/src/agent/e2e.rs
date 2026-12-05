@@ -207,6 +207,8 @@ fn request_with(workspace: &Path, policy: ApprovalPolicy) -> AgentRequest {
         thinking: Some(false),
         max_tokens: Some(256),
         max_iterations: 6,
+        runtime_budget_secs: 0,
+        token_budget: 0,
         approval_policy: policy,
         workspace_root: workspace.to_string_lossy().to_string(),
         planning_step: false,
@@ -1281,6 +1283,70 @@ fn sensitive_files_prompt_and_their_output_is_redacted() {
             .any(|request| request.to_string().contains("sk-testsecret1234567890")),
         "the secret must not reach the model"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn token_budget_stops_the_run_before_its_first_tool() {
+    let root = workspace("token-budget");
+    let engine = FakeEngine::start(|_request| {
+        sse_tool(
+            "write_file",
+            r#"{"path":"created.txt","content":"should not exist"}"#,
+            "call_write",
+        )
+    });
+    let control = Arc::new(RunControl::default());
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.token_budget = 1;
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        4_096,
+        control,
+        AgentEvents::capture(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "budget_exceeded");
+    assert!(finish
+        .stop_reason
+        .expect("a stop reason")
+        .contains("token budget"));
+    assert!(!root.join("created.txt").exists(), "no tool may run");
+    assert_eq!(engine.requests().len(), 1, "the budget stops the next turn");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repeated_identical_failed_reads_stop_as_no_progress() {
+    let root = workspace("no-progress");
+    let engine = FakeEngine::start(|_request| {
+        sse_tool("read_file", r#"{"path":"missing.txt"}"#, "call_read")
+    });
+    let control = Arc::new(RunControl::default());
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 50;
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        4_096,
+        control,
+        AgentEvents::capture(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "no_progress");
+    assert!(finish
+        .stop_reason
+        .expect("a stop reason")
+        .contains("no new observation"));
     let _ = std::fs::remove_dir_all(&root);
 }
 

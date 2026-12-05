@@ -1626,6 +1626,10 @@ function JanasEngineSection({
   );
 }
 
+function budgetValue(input: string, max: number): number {
+  return Math.max(0, Math.min(max, Math.round(Number(input) || 0)));
+}
+
 function AgentConfiguration({
   preferences,
   onUpdate,
@@ -1755,6 +1759,58 @@ function AgentConfiguration({
             label="No iteration limit (∞)"
             description="Let long tasks run until they finish. You can still stop a run at any time."
           />
+
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block space-y-1">
+              <span className="block text-[10px] text-slate-500">
+                Time budget (minutes)
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={1_440}
+                step={5}
+                value={preferences.runtimeBudgetMinutes}
+                onChange={(event) =>
+                  onUpdate(
+                    "runtimeBudgetMinutes",
+                    budgetValue(event.target.value, 1_440),
+                  )
+                }
+                className="field !py-1.5 font-mono text-[11px]"
+              />
+              <span className="block text-[9px] leading-4 text-slate-600">
+                0 = no limit. Time spent waiting for your approval is not
+                counted.
+              </span>
+            </label>
+            <label className="block space-y-1">
+              <span className="block text-[10px] text-slate-500">
+                Token budget (estimated)
+              </span>
+              <input
+                type="number"
+                min={0}
+                max={10_000_000}
+                step={10_000}
+                value={preferences.tokenBudget}
+                onChange={(event) =>
+                  onUpdate(
+                    "tokenBudget",
+                    budgetValue(event.target.value, 10_000_000),
+                  )
+                }
+                className="field !py-1.5 font-mono text-[11px]"
+              />
+              <span className="block text-[9px] leading-4 text-slate-600">
+                0 = no limit. Prompt plus reply tokens, estimated per turn.
+              </span>
+            </label>
+          </div>
+          <p className="text-[9px] leading-4 text-amber-300/70">
+            Also stops automatically after 3 consecutive tool failures or 8
+            calls without new progress.
+          </p>
 
           <label className="block space-y-1">
             <span className="block text-[10px] text-slate-500">Approval policy</span>

@@ -1281,6 +1281,8 @@ export type AgentRunStatus =
   | "completed"
   | "verification_failed"
   | "max_iterations"
+  | "budget_exceeded"
+  | "no_progress"
   | "aborted"
   | "error";
 
@@ -1378,6 +1380,8 @@ export interface AgentTrace {
   live_reasoning: string;
   notice: string | null;
   error: string | null;
+  /** Why a budget or no-progress guardrail ended the run. */
+  stop_reason: string | null;
   /** True while this app session still has the run's pre-images. */
   undo_available: boolean;
   /** True once this run's file changes have been reverted. */
@@ -1399,6 +1403,10 @@ export interface AgentPreferences {
   enabled: boolean;
   /** Hard stop for the agent loop. `0` means unlimited (∞). */
   maxIterations: number;
+  /** Wall-clock guard for a run, in minutes. `0` disables it. */
+  runtimeBudgetMinutes: number;
+  /** Estimated cumulative token guard. `0` disables it. */
+  tokenBudget: number;
   approvalPolicy: AgentApprovalPolicy;
   workspaceRoot: string;
   planningStep: boolean;
@@ -1422,6 +1430,8 @@ export interface AgentRunRequest {
   thinking: boolean | null;
   max_tokens: number | null;
   max_iterations: number;
+  runtime_budget_secs: number;
+  token_budget: number;
   approval_policy: AgentApprovalPolicy;
   workspace_root: string;
   planning_step: boolean;
@@ -1558,6 +1568,8 @@ export interface AgentDoneEvent {
   status: AgentRunStatus;
   iterations: number;
   elapsed_ms: number;
+  /** Present when a guardrail stopped the run. */
+  stop_reason?: string | null;
   final_content: string;
   changed_files: number;
   /** Present for runs without a workspace checkpoint. */
