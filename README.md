@@ -46,12 +46,12 @@ See [CHANGELOG.md](CHANGELOG.md) for the release history.
 
 ## Quickstart (AppImage)
 
-1. **Launch it.** `chmod +x "MikroTitan_0.2.6_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
+1. **Launch it.** `chmod +x "MikroTitan_0.2.7_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
 2. **Let first-run setup finish.** The window opens immediately while the backend detects the CPU/GPU and downloads `llama-server` plus the current Janas release's `janas-server`, `janas-chat`, `gguf2jns` and `janas-mcp` into its managed `bin` folder. Progress, installed versions and warnings are in **Settings → Automatic engine setup**; **Retry setup** runs it again. **Settings → GPU doctor** checks the resulting GPU path and tells you which piece to repair. The first run needs network access for both engines; later launches reuse the managed tools.
 3. **Get a model.** Open **Models**, search Hugging Face, pick a quantization and download it. The file lands in your models folder and appears in **Library**. If it is already in LM Studio or Ollama, use **Library → Import models** instead; the dialog links it into the same folder and leaves the original in place.
 4. **Load it.** Press **Use** in **Library**, or pick the file in the model selector at the top of the chat. A `.gguf` loads with llama.cpp; a `.jns` loads with Janas. To run a GGUF on Janas, compile it first in the **Compiler**. The Janas / llama.cpp switch and runtime flags live in **Engine Settings** on the right.
 5. **Wait for Ready, then chat.** The bottom-left status card and the header pill show **Ready** once the engine is up. **Agent** enables agent mode, and **Tools** opens the per-chat MCP scope.
-6. **Optional: set up voice input.** In **Settings → Voice**, install the managed `whisper-cli`, download a speech model, enable the composer microphone, and save the change. The mic button then records the system-default input; `Ctrl + Space` toggles dictation from the chat view.
+6. **Optional: set up voice input.** In **Settings → Voice**, install the managed `whisper-cli`, download a speech model, and turn on **Enable voice input in the composer** (the voice toggles save the moment you click them). The mic button then records the system-default input; `Ctrl + Space` toggles dictation from the chat view.
 7. **Optional: update.** **Settings → Updates** shows the latest published release. **Download & install** writes the versioned release AppImage beside the running one and **Restart now** launches it; the previous copy is kept as a managed hidden `.bak`. **Recovery and shortcuts** can revert to it, remove redundant backups, and repair shortcuts that still point at an older filename.
 
 ## Core features

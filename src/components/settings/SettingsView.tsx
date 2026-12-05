@@ -356,7 +356,12 @@ export function SettingsView({ engine }: SettingsViewProps) {
           <ThemePicker theme={theme} onChange={setTheme} />
         </Section>
 
-        <VoiceSettings form={form} update={update} onError={setError} />
+        <VoiceSettings
+          form={form}
+          update={update}
+          save={save}
+          onError={setError}
+        />
 
         <GatewayPanel
           form={form}

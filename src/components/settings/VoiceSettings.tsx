@@ -25,8 +25,15 @@ import { Toggle } from "../ui/Toggle";
 interface VoiceSettingsProps {
   form: AppSettings;
   update: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void;
+  save: (next: AppSettings) => Promise<AppSettings>;
   onError: (message: string | null) => void;
 }
+
+/** The three composer toggles that persist on click. */
+type VoiceToggleKey =
+  | "voice_input_enabled"
+  | "voice_auto_send"
+  | "voice_strip_non_speech";
 
 const LANGUAGES: Array<[string, string]> = [
   ["auto", "Auto-detect"],
@@ -61,11 +68,21 @@ const LANGUAGES: Array<[string, string]> = [
   ["el", "Greek"],
 ];
 
-export function VoiceSettings({ form, update, onError }: VoiceSettingsProps) {
+export function VoiceSettings({
+  form,
+  update,
+  save,
+  onError,
+}: VoiceSettingsProps) {
   const [status, setStatus] = useState<WhisperStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [progress, setProgress] = useState<WhisperProgress | null>(null);
   const [busy, setBusy] = useState<"install" | string | null>(null);
+  const [voiceSaving, setVoiceSaving] = useState(false);
+  // The state flag drives the disabled styling, but the gate itself is a ref:
+  // two change events dispatched before React re-renders would both read the
+  // stale state and post the same pre-toggle snapshot.
+  const voiceSavingRef = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [micTested, setMicTested] = useState(false);
   const recorder = useVoiceRecorder();
@@ -145,6 +162,30 @@ export function VoiceSettings({ form, update, onError }: VoiceSettingsProps) {
       await api.cancelWhisperDownload();
     } catch (err) {
       onError(errorMessage(err));
+    }
+  };
+
+  /** Persisted on click like the gateway switches, so a tab switch or a
+   * closed window can never discard the voice settings. One shared guard
+   * serializes the whole-form writes, so a fast second click cannot save a
+   * snapshot that still carries the previous toggle's old value. */
+  const setVoiceToggle = async (key: VoiceToggleKey, enabled: boolean) => {
+    if (voiceSavingRef.current) return;
+    const previous = form[key];
+    voiceSavingRef.current = true;
+    setVoiceSaving(true);
+    onError(null);
+    update(key, enabled);
+    try {
+      const next: AppSettings = { ...form };
+      next[key] = enabled;
+      await save(next);
+    } catch (err) {
+      update(key, previous);
+      onError(errorMessage(err));
+    } finally {
+      voiceSavingRef.current = false;
+      setVoiceSaving(false);
     }
   };
 
@@ -446,21 +487,26 @@ export function VoiceSettings({ form, update, onError }: VoiceSettingsProps) {
       <div className="mt-4 space-y-3 border-t border-white/5 pt-4">
         <Toggle
           checked={form.voice_input_enabled}
-          onChange={(value) => update("voice_input_enabled", value)}
+          onChange={(value) => void setVoiceToggle("voice_input_enabled", value)}
+          disabled={voiceSaving}
           label="Enable voice input in the composer"
-          description="Shows the mic button next to Send. Nothing is downloaded until you install whisper-cli or click a model above."
+          description="Shows the mic button next to Send and saves immediately. Nothing is downloaded until you install whisper-cli or click a model above."
         />
         <Toggle
           checked={form.voice_auto_send}
-          onChange={(value) => update("voice_auto_send", value)}
+          onChange={(value) => void setVoiceToggle("voice_auto_send", value)}
+          disabled={voiceSaving}
           label="Auto-send transcripts"
-          description="On: a finished recording is sent as the next message. Off: it is inserted into this chat's draft so you can edit it first."
+          description="On: a finished recording is sent as the next message. Off: it is inserted into this chat's draft so you can edit it first. Saves immediately."
         />
         <Toggle
           checked={form.voice_strip_non_speech}
-          onChange={(value) => update("voice_strip_non_speech", value)}
+          onChange={(value) =>
+            void setVoiceToggle("voice_strip_non_speech", value)
+          }
+          disabled={voiceSaving}
           label="Strip non-speech annotations"
-          description="Removes Whisper tokens such as [BLANK_AUDIO], (music) and [silence] from the draft."
+          description="Removes Whisper tokens such as [BLANK_AUDIO], (music) and [silence] from the draft. Saves immediately."
         />
       </div>
 
