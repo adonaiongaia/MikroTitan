@@ -11,6 +11,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 
+import { persistSettings } from "../../hooks/useSettings";
 import { api, Events } from "../../lib/api";
 import { cn } from "../../lib/cn";
 import { errorMessage } from "../../lib/format";
@@ -148,7 +149,9 @@ export function SetupPanel() {
     const optimistic = { ...settings, llama_update_channel: next };
     setSettings(optimistic);
     try {
-      setSettings(normalizeSettings(await api.saveSettings(optimistic)));
+      setSettings(
+        normalizeSettings(await persistSettings({ llama_update_channel: next })),
+      );
     } catch (err) {
       setSettings(previous);
       setError(errorMessage(err));

@@ -58,41 +58,101 @@ export function useEngineSelection(): EngineSelection {
   return useSyncExternalStore(subscribeSelection, () => selection);
 }
 
+/**
+ * One settings document, one write path.
+ *
+ * Every panel used to post its own whole-form snapshot, so two saves in flight
+ * could land out of order and put back a value the other panel had just
+ * written (a gateway switch reverting a voice toggle, for example). Writes are
+ * now serialized through this queue, and each one merges a patch onto the
+ * newest known payload: a save can only change the fields it names. All
+ * mounted views read the same snapshot, so no consumer keeps a private copy
+ * that can go stale.
+ */
+let latest: AppSettings | null = null;
+const settingsListeners = new Set<() => void>();
+let pending: Promise<void> = Promise.resolve();
+
+function publishSettings(next: AppSettings) {
+  latest = next;
+  publishSelection(next);
+  for (const listener of [...settingsListeners]) listener();
+}
+
+function subscribeSettings(listener: () => void) {
+  settingsListeners.add(listener);
+  return () => {
+    settingsListeners.delete(listener);
+  };
+}
+
+/** Run one settings read or write after every earlier one has settled. */
+function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+  const run = pending.then(operation);
+  // A failed operation must not poison the queue for the next one.
+  pending = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+/** The single write path. `patch` merges onto the freshest known settings. */
+export function persistSettings(
+  patch: Partial<AppSettings>,
+): Promise<AppSettings> {
+  return enqueue(async () => {
+    const base = latest ?? normalizeSettings(await api.getSettings());
+    const saved = normalizeSettings(
+      await api.saveSettings({ ...base, ...patch }),
+    );
+    publishSettings(saved);
+    return saved;
+  });
+}
+
+/**
+ * Adopt a settings document another command already persisted (for example
+ * `choose_llama_model`), so every mounted view sees the change.
+ */
+export function adoptSettings(next: AppSettings): AppSettings {
+  const saved = normalizeSettings(next);
+  publishSettings(saved);
+  return saved;
+}
+
 export function useSettings() {
-  const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [loading, setLoading] = useState(true);
+  const settings = useSyncExternalStore(subscribeSettings, () => latest);
+  const [loading, setLoading] = useState(latest === null);
   const [error, setError] = useState<string | null>(null);
 
-  const apply = useCallback((next: AppSettings | null) => {
-    setSettings(next);
-    if (next) publishSelection(next);
-  }, []);
-
   const refresh = useCallback(async () => {
-    setLoading(true);
+    // Only a cold start needs the loading screen; a view that mounts later
+    // re-reads through the queue without blanking the shared snapshot.
+    setLoading(latest === null);
     try {
-      apply(normalizeSettings(await api.getSettings()));
+      await enqueue(async () => {
+        publishSettings(normalizeSettings(await api.getSettings()));
+      });
       setError(null);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setLoading(false);
     }
-  }, [apply]);
+  }, []);
 
+  // Each mount refreshes, as every view did with its own copy before the
+  // snapshot was shared; the queue keeps that read behind any pending write.
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  const save = useCallback(
-    async (next: AppSettings) => {
-      const saved = normalizeSettings(await api.saveSettings(next));
-      apply(saved);
-      setError(null);
-      return saved;
-    },
-    [apply],
-  );
+  const save = useCallback(async (patch: Partial<AppSettings>) => {
+    const saved = await persistSettings(patch);
+    setError(null);
+    return saved;
+  }, []);
 
-  return { settings, loading, error, save, refresh, setSettings: apply };
+  return { settings, loading, error, save, refresh, adoptSettings };
 }

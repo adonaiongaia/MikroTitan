@@ -20,6 +20,7 @@ import { useChat } from "./hooks/useChat";
 import { useConverter } from "./hooks/useConverter";
 import { useDownloads } from "./hooks/useDownloads";
 import { useEngine } from "./hooks/useEngine";
+import { persistSettings } from "./hooks/useSettings";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { api, Events } from "./lib/api";
 import { engineLabel } from "./lib/engine-controller";
@@ -224,8 +225,7 @@ export default function App() {
       if (isGguf) {
         await api.chooseLlamaModel(path);
       } else {
-        const current = await api.getSettings();
-        await api.saveSettings({ ...current, model_path: path });
+        await persistSettings({ model_path: path });
       }
       if (engine.snapshot.pid !== null) await engine.stop();
       await engine.switchTo(isGguf ? "llama" : "janas");

@@ -25,7 +25,7 @@ import { Toggle } from "../ui/Toggle";
 interface VoiceSettingsProps {
   form: AppSettings;
   update: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void;
-  save: (next: AppSettings) => Promise<AppSettings>;
+  save: (patch: Partial<AppSettings>) => Promise<AppSettings>;
   onError: (message: string | null) => void;
 }
 
@@ -177,9 +177,11 @@ export function VoiceSettings({
     onError(null);
     update(key, enabled);
     try {
-      const next: AppSettings = { ...form };
-      next[key] = enabled;
-      await save(next);
+      // A patch, not the whole form: a save from another panel must not
+      // overwrite a field this click did not touch.
+      const patch: Partial<AppSettings> = {};
+      patch[key] = enabled;
+      await save(patch);
     } catch (err) {
       update(key, previous);
       onError(errorMessage(err));

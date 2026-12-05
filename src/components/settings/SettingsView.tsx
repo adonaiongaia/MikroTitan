@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import {
@@ -64,6 +64,8 @@ export function SettingsView({ engine }: SettingsViewProps) {
   const { settings, loading, save } = useSettings();
   const { theme, setTheme } = useTheme();
   const [form, setForm] = useState<AppSettings | null>(null);
+  /** The snapshot the form was last synced from, to tell edits from saves. */
+  const syncedRef = useRef<AppSettings | null>(null);
   const [models, setModels] = useState<LocalModel[]>([]);
   const [probe, setProbe] = useState<BinaryProbe | null>(null);
   const [probing, setProbing] = useState(false);
@@ -79,8 +81,21 @@ export function SettingsView({ engine }: SettingsViewProps) {
     useState<BinaryProgress | null>(null);
   const [updateRecoveryRevision, setUpdateRecoveryRevision] = useState(0);
 
+  // Writes from other panels change the shared snapshot. Adopt those fields
+  // without discarding edits this form has not saved yet.
   useEffect(() => {
-    setForm(settings);
+    if (!settings) return;
+    const baseline = syncedRef.current;
+    setForm((previous) => {
+      if (!previous || !baseline) return settings;
+      const merged: AppSettings = { ...settings };
+      for (const key of Object.keys(previous) as Array<keyof AppSettings>) {
+        if (previous[key] === baseline[key]) continue;
+        Object.assign(merged, { [key]: previous[key] });
+      }
+      return merged;
+    });
+    syncedRef.current = settings;
   }, [settings]);
 
   useEffect(() => {

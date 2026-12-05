@@ -26,7 +26,7 @@ import { Toggle } from "../ui/Toggle";
 interface GatewayPanelProps {
   form: AppSettings;
   update: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void;
-  save: (next: AppSettings) => Promise<AppSettings>;
+  save: (patch: Partial<AppSettings>) => Promise<AppSettings>;
   onError: (message: string | null) => void;
 }
 
@@ -109,7 +109,7 @@ export function GatewayPanel({
     onError(null);
     try {
       update("gateway_enabled", enabled);
-      await save({ ...form, gateway_enabled: enabled });
+      await save({ gateway_enabled: enabled });
       setStatus(enabled ? await api.startGateway() : await api.stopGateway());
     } catch (err) {
       onError(errorMessage(err));
@@ -123,7 +123,7 @@ export function GatewayPanel({
     onError(null);
     try {
       update("gateway_expose_lan", exposed);
-      await save({ ...form, gateway_expose_lan: exposed });
+      await save({ gateway_expose_lan: exposed });
       if (form.gateway_enabled) {
         await api.stopGateway();
         setStatus(await api.startGateway());

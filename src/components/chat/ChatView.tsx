@@ -128,7 +128,7 @@ export function ChatView({
   onOpenKnowledge,
   onOpenSettings,
 }: ChatViewProps) {
-  const { settings, save, setSettings } = useSettings();
+  const { settings, save, adoptSettings } = useSettings();
   const [whisperStatus, setWhisperStatus] = useState<WhisperStatus | null>(null);
   const refreshWhisper = useCallback(async () => {
     try {
@@ -521,7 +521,7 @@ export function ChatView({
       setSwitchingModel(true);
       setModelError(null);
       try {
-        await save({ ...settings, model_path: path });
+        await save({ model_path: path });
         await loadModels();
         if (engine.snapshot.pid !== null) await engine.stop();
         await engine.switchTo("janas");
@@ -543,7 +543,7 @@ export function ChatView({
         // Same rule as Library → Use: a saved bundle comes along, and a model
         // without one drops the previous projector and draft instead of
         // launching llama.cpp with another model's companions.
-        setSettings(await api.chooseLlamaModel(path));
+        adoptSettings(await api.chooseLlamaModel(path));
         await loadModels();
         if (engine.snapshot.pid !== null) await engine.stop();
         await engine.switchTo("llama");
@@ -553,7 +553,7 @@ export function ChatView({
         setSwitchingModel(false);
       }
     },
-    [engine, loadModels, save, settings],
+    [adoptSettings, engine, loadModels, settings],
   );
 
   const chooseAnyModel = useCallback(
@@ -733,7 +733,7 @@ export function ChatView({
   const applyEngineSettings = useCallback(
     async (patch: Partial<AppSettings>) => {
       if (!settings) return;
-      await save({ ...settings, ...patch });
+      await save(patch);
     },
     [save, settings],
   );
@@ -761,7 +761,7 @@ export function ChatView({
         visionGuard.draft.bound_path ?? null,
         settings?.llama_draft_max ?? 8,
       );
-      await save(next);
+      adoptSettings(next);
       setVisionGuard(null);
       if (engine.snapshot.pid !== null) await engine.stop();
       await engine.switchTo("llama");
@@ -770,7 +770,7 @@ export function ChatView({
     } finally {
       setVisionBusy(false);
     }
-  }, [chat, engine, save, settings, visionGuard]);
+  }, [adoptSettings, chat, engine, settings, visionGuard]);
 
   const downloadVisionProjector = useCallback(() => {
     const repo = visionGuard?.repo;
@@ -789,7 +789,7 @@ export function ChatView({
     async (runtime: Partial<AppSettings>) => {
       if (!settings) return;
       try {
-        await save({ ...settings, ...runtime });
+        await save(runtime);
         setPreferences((previous) => ({
           ...DEFAULT_ENGINE_PREFERENCES,
           internet: previous.internet,
@@ -1121,7 +1121,7 @@ export function ChatView({
     async (value: boolean) => {
       if (!settings) return;
       try {
-        await save({ ...settings, voice_auto_send: value });
+        await save({ voice_auto_send: value });
       } catch (err) {
         chat.setError(errorMessage(err));
       }
