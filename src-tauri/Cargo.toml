@@ -1,6 +1,6 @@
 [package]
 name = "janas-studio"
-version = "0.2.6"
+version = "0.2.7"
 default-run = "janas-studio"
 description = "A dual-inference local AI desktop studio for Janas-LLM and llama.cpp"
 authors = ["MikroTitan contributors"]

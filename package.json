@@ -1,7 +1,7 @@
 {
   "name": "janas-studio",
   "private": true,
-  "version": "0.2.6",
+  "version": "0.2.7",
   "type": "module",
   "description": "A dual-inference local AI desktop studio for Janas-LLM and llama.cpp",
   "license": "GPL-3.0-only",
