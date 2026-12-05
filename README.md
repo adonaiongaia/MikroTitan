@@ -4,7 +4,7 @@
 
 **A dual-inference local AI desktop studio.** Run **Janas-LLM** models with SSD streaming so models larger than RAM stay usable, or run **GGUF** models with **llama.cpp** — on your own hardware, with no account and no telemetry.
 
-MikroTitan is a local AI studio with **agent mode**, a local document vault, **local voice input**, branching chat history, per-chat workspaces, system prompts and MCP tool scopes, crash-safe session storage, and three themes. It is built with **Tauri 2.12.6**, **Rust**, **React 18**, **TypeScript**, and **Tailwind CSS**, manages the `janas-server` and `llama-server` processes, proxies their OpenAI-compatible SSE streams into the webview, browses GGUF repositories on Hugging Face, and drives `janas-convert` / upstream `gguf2jns` with a live console.
+MikroTitan is a local AI studio with **agent mode**, **live artifacts**, a side-by-side **benchmark**, a local OpenAI-compatible **API gateway**, a local document vault, **local voice input**, branching chat history, per-chat workspaces, system prompts and MCP tool scopes, crash-safe session storage, and three themes. It is built with **Tauri 2.12.6**, **Rust**, **React 18**, **TypeScript**, and **Tailwind CSS**, manages the `janas-server` and `llama-server` processes, proxies their OpenAI-compatible SSE streams into the webview, browses GGUF repositories on Hugging Face, and drives `janas-convert` / upstream `gguf2jns` with a live console.
 
 > **Independent, unofficial project.** MikroTitan is a community project. It is not affiliated with, sponsored by, or endorsed by the Janas project or by llama.cpp. The official Janas project lives at <https://github.com/prabanta-dev/janas>.
 
@@ -14,6 +14,11 @@ MikroTitan is a local AI studio with **agent mode**, a local document vault, **l
 
 - **Dual engines.** `janas-server` streams `.jns` models from SSD, so a model larger than RAM can still run; `llama-server` runs `.gguf` models on CPU or GPU. One switch selects the engine, and the supervisor guarantees only one runs at a time.
 - **Agent mode** — a Think → Act → Observe loop with workspace tools, an optional unlimited (∞) iteration mode, three context-isolated sub-agents for exploration, verification and diff review, a live trace, risk-aware approvals (including per-workspace remembered commands), planning, auto-compaction, verification and per-file undo. An optional bubblewrap sandbox isolates the built-in shell from the rest of the home folder, and in strict mode from the network.
+- **Live artifacts** — a reply that contains HTML, SVG, Mermaid, Markdown, JSON or CSV opens in a resizable preview pane with Preview, Code and Diff tabs, revision history across turns, and save-to-workspace or download. Generated HTML runs in a sandboxed frame with no network access unless you allow it for that preview.
+- **Side-by-side benchmark** — the **Bench** view runs two to four local models or engine configurations through one workload on this machine and reports time to first token, prefill and decode tokens per second, peak RSS, SSD reads and read IOPS, with saved suites you can compare after a driver or quantization change.
+- **Local API Gateway** — an OpenAI-compatible endpoint on `http://127.0.0.1:11435/v1` for Cline, Continue.dev, Cursor, Open WebUI or a script. It follows whichever engine is running, can auto-switch to the model a request names, and can inject Memory Bank facts and Document Vault chunks.
+- **Hardware fit estimates** — every download and library row says whether the file **Fits VRAM**, needs a **RAM + GPU Split**, must **SSD Stream (.jns)**, or exceeds RAM on a drive too slow to stream, and **Auto-Tune** applies the matching context size and Flash Attention.
+- **Keyboard shortcuts** — every binding in one cheat sheet (`Ctrl + /`, or `?` outside a text field), with `Ctrl + K` chat search, `Ctrl + Enter` send and `Ctrl + Space` dictation.
 - **GPU doctor** — one check for the GPU, driver, installed llama.cpp backend, CUDA runtime, offload, VRAM headroom and last launch fallback, with a concrete fix for every warning.
 - **Model import** — find GGUF files already downloaded by LM Studio or Ollama, group split shards and their projectors, and hardlink or copy them into the models folder without overwriting anything.
 - **Local document vault** — persistent collections of notes, code, data and PDFs, searched on-device with hybrid BM25 + hashed TF-IDF retrieval, a per-chat Docs scope, and clickable `[D#]` citations in both chat and agent replies.
@@ -38,11 +43,25 @@ See [CHANGELOG.md](CHANGELOG.md) for the release history.
 
 ![Agent run trace with plan, tool calls, context compaction, and changed files](docs/screenshots/agent-mode.png)
 
-*Agent mode: plan, read/edit/run tool calls, context compaction, and run changes.*
+*Agent mode: plan, read, search, explore, edit and verify tool calls, context compaction, and run changes.*
 
 ![Per-chat MCP tool scope with All and None controls](docs/screenshots/mcp-scope.png)
 
 *Per-chat MCP scope: All/None controls, enabled servers, and server-level auto-approve.*
+
+![Artifact preview pane beside a chat, showing the rendered HTML card, version selector and Preview, Code and Diff tabs](docs/screenshots/artifacts-pane.png)
+
+*Live artifacts: the reply’s v2 artifact card on the left, and the sandboxed preview with its version selector, Preview/Code/Diff tabs and network switch on the right.*
+
+![Bench view with two benchmark targets and an empty run history](docs/screenshots/bench-view.png)
+
+*Bench: two targets set up for one workload. GPU layers are capped to each GGUF’s real block count, the workload preset and seed sit below, and saved suites appear in **Run history**.*
+
+![Local API Gateway settings card running on 127.0.0.1:11435](docs/screenshots/api-gateway.png)
+
+*Settings → Local API Gateway: the endpoint running on loopback, the base URL to copy into an IDE, and the opt-in network, model auto-switch and Memory Bank injection switches.*
+
+All six images were captured from the 0.2.7 debug build on Linux x86-64 with placeholder GGUF files and a prepared chat, so their model names, sizes and figures are illustrative, not measured results. The chat, agent and MCP captures ran against a local stub engine, so the Ready state and the telemetry they show are illustrative as well.
 
 ## Quickstart (AppImage)
 
@@ -50,9 +69,11 @@ See [CHANGELOG.md](CHANGELOG.md) for the release history.
 2. **Let first-run setup finish.** The window opens immediately while the backend detects the CPU/GPU and downloads `llama-server` plus the current Janas release's `janas-server`, `janas-chat`, `gguf2jns` and `janas-mcp` into its managed `bin` folder. Progress, installed versions and warnings are in **Settings → Automatic engine setup**; **Retry setup** runs it again. **Settings → GPU doctor** checks the resulting GPU path and tells you which piece to repair. The first run needs network access for both engines; later launches reuse the managed tools.
 3. **Get a model.** Open **Models**, search Hugging Face, pick a quantization and download it. The file lands in your models folder and appears in **Library**. If it is already in LM Studio or Ollama, use **Library → Import models** instead; the dialog links it into the same folder and leaves the original in place.
 4. **Load it.** Press **Use** in **Library**, or pick the file in the model selector at the top of the chat. A `.gguf` loads with llama.cpp; a `.jns` loads with Janas. To run a GGUF on Janas, compile it first in the **Compiler**. The Janas / llama.cpp switch and runtime flags live in **Engine Settings** on the right.
-5. **Wait for Ready, then chat.** The bottom-left status card and the header pill show **Ready** once the engine is up. **Agent** enables agent mode, and **Tools** opens the per-chat MCP scope.
+5. **Wait for Ready, then chat.** The bottom-left status card and the header pill show **Ready** once the engine is up. **Agent** enables agent mode, and **Tools** opens the per-chat MCP scope. A reply that contains HTML, SVG, Mermaid, Markdown, JSON or CSV opens in the **Artifacts** pane (the header button) with Preview, Code and Diff tabs and Save or Download actions.
 6. **Optional: set up voice input.** In **Settings → Voice**, install the managed `whisper-cli`, download a speech model, and turn on **Enable voice input in the composer** (the voice toggles save the moment you click them). The mic button then records the system-default input; `Ctrl + Space` toggles dictation from the chat view.
-7. **Optional: update.** **Settings → Updates** shows the latest published release. **Download & install** writes the versioned release AppImage beside the running one and **Restart now** launches it; the previous copy is kept as a managed hidden `.bak`. **Recovery and shortcuts** can revert to it, remove redundant backups, and repair shortcuts that still point at an older filename.
+7. **Optional: compare models in Bench.** **Bench** runs two to four library models through one workload, handing the single engine slot between them, and reports time to first token, prefill and decode tokens per second, peak RSS and SSD reads. A finished suite is kept in the app data folder and copies as Markdown.
+8. **Optional: use the gateway from another tool.** **Settings → Local API Gateway** starts an OpenAI-compatible endpoint on `http://127.0.0.1:11435/v1` that follows whichever engine is running, with ready-made Cline/Continue/Cursor and OpenAI SDK snippets. Leave **Allow other computers on this network** off unless you trust the network.
+9. **Optional: update.** **Settings → Updates** shows the latest published release. **Download & install** writes the versioned release AppImage beside the running one and **Restart now** launches it; the previous copy is kept as a managed hidden `.bak`. **Recovery and shortcuts** can revert to it, remove redundant backups, and repair shortcuts that still point at an older filename.
 
 ## Core features
 
@@ -144,8 +165,20 @@ The Sampling block is capability-aware. On mount and whenever the active engine 
 - **Gated repositories:** Settings has an optional Hugging Face access token. When set, it is sent only to `huggingface.co` on search, tree/checksum and download requests, so gated or private GGUF repositories work. A 401 points to an invalid or expired token; a 403 points to the model licence or the token's access. Public models keep working without one.
 - **Model Library:** local `.jns`/`.gguf` files with architecture, parameter count, publisher, size and quantization, plus one-click activation. Thinking and Tools badges come from a GGUF chat template when present, otherwise from the model family/name; the badge tooltip says which source was used.
 - **Integrity checks and cleanup:** verify any local model against the SHA-256 recorded in the download manifest, with a clear result when no upstream checksum was recorded. Delete a model with an awaited confirmation; the action is blocked while that file is the active model.
+- **Fit estimates and Auto-Tune:** before a download and before a launch, `fit.rs` compares the file's size and block count with free RAM and VRAM, the detected GPU backend and the last 64 MB storage benchmark, then labels it **Fits VRAM**, **RAM + GPU Split**, **SSD Stream (.jns)** or **Exceeds RAM (Slow Disk)** with the arithmetic in the tooltip. The badge appears in the download dialog and on every library row, and **Auto-Tune** in the engine panel applies the matching context size and Flash Attention for that file while leaving `--n-gpu-layers` on Auto.
 - **GGUF → JNS compiler:** drag-and-drop or native file picker, output path picker, overwrite guard and destination directory creation. A dedicated console shows timestamped stdout/stderr, error highlighting, copy/clear, percentage progress, elapsed time and output size. On success, **Use this model in Chat** saves it as the active model.
 - **Converter resolution:** MikroTitan uses the `janas-convert` / `gguf2jns` path in Settings, then the managed copy, then `PATH`. If the converter name is left as `janas-convert` and it is not found, the studio also tries upstream's `gguf2jns`. `janas-server` uses the managed copy when it exists, otherwise the configured path.
+
+#### Side-by-side benchmark (Bench)
+
+The **Bench** view in the left rail measures local models and engine configurations against each other on this machine. A suite hands the one supervisor slot from target to target, waits for `/health` before timing anything, and stores what was actually measured.
+
+- **Targets:** each card binds a library model (a `.jns` file runs on Janas, a `.gguf` on llama.cpp), a context size, GPU layers (Auto, CPU-only, or an explicit count capped to the model's block count) and extra flags, including `KEY=value` environment overrides such as `JANAS_ATTN=int16 JANAS_KV=8`. A suite runs two to four targets in order, so the two engines still never overlap.
+- **Workloads:** four presets — Short Reasoning, Long Context Prefill (~4k tokens), Code Generation and JSON Structured Output — or a custom prompt, seed and max-token count. Temperature is normalised to `0` so runs stay comparable, and the JSON preset sends `response_format: {"type": "json_object"}`.
+- **Optional warm-up:** one discarded pass per target, so a cold page cache does not decide the winner.
+- **Measurement:** the same `stream: true` + `stream_options.include_usage` contract the chat proxy uses, while `/proc/<pid>/io` and `/proc/<pid>/statm` are sampled every 200 ms during generation. Each result records time to first token, prefill tok/s, decode tok/s, total duration, tokens generated, peak RSS, block-device bytes read, peak SSD MB/s, peak read syscalls/s, adapter warnings, engine version and status. SSD figures cover generation only; model loading happens before sampling.
+- **Live progress and cancel:** engine switches, warm-up and measurement each report their phase, live tok/s, RSS and read throughput, and a run can be cancelled between samples — the partial suite is still saved as `cancelled`.
+- **History and export:** finished suites are written atomically to `benchmarks/<id>.json` in the app data directory with the hardware snapshot, the prompt and every target's flags, so a later driver or quantization change can be compared against an old run. The result matrix copies as Markdown for a review or an issue.
 
 #### Optional build-time sidecar declaration
 
@@ -204,6 +237,17 @@ The composer's **Agent** toggle turns a chat into a tool-running loop. Instead o
 - **Broad model support:** engines with native tool calling use it directly; models without a tool template get a prompt-mode tool catalogue and fenced-JSON protocol. Tool schemas are budgeted against the active context window.
 - **Safety:** paths resolve inside the pinned workspace, symlink escapes are rejected, commands run in their own process group and are killed on timeout or abort, and the approval matrix is covered by Rust tests.
 
+### Local API Gateway
+
+**Settings → Local API Gateway** serves one stable OpenAI-compatible base URL — `http://127.0.0.1:11435/v1` by default, chosen so it never collides with an engine port — to external clients such as Cline, Continue.dev, Cursor, Open WebUI or a plain script, while MikroTitan keeps owning the engine process. The gateway never starts a second engine stack: it asks the supervisor for the active child and forwards to whatever `llama-server` or `janas-server` is already listening on.
+
+- **Routes:** `GET /health`, `GET /v1/health`, `GET /v1/models` and `POST /v1/chat/completions`. `GET /v1/models` lists the local `.gguf` and `.jns` files, so a client can name one directly.
+- **Authentication:** when a Local API key is set it is required as a bearer token; **Allow other computers on this network** binds every IPv4 interface over plain, unencrypted HTTP and stays disabled until a key exists. Leave it off on an untrusted network. The status card shows the API base, the LAN address, the request count, the last error and any context warning.
+- **Auto-switch models on request:** when a request names a different local model, the gateway stops the current engine, loads the named file, waits for it to become ready and then forwards the request. The switch goes through the same supervised path as the UI.
+- **Context safety:** an HTTP 400 that names a smaller context window is trimmed to fit and retried once, exactly like the in-app proxy.
+- **Opt-in context enrichment:** **Inject Persistent Memory** prepends up to 40 Memory Bank facts as `[M1]…[Mn]`, and the selected default Document Vault collections are retrieved for the latest user message as `[D#]` — both budgeted against the running child's real context window. A turn that cannot fit the chunks runs without them and says so instead of failing.
+- **Client snippets:** the card includes a ready-to-paste Cline/Continue.dev/Cursor block and an OpenAI Python SDK example using the current base URL, key and model name. The enable and network switches save and restart the gateway immediately; the remaining switches are read on the next request.
+
 ### Local document vault (RAG)
 
 The **Knowledge** view builds persistent, local collections from folders and files. Collections are independent of any chat; a chat attaches one or more of them with the composer's **Docs** button, and every turn retrieves only from that scope.
@@ -239,6 +283,17 @@ Voice input is local dictation backed by a managed `whisper.cpp` runtime. It is 
 - **Audio files:** attach or drop WAV, MP3, OGG or FLAC files up to 200 MB (two per drop); their transcripts are appended to the draft. WebM/Opus is converted in the webview when its decoder is available, because whisper.cpp's release CLI does not decode it.
 - **Local only:** audio is normalised to 16 kHz mono WAV and handed to the local `whisper-cli` process; it is never uploaded. Runtime installation and model downloads are explicit actions.
 
+### Live artifacts
+
+Assistant replies that contain a substantial, renderable document get an **Artifacts** button in the chat header and a resizable preview pane on the right. Detection is pure and runs on every streamed delta, so a preview appears while the reply is still arriving.
+
+- **What is detected:** an explicit `<artifact type="…" title="…" id="…">…</artifact>` block wins, and an ordinary fenced block is promoted once it reaches 12 content lines. Types are HTML, SVG, Mermaid, Markdown, JSON and CSV; an unknown fence label is inferred from the body, so an `<svg>` document or a valid JSON object still previews. Content inside a code fence is never mistaken for a tag.
+- **Versions:** an artifact `id` keeps its identity across replies, and repeated automatic fences of one type become revisions of the same canvas, so “make the button blue” adds v2. A version selector switches revisions and the **Diff** tab compares the chosen one with its predecessor, with added/removed counts (an LCS line diff, and a prefix/suffix fallback for revisions too large to diff exactly).
+- **Preview, Code, Diff:** HTML renders live, SVG and Mermaid render as graphics, Markdown renders as a document, and JSON and CSV open in a table viewer with a row filter and sortable columns (marked when the view is not tabular). The Code tab shows the raw text, and the pane can be dragged wider or narrower.
+- **Sandboxed HTML:** generated HTML is served from a dedicated `janas-artifact://` scheme with its own content policy and an iframe that allows scripts only — never same-origin — so a preview has no cookies, storage, parent DOM or Tauri IPC. At most 32 documents or 32 MiB are held in memory, documents are addressed by unguessable tokens registered ahead of time, and external requests are blocked unless you switch network access on for that preview. A console strip lists the page's errors and warnings with their line numbers.
+- **Saving:** copy to the clipboard, **Save to workspace** writes straight into the chat's pinned workspace root without a dialog, and **Download** uses the native save dialog with the artifact's own extension. Saves go through a Rust command that requires an already-chosen path, so the model never controls where a file lands. SVG and Mermaid previews also export PNG or SVG.
+- **Per chat:** the pane follows the active chat, shows **generating** while a fence or tag is still arriving, and indexes every artifact in the conversation, with a collapsed rail that shows how many the chat holds.
+
 ### Chat workspace and MCP
 
 - **Chat sessions rail** (left, collapsible) with multiple chats, search, rename, pinning, per-chat deletion, per-chat import/export, and a **Memory** tab.
@@ -259,9 +314,31 @@ Voice input is local dictation backed by a managed `whisper.cpp` runtime. It is 
 - **Themes and settings:** Acid (lime/graphite), Ember (copper/soot) and Tide (cyan/deep water), selectable in Settings and persisted locally. Settings also holds engine and converter binary paths with a `--version` probe, the active `.jns` model, models folder, server host/port, extra arguments, local API key, the optional Hugging Face token, local model scanning, agent preferences, remembered command rules, voice setup, chat-history maintenance and reset-defaults actions.
 - **Chat runtime:** per-chat system prompt with a saved default, Temperature (0.0–2.0) and Top-P (0.0–1.0) in every request payload, a live status pill for all four engine states, streaming markdown with reasoning blocks, copy actions, stop generation, token/timing stats, and an automatic engine restart when the active `.jns` model changes.
 
+#### Keyboard shortcuts
+
+Every binding lives in one table (`src/lib/shortcuts.ts`) that both the handlers and the cheat sheet read. `Mod` is `Ctrl` on Linux and Windows and `Cmd` on macOS.
+
+| Shortcut | Action |
+| --- | --- |
+| `Mod + K`, `Mod + P` | Search chats; also works while typing in the composer |
+| `Mod + N` | New chat with the saved default system prompt |
+| `Mod + Shift + V` | Knowledge vault |
+| `Mod + Shift + M` | Models |
+| `Mod + ,` | Settings |
+| `Mod + Enter` | Send the current draft |
+| `Mod + Shift + A` | Toggle Agent mode |
+| `Mod + Shift + I` | Toggle Internet search |
+| `Mod + B` | Show or hide the sessions rail (Chat view) |
+| `Mod + .`, `Mod + ]` | Show or hide the engine panel (Chat view) |
+| `Mod + Space` | Start or finish voice dictation |
+| `Esc` | Close the topmost modal or drawer; with nothing open, stop the streaming reply or agent run; while recording, discard the recording |
+| `Mod + /`, `?` | This cheat sheet (`?` only outside a text field) |
+
+Chats, inputs and `contenteditable` text own their keystrokes; only bindings marked as global fire inside them. `Enter` finishes a dictation recording while the recorder is capturing.
+
 ### Privacy and network access
 
-MikroTitan has no accounts, analytics, crash reporting or telemetry upload. Chat history, images, project bundles, document-vault collections and memory facts are written to the local app data directory, and runtime settings to the platform config directory; small UI preferences such as the theme, agent defaults, the saved default system prompt and personas live in local storage. Voice audio is captured and transcribed locally by the managed `whisper-cli`; recordings are not uploaded and are not added to chat history. The transcript becomes a draft or chat message under the same local storage rules. The settings file (which may contain the local API key and Hugging Face token) and the agent approval-rule file are restricted to the owner on Unix. The engine runs locally and binds to loopback by default, and the webview's CSP only permits its own origin, Tauri IPC and the local dev server, so network calls happen in the Rust backend. The optional Local API Gateway also binds to loopback by default. **Allow other computers on this network** serves it over plain, unencrypted HTTP on every IPv4 interface (requests still require the Local API key), so enable it only on a trusted network.
+MikroTitan has no accounts, analytics, crash reporting or telemetry upload. Chat history, images, project bundles, document-vault collections and memory facts are written to the local app data directory, and runtime settings to the platform config directory; small UI preferences such as the theme, agent defaults, the saved default system prompt and personas live in local storage. Voice audio is captured and transcribed locally by the managed `whisper-cli`; recordings are not uploaded and are not added to chat history. The transcript becomes a draft or chat message under the same local storage rules. The settings file (which may contain the local API key and Hugging Face token) and the agent approval-rule file are restricted to the owner on Unix. The engine runs locally and binds to loopback by default, and the webview's CSP only permits its own origin, Tauri IPC and the local dev server, so network calls happen in the Rust backend. The optional Local API Gateway also binds to loopback by default. Generated HTML artifacts preview inside a sandboxed frame on their own scheme with no network access unless you turn it on for that preview explicitly. **Allow other computers on this network** serves it over plain, unencrypted HTTP on every IPv4 interface (requests still require the Local API key), so enable it only on a trusted network.
 
 **Engine setup runs automatically at startup**, whether or not you open Settings. On every launch the app detects the host and checks GitHub for the latest llama.cpp release, so setup alone reaches `api.github.com` even if you never download a model; the app update check adds one more release lookup per startup. It looks up Janas releases only when its managed Janas tools are missing or unusable, and it downloads a binary only when one needs installing or you press **Retry setup**. Whisper's runtime and models are downloaded only when you press **Install** or **Download** in Settings → Voice. Apart from those explicit setup actions and the startup checks, the remaining network features are user-triggered:
 
@@ -333,7 +410,7 @@ The build ends with `scripts/check-appimage-glibc.sh`, which extracts the AppIma
 The artifact is written to:
 
 ```text
-src-tauri/target/release/bundle/appimage/MikroTitan_0.2.6_amd64.AppImage
+src-tauri/target/release/bundle/appimage/MikroTitan_0.2.7_amd64.AppImage
 ```
 
 Run it with `chmod +x` and execute directly. The image bundles its WebKitGTK/GTK runtime libraries (verified with `ldd` on the extracted payload); a graphical Linux session with working display and GPU drivers is still required.
@@ -348,7 +425,7 @@ If Docker is installed but the host is not Ubuntu 22.04, build the release artif
 npm run appimage:docker
 ```
 
-This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.2.6_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
+This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.2.7_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
 
 ### Publishing an update
 
@@ -365,7 +442,7 @@ With the rolling `MikroTitan` tag there is no semantic version in the tag, so th
 Upload a local Docker build with the GitHub UI (**Releases → the release → Edit → Attach binaries**) or:
 
 ```bash
-gh release upload MikroTitan release/MikroTitan_0.2.6_amd64.AppImage --clobber
+gh release upload MikroTitan release/MikroTitan_0.2.7_amd64.AppImage --clobber
 ```
 
 Older builds see the release on their next startup check. The artifact details in the [Verification summary](#verification-summary) describe the historical local Docker build that was inspected; an Actions rebuild uses the same base image but is not byte-identical, so compare the published asset's SHA-256 if you want the README to name it exactly.
@@ -403,8 +480,12 @@ src/
   lib/chatSessions.ts      session normalization, branching, versions, drafts
   lib/mcpScope.ts          per-chat MCP filtering, request inputs, reconciliation
   lib/rag.ts               citation pills, per-chat retrieval tuning and scope helpers
+  lib/artifacts.ts         artifact detection, versioning, diffing and CSV parsing
+  lib/shortcuts.ts         every keyboard binding and the cheat-sheet data
   hooks/                   engine, settings, chat, agent, downloads, converter, voice
   components/chat/         workspace, messages, composer, agent trace, MCP drawer, sessions rail
+  components/artifacts/    artifact pane, sandboxed HTML frame, Mermaid/SVG and CSV viewers
+  components/benchmark/    suite configurator, live progress, result matrix
   components/knowledge/    knowledge vault, Docs drawer, source drawer
   components/models/       marketplace, library, download dialog/tray
   components/mcp/          server hub
@@ -430,6 +511,14 @@ src-tauri/src/
   capabilities.rs          runtime sampling-capability probing
   settings.rs              persisted config, Hugging Face token, binary resolution, probing
   memory.rs                persistent memory bank + save_to_memory_bank handler
+  gateway.rs               local OpenAI-compatible API gateway
+  benchmark_runner.rs      side-by-side benchmark suite runner
+  fit.rs                   hardware profile, four-tier fit estimate and Auto-Tune
+  gpu_doctor.rs            read-only GPU, driver, backend and CUDA diagnosis
+  model_import.rs          LM Studio and Ollama model import
+  sandbox.rs               bubblewrap agent-shell sandbox detection
+  artifact_frame.rs        sandboxed artifact preview origin and document store
+  desktop_launcher.rs      desktop entry repair, sync and creation
   system.rs                telemetry, benchmark, ingest, web search, library, model verify/delete, MCP, source opener
   error.rs                 serializable command errors
 ```
@@ -490,6 +579,17 @@ Voice capture lives in `hooks/useVoiceRecorder.ts`. On Linux it delegates to the
 | `agent_approval_rules`, `agent_forget_approval_rule`, `agent_clear_approval_rules` | list, revoke and clear remembered shell commands for a workspace |
 | `agent_undo`, `agent_undo_file`, `agent_keep_file`, `agent_undo_availability`, `agent_undo_state` | per-run and per-file agent undo |
 | `rag_list_collections`, `rag_collection_detail`, `rag_create_collection`, `rag_delete_collection`, `rag_index_paths`, `rag_reindex_collection`, `rag_cancel_index`, `rag_query`, `rag_remove_path` | local document vault collections, indexing and retrieval |
+| `benchmark_workload_presets`, `start_benchmark_suite`, `cancel_benchmark`, `list_benchmark_suites`, `delete_benchmark_suite`, `export_benchmark_markdown` | side-by-side benchmark suites, history and Markdown export |
+| `start_gateway`, `stop_gateway`, `get_gateway_status` | local OpenAI-compatible API gateway |
+| `artifact_save_file`, `artifact_register_frame` | native artifact save and sandboxed preview registration |
+| `get_hardware_profile`, `estimate_quant_fit`, `auto_tune_for_model` | hardware profile, four-tier fit estimate and Auto-Tune |
+| `run_gpu_doctor` | read-only GPU, driver, backend, CUDA and offload check with a fix per warning |
+| `scan_importable_models`, `import_local_models` | LM Studio / Ollama scan and hardlink-or-copy import |
+| `get_sandbox_status` | bubblewrap availability and mode for the agent shell |
+| `inspect_repo_bundles`, `inspect_gguf_companion`, `inspect_model_companions`, `library_companions`, `pair_model_companions`, `validate_model_bundle`, `save_model_bundle`, `delete_model_bundle`, `apply_model_bundle`, `choose_llama_model` | companion inspection, bundle validation and the one-model launch rule |
+| `library_disk` | model folder size and free disk space |
+| `list_update_backups`, `preview_update_cleanup`, `revert_app_update`, `restore_update_park`, `cleanup_update_backups` | managed AppImage recovery points and cleanup |
+| `get_desktop_launcher_status`, `repair_desktop_shortcuts`, `create_desktop_shortcut` | desktop entry repair, sync and creation |
 
 </details>
 
@@ -517,6 +617,9 @@ Voice capture lives in `hooks/useVoiceRecorder.ts`. On Linux it delegates to the
 | `chat://rag-sources` | retrieved document chunks, token use and collection names |
 | `rag://index-progress` | collection index phase, file/chunk counts and percentage |
 | `mcp://activity` | MCP handshake and tool activity |
+| `benchmark://progress` / `benchmark://finished` | benchmark phase, live tok/s, RSS and read throughput, then the finished suite |
+| `gateway://status` | gateway running state, API base, LAN exposure, request count, last error and context warning |
+| `model-import://progress` | LM Studio / Ollama import scan progress |
 | `agent:plan` / `agent:thought` / `agent:tool_start` / `agent:tool_result` | agent plan, live reasoning and tool steps |
 | `agent:approval_needed` / `agent:context_compacted` / `agent:done` / `agent:error` / `agent:notice` | agent approvals, compaction and completion; `agent:done` also carries the run's `rag_sources` |
 
@@ -539,7 +642,7 @@ The **0.2.6** build repeated the Ubuntu 22.04 Docker path on 2026-12-05: the gli
   - glibc: the container and host checks both report a maximum required glibc of 2.35.
   - Bundle checks: the desktop entry reports `Name=MikroTitan` and `Icon=janas-studio`; `.DirIcon` points at `janas-studio.png`; the extracted binary reports `MikroTitan 0.2.4` and `MikroTitan/0.2.4`; `usr/share/licenses/mikrotitan/LICENSE` and `usr/share/doc/mikrotitan/THIRD_PARTY_NOTICES.md` match the repository files byte-for-byte; `fake-llama-server` is absent; and `usr/bin` contains only `janas-studio`. The extracted binary contains the `check_app_update`, `install_app_update`, `restart_app` and `take_app_update_notice` IPC command names plus the versioned-install and missing-restart-target error strings.
   - Version guard: the build script's version check reports `0.2.4` for all six manifest entries before the build starts.
-- **Screenshots:** the checked-in screenshots remain from the 0.2.0 build; they were not regenerated for 0.2.4. The GPU doctor, model import and agent sandbox panels are covered by typecheck and Rust tests, not by those images.
+- **Screenshots:** the GPU doctor, model import and agent sandbox panels are covered by typecheck and Rust tests, not by images.
 - `npm run check` / `npm run build` — TypeScript typecheck and production build passed for 0.2.4.
 - `npm test` — the full Vitest suite passes across 8 files: persistent-store handling, llama.cpp channel and compatibility-manifest normalization, RAG citations and budgets, context budgeting, chat-session normalization/branching, artifacts, MCP scope/reconciliation, and cleanup confirmation.
 - `cargo test` — the full Rust suite passes, 0 failed; 3 ignored: the local two-target benchmark that needs both engines and models, the live hardware-fit probe, and the network-dependent live-search smoke test.
