@@ -20,6 +20,7 @@ import type {
   AgentRisk,
   AgentStep,
   AgentStepStatus,
+  AgentSubAgentTrace,
   AgentTrace,
   AgentUndoFile,
   AgentUndoState,
@@ -98,6 +99,36 @@ const RISK_LABEL: Record<AgentRisk, string> = {
   destructive: "destructive",
   irreversible: "always confirm",
 };
+
+/** Short label for the delegating tool, shown beside its iteration count. */
+const SUBAGENT_LABEL: Record<string, string> = {
+  explore_codebase: "Explorer",
+  verify_changes: "Verifier",
+  review_diff: "Reviewer",
+};
+
+const SUBAGENT_STATUS_LABEL: Record<string, string> = {
+  completed: "done",
+  iteration_limit: "step limit",
+  error: "failed",
+  aborted: "stopped",
+};
+
+function subagentBadge(trace: AgentSubAgentTrace): { label: string; title: string } {
+  const name = trace.name ?? "sub-agent";
+  const iterations = trace.iterations ?? 0;
+  const status = trace.status ?? "completed";
+  const suffix =
+    status === "completed"
+      ? ""
+      : ` · ${SUBAGENT_STATUS_LABEL[status] ?? status}`;
+  return {
+    label: `${SUBAGENT_LABEL[name] ?? name} · ${iterations}${suffix}`,
+    title: `Sub-agent ${name} ran ${iterations} inner ${
+      iterations === 1 ? "step" : "steps"
+    } (${status}).`,
+  };
+}
 
 function changeKindLabel(kind: string | null | undefined): string {
   const value = (kind ?? "").trim().toLowerCase();
@@ -179,6 +210,7 @@ function formatDuration(ms: number | null): string {
 }
 
 function StepRow({ step }: { step: AgentStep }) {
+  const subagent = step.subagent ? subagentBadge(step.subagent) : null;
   return (
     <li className="px-3 py-2">
       <details className="group">
@@ -187,6 +219,14 @@ function StepRow({ step }: { step: AgentStep }) {
           <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-slate-300">
             {step.tool}
           </span>
+          {subagent ? (
+            <span
+              className="shrink-0 rounded border border-sky-400/20 bg-sky-400/5 px-1 py-px text-[8px] uppercase tracking-wider text-sky-300/80"
+              title={subagent.title}
+            >
+              {subagent.label}
+            </span>
+          ) : null}
           {step.risk !== "read_only" ? (
             <span className="rounded border border-amber-400/20 bg-amber-400/5 px-1 py-px text-[8px] uppercase tracking-wider text-amber-300/80">
               {RISK_LABEL[step.risk]}

@@ -4,6 +4,17 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [0.2.6] - 2026-12-05
+
+### Added
+
+- **Context-isolated sub-agents for verification and review.** Agent Mode gains two delegating tools that run in their own bounded, context-isolated loop and return only a capped report, so their raw file reads and command logs never enter the main conversation. `verify_changes` runs the workspace build or test check once — `cargo check --message-format=short`, `npm run build` or `tsc --noEmit` are auto-detected when no command is given — reads the code a failure points at, and answers `STATUS: PASS` or `STATUS: FAIL` with one root cause per `file:line:col`. `review_diff` audits the uncommitted diff against the pinned objective, the active `<plan>` and the files this run changed, and answers `APPROVED` or `file:line` issues covering leftover TODOs and debug prints, missed checklist items, and broken adjacent callers.
+- **Every sub-agent shares one guarded runner.** `explore_codebase`, `verify_changes` and `review_diff` now use the same execution engine: a strict tool whitelist, a per-run duplicate-call breaker, inherited Stop cancellation that also kills running child process groups, a hard turn cap, and head/tail truncation of the final report. A sub-agent never opens its own approval card: `verify_changes` inherits `run_command`'s approval policy, remembered workspace rules and sensitive-path guard, and its inner loop may run only that exact command; `review_diff` is read-only and auto-runs under every policy, with its shell restricted to `git status`, `git diff`, `git log` and `git show`.
+
+### Changed
+
+- **The agent trace badges sub-agent steps.** A delegating step shows which sub-agent ran next to its inner turn count and terminal state (`Explorer · 3`, `Verifier · 2 · failed`), with the full detail in the tooltip. Traces written before sub-agents existed load unchanged.
+
 ## [0.2.5] - 2026-12-02
 
 ### Changed

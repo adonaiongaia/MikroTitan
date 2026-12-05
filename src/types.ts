@@ -1255,6 +1255,17 @@ export type AgentStepStatus =
   | "rejected"
   | "blocked";
 
+/**
+ * Badge data for a delegating tool call: which sub-agent ran, how many inner
+ * turns it used, and how it ended. Optional so traces saved before sub-agents
+ * existed still load.
+ */
+export interface AgentSubAgentTrace {
+  name?: string;
+  iterations?: number;
+  status?: "completed" | "iteration_limit" | "error" | "aborted" | string;
+}
+
 export interface AgentStep {
   id: string;
   iteration: number;
@@ -1267,6 +1278,8 @@ export interface AgentStep {
   duration_ms: number | null;
   truncated: boolean;
   created_at: number;
+  /** Present when this step delegated to a sub-agent. */
+  subagent?: AgentSubAgentTrace | null;
 }
 
 export interface AgentCompaction {
@@ -1485,6 +1498,8 @@ export interface AgentToolResultEvent {
   truncated: boolean;
   blocked: boolean;
   rejected: boolean;
+  /** Present when the tool delegated to a sub-agent. */
+  subagent?: AgentSubAgentTrace | null;
 }
 
 export interface AgentCompactEvent {
