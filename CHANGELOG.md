@@ -4,13 +4,26 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
-## [Unreleased]
+## [0.2.8] - 2026-12-06
+
+### Added
+
+- **Personas can be edited in place.** A pencil next to the delete button opens the same form that adds a persona, pre-filled with its name and prompt; saving updates that library entry and never rewrites the chat prompt. The picker keeps its selection after the chat prompt is edited by hand, so a persona can be corrected without inserting it first.
+
+### Changed
+
+- **Picking a persona no longer writes into the system prompt.** Selecting from the dropdown used to insert the persona's text, which also made a picked-but-not-inserted persona look applied whenever the prompt had been edited by hand. The dropdown now only selects; an explicit **Insert** button appears while the chat prompt differs from that persona's text, and applying a persona is still one click.
+
+### Fixed
+
+- **The persona button works before a prompt is typed.** The **+** button stayed disabled until the system prompt box already contained text, so a chat with an empty prompt could not create a persona at all. It now opens a name-and-prompt form whose **Save** is enabled once the persona prompt has text.
 
 ### Documentation
 
-- **The README now documents the features it was missing.** Live artifacts, the **Bench** view, the **Local API Gateway**, the four-tier hardware fit estimate with Auto-Tune, and the keyboard shortcut cheat sheet each gained a section and a highlight. The source tree, IPC table and event table also list the benchmark, gateway, artifact, fit, GPU doctor, model import, sandbox, companion, library-disk and updater-recovery commands and events they had left out, and the example AppImage filenames in the build and publish instructions now carry 0.2.7. The Screenshots section now shows all six images from the 0.2.7 build: the **Bench** view, the artifacts pane and the Local API Gateway card are new, and the chat workspace, agent run and per-chat MCP scope captures replace the 0.2.0 ones.
+- **The README now documents the features it was missing.** Live artifacts, the **Bench** view, the **Local API Gateway**, the four-tier hardware fit estimate with Auto-Tune, and the keyboard shortcut cheat sheet each gained a section and a highlight. The source tree, IPC table and event table also list the benchmark, gateway, artifact, fit, GPU doctor, model import, sandbox, companion, library-disk and updater-recovery commands and events they had left out, and the example AppImage filenames in the build and publish instructions now carry 0.2.8. The Screenshots section now shows all six images from the 0.2.7 build: the **Bench** view, the artifacts pane and the Local API Gateway card are new, and the chat workspace, agent run and per-chat MCP scope captures replace the 0.2.0 ones.
 - **The 0.2.0 and 0.2.1 entries gained features they shipped without a record.** Live artifacts, the benchmark suite, the shortcut cheat sheet and the hardware fit estimate were released in 0.2.0, and the Local API Gateway in 0.2.1; neither list mentioned them. The attribution follows the commit dates that added `artifact_frame.rs` and `artifacts.ts` (2026-11-23), `benchmark_runner.rs` (2026-11-24), `shortcuts.ts` (2026-11-25), and `gateway.rs` and `fit.rs` (2026-11-28).
 - **The 0.2.3 gap is marked.** This file jumped from 0.2.2 straight to 0.2.4; a section now records that no entry was written for 0.2.3 instead of leaving the version silently absent.
+- **The personas text matches the new picker.** The per-chat system prompt paragraph now describes picking a persona to insert, edit or delete, and the README no longer calls the add button “Save as persona”.
 
 ## [0.2.7] - 2026-12-05
 

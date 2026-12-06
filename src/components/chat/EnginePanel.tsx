@@ -11,6 +11,7 @@ import {
   HardDrive,
   Loader2,
   MemoryStick,
+  Pencil,
   Play,
   Plus,
   Save,
@@ -92,6 +93,7 @@ interface EnginePanelProps {
   onMakeDefaultPrompt: () => void;
   personas: Persona[];
   onAddPersona: (name: string, prompt: string) => Persona | null;
+  onUpdatePersona: (id: string, name: string, prompt: string) => Persona | null;
   onDeletePersona: (id: string) => void;
   workspaceRoot: string;
   approvalRulesVersion: number;
@@ -101,6 +103,13 @@ interface EnginePanelProps {
   liveBytes: number;
   streaming: boolean;
   startedAtMs: number | null;
+}
+
+/** The persona form is either closed (null) or adding (id null) or editing one. */
+interface PersonaDraft {
+  id: string | null;
+  name: string;
+  prompt: string;
 }
 
 interface EngineForm {
@@ -205,6 +214,7 @@ export function EnginePanel({
   onMakeDefaultPrompt,
   personas,
   onAddPersona,
+  onUpdatePersona,
   onDeletePersona,
   workspaceRoot,
   approvalRulesVersion,
@@ -223,11 +233,10 @@ export function EnginePanel({
   const [tuneNotice, setTuneNotice] = useState<string | null>(null);
   const [tuneSwitch, setTuneSwitch] = useState(false);
   const [personaId, setPersonaId] = useState("");
-  const [personaOpen, setPersonaOpen] = useState(false);
-  const [personaName, setPersonaName] = useState("");
-  const selectedPersona = personas.find(
-    (persona) => persona.id === personaId && persona.prompt === systemPrompt,
-  );
+  const [personaDraft, setPersonaDraft] = useState<PersonaDraft | null>(null);
+  // The picker keeps its own selection, so a persona stays editable after the
+  // chat prompt has been changed away from its text.
+  const selectedPersona = personas.find((persona) => persona.id === personaId);
 
   useEffect(() => {
     setForm(formFrom(settings));
@@ -751,14 +760,12 @@ export function EnginePanel({
             <select
               value={selectedPersona?.id ?? ""}
               onChange={(event) => {
-                const id = event.target.value;
-                setPersonaId(id);
-                const persona = personas.find((entry) => entry.id === id);
-                if (persona) onSystemPromptChange(persona.prompt);
+                setPersonaId(event.target.value);
+                setPersonaDraft(null);
               }}
               className="field min-w-0 flex-1 !px-2 !py-1.5 text-[10px]"
             >
-              <option value="">Insert a persona…</option>
+              <option value="">Pick a persona…</option>
               {personas.map((persona) => (
                 <option key={persona.id} value={persona.id}>
                   {persona.name}
@@ -766,58 +773,114 @@ export function EnginePanel({
               ))}
             </select>
             {selectedPersona ? (
-              <button
-                type="button"
-                onClick={() => {
-                  onDeletePersona(selectedPersona.id);
-                  setPersonaId("");
-                }}
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-500 transition hover:text-rose-300"
-                aria-label="Delete the selected persona"
-                title="Delete this persona"
-              >
-                <Trash2 className="h-3 w-3" />
-              </button>
+              <>
+                {selectedPersona.prompt !== systemPrompt ? (
+                  <button
+                    type="button"
+                    onClick={() => onSystemPromptChange(selectedPersona.prompt)}
+                    className="inline-flex h-7 shrink-0 items-center rounded-lg bg-acid-400 px-2 text-[10px] font-medium text-ink-950 transition hover:bg-acid-300"
+                    aria-label={`Insert ${selectedPersona.name} into the system prompt`}
+                    title="Insert this persona's prompt"
+                  >
+                    Insert
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPersonaDraft({
+                      id: selectedPersona.id,
+                      name: selectedPersona.name,
+                      prompt: selectedPersona.prompt,
+                    })
+                  }
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-500 transition hover:text-acid-300"
+                  aria-label={`Edit ${selectedPersona.name}`}
+                  title="Edit this persona"
+                >
+                  <Pencil className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeletePersona(selectedPersona.id);
+                    setPersonaId("");
+                    if (personaDraft?.id === selectedPersona.id) {
+                      setPersonaDraft(null);
+                    }
+                  }}
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-500 transition hover:text-rose-300"
+                  aria-label={`Delete ${selectedPersona.name}`}
+                  title="Delete this persona"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </>
             ) : null}
             <button
               type="button"
-              onClick={() => setPersonaOpen((value) => !value)}
-              disabled={!systemPrompt.trim()}
-              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-400 transition hover:text-slate-200 disabled:opacity-40"
-              aria-label="Save the current prompt as a persona"
-              title="Save this prompt as a persona"
+              onClick={() =>
+                setPersonaDraft({ id: null, name: "", prompt: systemPrompt })
+              }
+              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-slate-400 transition hover:text-slate-200"
+              aria-label="Add a persona"
+              title="Add a persona"
             >
               <Plus className="h-3 w-3" />
             </button>
           </div>
-          {personaOpen ? (
-            <div className="flex items-center gap-1.5">
+          {personaDraft ? (
+            <div className="space-y-1.5 rounded-lg border border-white/5 bg-white/[0.02] p-2">
               <input
-                value={personaName}
-                onChange={(event) => setPersonaName(event.target.value)}
+                value={personaDraft.name}
+                onChange={(event) =>
+                  setPersonaDraft({ ...personaDraft, name: event.target.value })
+                }
                 placeholder="Persona name"
-                className="field min-w-0 flex-1 !px-2 !py-1.5 text-[10px]"
+                className="field w-full min-w-0 !px-2 !py-1.5 text-[10px]"
               />
-              <button
-                type="button"
-                onClick={() => {
-                  const persona = onAddPersona(personaName, systemPrompt);
-                  if (persona) setPersonaId(persona.id);
-                  setPersonaName("");
-                  setPersonaOpen(false);
-                }}
-                disabled={!systemPrompt.trim()}
-                className="inline-flex h-7 shrink-0 items-center rounded-lg bg-acid-400 px-2 text-[10px] font-medium text-ink-950 transition hover:bg-acid-300 disabled:opacity-40"
-              >
-                Save
-              </button>
-              <button
-                type="button"
-                onClick={() => setPersonaOpen(false)}
-                className="inline-flex h-7 shrink-0 items-center rounded-lg border border-white/10 bg-white/5 px-2 text-[10px] text-slate-400 transition hover:text-slate-200"
-              >
-                Cancel
-              </button>
+              <textarea
+                rows={3}
+                value={personaDraft.prompt}
+                onChange={(event) =>
+                  setPersonaDraft({
+                    ...personaDraft,
+                    prompt: event.target.value,
+                  })
+                }
+                placeholder="System prompt for this persona…"
+                className="field resize-none text-[10px] leading-4"
+              />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const persona = personaDraft.id
+                      ? onUpdatePersona(
+                          personaDraft.id,
+                          personaDraft.name,
+                          personaDraft.prompt,
+                        )
+                      : onAddPersona(personaDraft.name, personaDraft.prompt);
+                    if (persona) setPersonaId(persona.id);
+                    setPersonaDraft(null);
+                  }}
+                  disabled={!personaDraft.prompt.trim()}
+                  className="inline-flex h-7 shrink-0 items-center rounded-lg bg-acid-400 px-2 text-[10px] font-medium text-ink-950 transition hover:bg-acid-300 disabled:opacity-40"
+                >
+                  {personaDraft.id ? "Save changes" : "Save"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPersonaDraft(null)}
+                  className="inline-flex h-7 shrink-0 items-center rounded-lg border border-white/10 bg-white/5 px-2 text-[10px] text-slate-400 transition hover:text-slate-200"
+                >
+                  Cancel
+                </button>
+                <span className="text-[9px] text-slate-600">
+                  Saved locally.
+                </span>
+              </div>
             </div>
           ) : null}
           <div className="flex items-center gap-2">

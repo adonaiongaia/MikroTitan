@@ -46,6 +46,26 @@ export function usePersonas() {
     [setPersonas],
   );
 
+  const update = useCallback(
+    (id: string, name: string, prompt: string): Persona | null => {
+      const trimmedPrompt = prompt.trim();
+      const existing = sanitize(personas).find((persona) => persona.id === id);
+      if (!trimmedPrompt || !existing) return null;
+      const updated: Persona = {
+        ...existing,
+        name: name.trim() || "Untitled persona",
+        prompt: trimmedPrompt,
+      };
+      setPersonas((previous) =>
+        sanitize(previous).map((persona) =>
+          persona.id === id ? updated : persona,
+        ),
+      );
+      return updated;
+    },
+    [personas, setPersonas],
+  );
+
   const remove = useCallback(
     (id: string) => {
       setPersonas((previous) =>
@@ -55,5 +75,5 @@ export function usePersonas() {
     [setPersonas],
   );
 
-  return { personas: sanitize(personas), add, remove };
+  return { personas: sanitize(personas), add, update, remove };
 }

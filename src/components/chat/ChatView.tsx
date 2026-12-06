@@ -1845,6 +1845,7 @@ export function ChatView({
         onMakeDefaultPrompt={() => setDefaultSystemPrompt(systemPrompt)}
         personas={personas.personas}
         onAddPersona={personas.add}
+        onUpdatePersona={personas.update}
         onDeletePersona={personas.remove}
         workspaceRoot={workspaceRoot}
         approvalRulesVersion={approvalRulesVersion}
