@@ -118,6 +118,13 @@ pub struct GgufCompanionInfo {
     pub vision_markers: Vec<String>,
     /// Normalised family used for pairing (`qwen2.5-vl`, `gemma-3`, `llava`, …).
     pub vision_family: Option<String>,
+    /// `<architecture>.nextn_predict_layers`, the MTP / NextN head count.
+    /// llama.cpp creates the `draft-mtp` context only when this is non-zero,
+    /// otherwise it exits with "model doesn't contain MTP layers".
+    pub nextn_layers: u32,
+    /// A detached MTP head (`mtp-*.gguf`) sitting beside this file, when one
+    /// exists. The launch adapter pairs it automatically.
+    pub mtp_head: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,6 +155,14 @@ pub struct VisionPairing {
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
+pub struct MtpPairing {
+    pub bound_path: Option<String>,
+    pub recommended: Option<CompanionCandidate>,
+    pub candidates: Vec<CompanionCandidate>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct DraftPairing {
     pub bound_path: Option<String>,
     pub recommended: Option<CompanionCandidate>,
@@ -165,6 +180,7 @@ pub struct CompanionPairing {
     pub main: GgufCompanionInfo,
     pub vision: VisionPairing,
     pub draft: DraftPairing,
+    pub mtp: MtpPairing,
     /// Main + recommended projector + recommended draft.
     pub combined_size_bytes: u64,
     /// The same stack with llama.cpp's runtime and KV-cache headroom.
@@ -187,7 +203,7 @@ pub struct LibraryCompanions {
     pub warnings: Vec<String>,
 }
 
-/// A `(main, mmproj, draft, draft_max)` tuple persisted in settings.
+/// A `(main, mmproj, draft, MTP head, draft_max)` tuple persisted in settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelBundle {
@@ -196,6 +212,9 @@ pub struct ModelBundle {
     pub main_model_path: String,
     pub mmproj_path: String,
     pub draft_model_path: String,
+    /// A detached `mtp-*.gguf` head. It shares llama.cpp's single speculative
+    /// slot with `draft_model_path`, so only one may be set.
+    pub mtp_path: String,
     pub draft_max_tokens: u32,
     pub draft_min_tokens: u32,
     pub draft_p_min: f32,
@@ -211,6 +230,7 @@ impl Default for ModelBundle {
             main_model_path: String::new(),
             mmproj_path: String::new(),
             draft_model_path: String::new(),
+            mtp_path: String::new(),
             draft_max_tokens: 8,
             draft_min_tokens: 0,
             draft_p_min: 0.75,
@@ -228,6 +248,7 @@ pub struct BundleCheck {
     pub main: Option<GgufCompanionInfo>,
     pub mmproj: Option<GgufCompanionInfo>,
     pub draft: Option<GgufCompanionInfo>,
+    pub mtp: Option<GgufCompanionInfo>,
     pub combined_size_bytes: u64,
     pub estimated_runtime_bytes: u64,
 }
@@ -246,6 +267,10 @@ struct ParsedHeader {
     hidden_size: Option<u32>,
     projection_dim: Option<u32>,
     vision_markers: Vec<String>,
+    /// `<architecture>.nextn_predict_layers`. llama.cpp gates the MTP context
+    /// on this value alone, so it is the exact evidence a model can run
+    /// `--spec-type draft-mtp` without a detached head file.
+    nextn_layers: u32,
     /// Hugging Face pipeline tags (`general.tags`) that say the model takes
     /// images. A model whose vision tower ships in a separate mmproj carries
     /// no vision tensors of its own, so this is the only evidence it has.
@@ -353,6 +378,17 @@ fn read_gguf<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader, String> {
                 }
             } else {
                 skip_value(reader, value_type, 0)?;
+            }
+            continue;
+        }
+
+        // `<architecture>.nextn_predict_layers`: llama.cpp refuses to create
+        // an MTP context when this is zero or absent.
+        if lower.ends_with(".nextn_predict_layers") {
+            if let Some(value) = read_unsigned_value(reader, value_type)? {
+                if value > 0 && value <= u32::MAX as u64 {
+                    parsed.nextn_layers = value as u32;
+                }
             }
             continue;
         }
@@ -996,7 +1032,12 @@ fn inspect_path(path: &Path, use_cache: bool) -> AppResult<GgufCompanionInfo> {
         if let Ok(guard) = cache().lock() {
             if let Some(cached) = guard.get(&key) {
                 if cached.len == stamp.0 && cached.modified_ms == stamp.1 {
-                    return Ok(cached.info.clone());
+                    let mut info = cached.info.clone();
+                    // The cache key covers the weights file only. A head that
+                    // was downloaded beside it afterwards must still appear,
+                    // so this one directory lookup stays outside the cache.
+                    info.mtp_head = sibling_mtp_head(&path.to_string_lossy());
+                    return Ok(info);
                 }
             }
         }
@@ -1064,6 +1105,8 @@ fn inspect_path(path: &Path, use_cache: bool) -> AppResult<GgufCompanionInfo> {
         vision_tensor_count: parsed.vision_tensor_count,
         vision_markers: parsed.vision_markers,
         vision_family,
+        nextn_layers: parsed.nextn_layers,
+        mtp_head: sibling_mtp_head(&path.to_string_lossy()),
     };
 
     if use_cache {
@@ -1097,6 +1140,68 @@ pub fn inspect_gguf_metadata(path: &str) -> AppResult<GgufCompanionInfo> {
         )));
     }
     inspect_path(&expanded, true)
+}
+
+/// True when the GGUF carries built-in MTP / NextN heads.
+///
+/// This mirrors llama.cpp's own gate: with `nextn_predict_layers` absent or
+/// zero it logs "context type MTP requested but model doesn't contain MTP
+/// layers" and exits before the server binds its port.
+pub fn has_native_mtp(path: &str) -> bool {
+    inspect_gguf_metadata(path)
+        .map(|info| info.nextn_layers > 0)
+        .unwrap_or(false)
+}
+
+/// Find the detached MTP head that ships beside the main weights.
+///
+/// Repositories that publish the head separately (Qwen4 MTP GGUFs, for
+/// example) name it `mtp-*.gguf` and put it in the same folder as the target.
+/// A head from an unrelated model in a shared folder is only bound when the
+/// folder holds a single candidate or the names share enough tokens.
+pub fn sibling_mtp_head(main: &str) -> Option<String> {
+    let path = expand_home(main.trim());
+    let dir = path.parent()?;
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    let lower_main = file_name.to_ascii_lowercase();
+    let mut candidates = 0usize;
+    let mut best: Option<(usize, String)> = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let candidate = entry.path();
+        if !candidate.is_file() {
+            continue;
+        }
+        let Some(name) = candidate
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+        else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".gguf") || lower == lower_main {
+            continue;
+        }
+        let looks_like_head = lower.starts_with("mtp")
+            || lower.contains("-mtp")
+            || lower.contains("_mtp")
+            || lower.contains(".mtp");
+        if !looks_like_head {
+            continue;
+        }
+        candidates += 1;
+        let score = token_overlap(&file_name, &name);
+        if best
+            .as_ref()
+            .map(|(best_score, _)| score > *best_score)
+            .unwrap_or(true)
+        {
+            best = Some((score, candidate.to_string_lossy().to_string()));
+        }
+    }
+    match best {
+        Some((score, head)) if candidates == 1 || score >= 2 => Some(head),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,16 +1531,28 @@ fn estimate_runtime_bytes(bytes: u64) -> u64 {
     (weights * 1.15 + 1.5 * GIB).round() as u64
 }
 
+/// A detached MTP head is named `mtp-*.gguf` by the publishers; a full model
+/// that merely carries native MTP layers is not a head and never appears here.
+fn looks_like_mtp_head(info: &GgufCompanionInfo) -> bool {
+    let name = info.file_name.to_ascii_lowercase();
+    name.starts_with("mtp")
+        || name.contains("-mtp")
+        || name.contains("_mtp")
+        || name.contains(".mtp")
+}
+
 fn pair_with_infos(
     main: &GgufCompanionInfo,
     infos: &[GgufCompanionInfo],
     bound_mmproj: &str,
     bound_draft: &str,
+    bound_mtp: &str,
     repo: Option<String>,
     active_bundle_id: Option<String>,
 ) -> CompanionPairing {
     let mut vision = VisionPairing::default();
     let mut draft = DraftPairing::default();
+    let mut mtp = MtpPairing::default();
     let mut vision_bound_error: Option<String> = None;
     let mut draft_bound_error: Option<String> = None;
 
@@ -1656,6 +1773,94 @@ fn pair_with_infos(
         draft.message = "Projectors do not take a draft model.".into();
     }
 
+    if main.role.is_main() {
+        let bound_mtp = bound_mtp.trim();
+        let mut mtp_bound_error: Option<String> = None;
+        if !bound_mtp.is_empty() {
+            if let Some(bound) = infos.iter().find(|info| {
+                same_path(&info.path, bound_mtp) && looks_like_mtp_head(info)
+            }) {
+                mtp.bound_path = Some(bound.path.clone());
+            } else {
+                mtp_bound_error = Some(format!(
+                    "The bound MTP head {} could not be read. Re-pair it or clear the path in Settings → llama.cpp.",
+                    Path::new(&expand_home(bound_mtp))
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| bound_mtp.to_string())
+                ));
+            }
+        }
+
+        let mut candidates: Vec<(i32, bool, Vec<String>, &GgufCompanionInfo)> = infos
+            .iter()
+            .filter(|info| info.path != main.path && looks_like_mtp_head(info))
+            .map(|info| {
+                let same_arch = info.architecture.as_deref() == main.architecture.as_deref();
+                let same_dir = same_directory(main, info);
+                let name_score = token_overlap(&main.file_name, &info.file_name).min(4) as i32;
+                let compatible = info.nextn_layers > 0 && (same_arch || name_score > 0);
+                let mut reasons = Vec::new();
+                if info.nextn_layers > 0 {
+                    reasons.push(format!("{} NextN layer(s)", info.nextn_layers));
+                } else {
+                    reasons.push("does not declare MTP layers".into());
+                }
+                if same_arch {
+                    reasons.push("same architecture".into());
+                }
+                if same_dir {
+                    reasons.push("same folder".into());
+                }
+                (
+                    name_score * 10 + if same_dir { 10 } else { 0 },
+                    compatible,
+                    reasons,
+                    info,
+                )
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(b.0.cmp(&a.0))
+                .then(a.3.byte_size.cmp(&b.3.byte_size))
+                .then(a.3.file_name.cmp(&b.3.file_name))
+        });
+        mtp.candidates = candidates
+            .into_iter()
+            .map(|(score, compatible, reasons, info)| {
+                candidate_from_info(info, score, compatible, reasons)
+            })
+            .collect();
+        mtp.recommended = mtp
+            .candidates
+            .iter()
+            .find(|candidate| candidate.compatible)
+            .cloned();
+        mtp.message = if let Some(error) = mtp_bound_error {
+            error
+        } else if let Some(bound) = mtp.bound_path.as_ref() {
+            format!(
+                "MTP ready: {} supplies the speculative head.",
+                Path::new(bound)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "a head file".into())
+            )
+        } else if main.nextn_layers > 0 {
+            "This model carries its own MTP layers; a detached head is optional.".into()
+        } else if let Some(recommended) = mtp.recommended.as_ref() {
+            format!(
+                "No MTP head bound: {} is available. Pair it to enable draft-mtp.",
+                recommended.file_name
+            )
+        } else {
+            "No MTP head in the library. Download the model's mtp-*.gguf from Models, then pair it here.".into()
+        };
+    } else {
+        mtp.message = "Projectors do not take an MTP head.".into();
+    }
+
     let recommended_mmproj_bytes = vision
         .recommended
         .as_ref()
@@ -1664,13 +1869,15 @@ fn pair_with_infos(
     let combined_size_bytes = main
         .byte_size
         .saturating_add(recommended_mmproj_bytes)
-        .saturating_add(draft.recommended.as_ref().map(|c| c.size_bytes).unwrap_or(0));
+        .saturating_add(draft.recommended.as_ref().map(|c| c.size_bytes).unwrap_or(0))
+        .saturating_add(mtp.recommended.as_ref().map(|c| c.size_bytes).unwrap_or(0));
 
     let estimated_ram_bytes = estimate_runtime_bytes(combined_size_bytes);
     CompanionPairing {
         main: main.clone(),
         vision,
         draft,
+        mtp,
         combined_size_bytes,
         estimated_runtime_bytes: estimated_ram_bytes,
         estimated_ram_bytes,
@@ -1681,17 +1888,20 @@ fn pair_with_infos(
 }
 
 fn repo_for_path(root: &Path, path: &str) -> Option<String> {
+    let target = expand_home(path);
     let manifest = crate::system::read_download_manifest(root);
     manifest.iter().find_map(|record| {
         record
             .files
             .iter()
-            .any(|file| same_path(
-                path,
-                &root
-                    .join(file.replace('/', std::path::MAIN_SEPARATOR_STR))
-                    .to_string_lossy(),
-            ))
+            .any(|file| {
+                let relative = file.replace('/', std::path::MAIN_SEPARATOR_STR);
+                let nested = root.join(&relative);
+                // Downloads live in `<models>/<publisher>/<repo>/`, while the
+                // manifest stores the repo-relative path. Compare by suffix as
+                // well as by the root-level path older records used.
+                same_path(path, &nested.to_string_lossy()) || target.ends_with(&relative)
+            })
             .then(|| record.repo.clone())
     })
 }
@@ -1774,6 +1984,7 @@ pub fn find_compatible_companions(
     library: &[String],
     bound_mmproj: &str,
     bound_draft: &str,
+    bound_mtp: &str,
 ) -> AppResult<CompanionPairing> {
     let main_expanded = expand_home(main_path.trim());
     let main = inspect_path(&main_expanded, true)?;
@@ -1794,6 +2005,7 @@ pub fn find_compatible_companions(
         &infos,
         bound_mmproj,
         bound_draft,
+        bound_mtp,
         repo_for_path(
             main_expanded
                 .parent()
@@ -1808,6 +2020,7 @@ fn normalize_bundle(mut bundle: ModelBundle) -> ModelBundle {
     bundle.main_model_path = bundle.main_model_path.trim().to_string();
     bundle.mmproj_path = bundle.mmproj_path.trim().to_string();
     bundle.draft_model_path = bundle.draft_model_path.trim().to_string();
+    bundle.mtp_path = bundle.mtp_path.trim().to_string();
     bundle.draft_max_tokens = bundle.draft_max_tokens.clamp(1, 64);
     bundle.draft_min_tokens = bundle.draft_min_tokens.min(bundle.draft_max_tokens);
     if !bundle.draft_p_min.is_finite() {
@@ -1916,6 +2129,33 @@ pub fn validate_bundle(bundle: &ModelBundle) -> BundleCheck {
         }
     }
 
+    if !bundle.mtp_path.is_empty() {
+        if !bundle.draft_model_path.is_empty() {
+            check.errors.push(
+                "Choose either an MTP head or a draft model, not both: llama.cpp has one speculative draft slot.".into(),
+            );
+        }
+        match inspect_gguf_metadata(&bundle.mtp_path) {
+            Ok(mtp) => {
+                if mtp.role == ModelRole::Mmproj {
+                    check.errors.push(format!(
+                        "{} is a vision projector, not an MTP head.",
+                        mtp.file_name
+                    ));
+                }
+                if mtp.nextn_layers == 0 {
+                    check.errors.push(format!(
+                        "{} does not declare MTP / NextN layers, so llama.cpp cannot use it as an MTP head.",
+                        mtp.file_name
+                    ));
+                }
+                check.combined_size_bytes = check.combined_size_bytes.saturating_add(mtp.byte_size);
+                check.mtp = Some(mtp);
+            }
+            Err(err) => check.errors.push(err.to_string()),
+        }
+    }
+
     if bundle.draft_max_tokens == 0 {
         check.warnings.push("Draft max tokens is 0; llama.cpp will use its own default.".into());
     }
@@ -1973,6 +2213,7 @@ fn inspect_model_companions_snapshot(
         &library,
         &settings.llama_mmproj_path,
         &settings.llama_draft_path,
+        &settings.llama_mtp_path,
     )?;
     pairing.repo = repo_for_path(&root, &pairing.main.path);
     pairing.active_bundle_id = settings
@@ -2014,6 +2255,7 @@ fn library_companions_snapshot(store: &SettingsStore) -> LibraryCompanions {
                 &infos,
                 &settings.llama_mmproj_path,
                 &settings.llama_draft_path,
+                &settings.llama_mtp_path,
                 repo_for_path(&root, &main.path),
                 active_bundle.map(|bundle| bundle.id.clone()),
             )
@@ -2067,16 +2309,29 @@ fn apply_bundle(settings: &mut AppSettings, bundle: &ModelBundle) -> AppResult<(
         }
         path.to_string_lossy().to_string()
     };
-    // A plain draft model is not an MTP head. Leaving the mode on `mtp` would
-    // launch it with `--spec-type draft-mtp` and produce nonsense.
-    if !settings.llama_draft_path.is_empty() {
-        settings.llama_draft_path = settings.llama_draft_path.trim().to_string();
-        settings.llama_mtp_mode = "auto".into();
-        settings.llama_mtp_path = String::new();
+    settings.llama_mtp_path = if bundle.mtp_path.trim().is_empty() {
+        String::new()
     } else {
-        // An MTP head file belongs to the previous main model; never inherit it.
-        settings.llama_mtp_path.clear();
+        let path = expand_home(&bundle.mtp_path);
+        if !path.is_file() {
+            return Err(AppError::message(format!(
+                "The bundle's MTP head does not exist: {}",
+                path.display()
+            )));
+        }
+        path.to_string_lossy().to_string()
+    };
+    // A plain draft model is not an MTP head; a head file is not a draft.
+    // They share llama.cpp's single speculative slot.
+    if !settings.llama_mtp_path.is_empty() {
+        settings.llama_draft_path.clear();
+        settings.llama_mtp_mode = "mtp".into();
+    } else if !settings.llama_draft_path.is_empty() {
+        settings.llama_mtp_mode = "auto".into();
     }
+    // No head and no draft: leave the mode alone. A model with native MTP
+    // layers can still be launched in MTP mode; the launch guard falls back
+    // safely when it has none.
     settings.llama_draft_max = bundle.draft_max_tokens.clamp(1, 64);
     settings.llama_draft_min = bundle.draft_min_tokens.min(settings.llama_draft_max);
     settings.llama_draft_p_min = if bundle.draft_p_min.is_finite() {
@@ -2228,6 +2483,7 @@ pub fn pair_model_companions(
     mmproj_path: Option<String>,
     draft_path: Option<String>,
     draft_max_tokens: Option<u32>,
+    mtp_path: Option<String>,
 ) -> AppResult<AppSettings> {
     let mut settings = store.get();
     let main = expand_home(main_path.trim());
@@ -2257,6 +2513,7 @@ pub fn pair_model_companions(
         main_model_path: main.to_string_lossy().to_string(),
         mmproj_path: mmproj_path.unwrap_or_default(),
         draft_model_path: draft_path.unwrap_or_default(),
+        mtp_path: mtp_path.unwrap_or_default(),
         draft_max_tokens: draft_max_tokens.unwrap_or(settings.llama_draft_max).clamp(1, 64),
         draft_min_tokens: settings.llama_draft_min,
         draft_p_min: settings.llama_draft_p_min,
@@ -2383,6 +2640,8 @@ mod tests {
             vision_tensor_count: 0,
             vision_markers: Vec::new(),
             vision_family: family.map(str::to_string),
+            nextn_layers: 0,
+            mtp_head: None,
         }
     }
 
@@ -2765,7 +3024,7 @@ mod tests {
         );
         let infos = vec![main.clone(), matching.clone(), mismatched.clone()];
 
-        let pairing = pair_with_infos(&main, &infos, "", "", None, None);
+        let pairing = pair_with_infos(&main, &infos, "", "", "", None, None);
         assert!(pairing.vision.missing);
         assert_eq!(
             pairing
@@ -2784,7 +3043,7 @@ mod tests {
             .unwrap()
             .compatible);
 
-        let bound = pair_with_infos(&main, &infos, &matching.path, "", None, None);
+        let bound = pair_with_infos(&main, &infos, &matching.path, "", "", None, None);
         assert!(!bound.vision.missing);
         assert_eq!(bound.vision.bound_path.as_deref(), Some(matching.path.as_str()));
     }
@@ -2853,6 +3112,152 @@ mod tests {
         assert!(check.combined_size_bytes > 0);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_bundle_accepts_a_nextn_mtp_head_and_rejects_plain_files() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-mtp-bundle-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).expect("create test root");
+        let main_path = root.join("main.gguf");
+        let head_path = root.join("mtp-main-q8_0.gguf");
+        let plain_path = root.join("mtp-plain-q8_0.gguf");
+
+        let mut main = header(1, 2);
+        push_kv_string(&mut main, "general.architecture", "qwen2");
+        push_tokens(&mut main, "tokenizer.ggml.tokens", &["a", "b"]);
+        push_tensor(&mut main, "token_embd.weight", &[8, 2], 12);
+        fs::write(&main_path, main).expect("write main model");
+
+        let mut head = header(0, 2);
+        push_kv_string(&mut head, "general.architecture", "qwen2");
+        push_kv_u32(&mut head, "qwen2.nextn_predict_layers", 1);
+        fs::write(&head_path, head).expect("write MTP head");
+
+        let mut plain = header(0, 1);
+        push_kv_string(&mut plain, "general.architecture", "qwen2");
+        fs::write(&plain_path, plain).expect("write plain file");
+
+        let bundle = ModelBundle {
+            main_model_path: main_path.to_string_lossy().to_string(),
+            mtp_path: head_path.to_string_lossy().to_string(),
+            ..ModelBundle::default()
+        };
+        let check = validate_bundle(&bundle);
+        assert!(check.ok, "{:?}", check.errors);
+        assert!(check.mtp.is_some());
+
+        let plain_bundle = ModelBundle {
+            mtp_path: plain_path.to_string_lossy().to_string(),
+            ..bundle
+        };
+        let check = validate_bundle(&plain_bundle);
+        assert!(!check.ok);
+        assert!(
+            check
+                .errors
+                .iter()
+                .any(|error| error.contains("does not declare MTP")),
+            "{:?}",
+            check.errors
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_the_repo_for_a_model_downloaded_into_a_publisher_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-repo-lookup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let folder = root.join("Chungulus").join("Qwen4-MTP-GGUF");
+        fs::create_dir_all(&folder).expect("create model folder");
+        let model = folder.join("Qwen4-Target-Q4_K_M.gguf");
+        fs::write(&model, b"GGUF").expect("write model file");
+        crate::system::record_download(
+            &root,
+            crate::system::DownloadRecord {
+                repo: "Chungulus/Qwen4-MTP-GGUF".into(),
+                quant: "Q4_K_M".into(),
+                files: vec!["Qwen4-Target-Q4_K_M.gguf".into()],
+                saved_at: "0".into(),
+                size_bytes: 4,
+                checksums: Default::default(),
+            },
+        );
+
+        assert_eq!(
+            repo_for_path(&root, &model.to_string_lossy()),
+            Some("Chungulus/Qwen4-MTP-GGUF".into())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pairs_a_detached_mtp_head_only_when_it_declares_nextn_layers() {
+        let main = info(
+            "/models/Qwen4-35B-A3B-Target-Q4_K_M.gguf",
+            ModelRole::MainLlm,
+            Some("qwen4"),
+            Some(248_320),
+            35_000_000_000,
+            21_000_000_000,
+            None,
+        );
+        let mut head = info(
+            "/models/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+            ModelRole::MainLlm,
+            Some("qwen4"),
+            None,
+            1_000_000,
+            147_881_984,
+            None,
+        );
+        head.nextn_layers = 1;
+        let plain = info(
+            "/models/mtp-Qwen4-plain.gguf",
+            ModelRole::MainLlm,
+            Some("qwen4"),
+            None,
+            1_000_000,
+            10_000_000,
+            None,
+        );
+
+        let pairing = pair_with_infos(
+            &main,
+            &[main.clone(), head.clone(), plain.clone()],
+            "",
+            "",
+            "",
+            None,
+            None,
+        );
+        assert_eq!(
+            pairing
+                .mtp
+                .recommended
+                .as_ref()
+                .map(|candidate| candidate.path.as_str()),
+            Some(head.path.as_str())
+        );
+        assert!(pairing.mtp.candidates.iter().any(|candidate| {
+            candidate.path == plain.path && !candidate.compatible
+        }));
+
+        let bound = pair_with_infos(
+            &main,
+            &[main.clone(), head.clone()],
+            "",
+            "",
+            &head.path,
+            None,
+            None,
+        );
+        assert_eq!(bound.mtp.bound_path.as_deref(), Some(head.path.as_str()));
+        assert!(bound.mtp.message.contains("MTP ready"));
     }
 
     #[test]
@@ -2958,6 +3363,8 @@ mod tests {
             vision_tensor_count: 0,
             vision_markers: Vec::new(),
             vision_family: None,
+            nextn_layers: 0,
+            mtp_head: None,
         }
     }
 
@@ -2972,7 +3379,7 @@ mod tests {
 
         // The path is set but never inspected, so the pairing must say why it
         // is unusable instead of pretending the model has no projector.
-        let pairing = pair_with_infos(&main, &[], projector_path, "", None, None);
+        let pairing = pair_with_infos(&main, &[], projector_path, "", "", None, None);
         assert!(pairing.vision.bound_path.is_none());
         assert!(pairing.vision.missing);
         assert!(
@@ -2984,7 +3391,7 @@ mod tests {
         // Once the companion scan includes the configured file, the same
         // settings bind it.
         let projector = fake_info(projector_path, ModelRole::Mmproj);
-        let pairing = pair_with_infos(&main, &[projector], projector_path, "", None, None);
+        let pairing = pair_with_infos(&main, &[projector], projector_path, "", "", None, None);
         assert_eq!(pairing.vision.bound_path.as_deref(), Some(projector_path));
         assert!(!pairing.vision.missing);
         assert!(pairing.vision.message.starts_with("Vision ready"));

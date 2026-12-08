@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { selectedLaunch } from "./engine-controller";
+import { effectiveSpecType, selectedLaunch } from "./engine-controller";
 import type { ActiveEngineInfo, EngineSnapshot } from "../types";
 
 function snapshot(patch: Partial<EngineSnapshot> = {}): EngineSnapshot {
@@ -30,6 +30,25 @@ function active(kind: ActiveEngineInfo["kind"]): ActiveEngineInfo {
     started_at_ms: 1,
   };
 }
+
+describe("effectiveSpecType", () => {
+  it("claims draft-mtp only when a model can actually run it", () => {
+    expect(effectiveSpecType("mtp", "", "", null, true)).toBe("draft-mtp");
+    expect(effectiveSpecType("mtp", "", "", null, false)).toBeNull();
+    expect(effectiveSpecType("mtp", "", "/models/mtp-head.gguf", null, false)).toBe(
+      "draft-mtp",
+    );
+  });
+
+  it("keeps a draft model on its own mode even in MTP mode", () => {
+    expect(effectiveSpecType("mtp", "/models/draft.gguf", "", null, false)).toBe(
+      "draft-simple",
+    );
+    expect(
+      effectiveSpecType("mtp", "/models/draft.gguf", "", "draft-dflash", false),
+    ).toBe("draft-dflash");
+  });
+});
 
 describe("selectedLaunch", () => {
   it("is null while idle, even if the snapshot keeps the last model", () => {

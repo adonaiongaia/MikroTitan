@@ -327,7 +327,10 @@ export default function App() {
             />
           ) : null}
           {view === "library" ? (
-            <ModelLibraryView onUseModel={useModel} />
+            <ModelLibraryView
+              onUseModel={useModel}
+              onStartDownload={downloads.start}
+            />
           ) : null}
           {view === "compiler" ? (
             <ConverterView converter={converter} onUseModel={useModel} />

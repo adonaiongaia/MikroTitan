@@ -19,13 +19,14 @@ import type {
   HfDraftHint,
   HfMmprojFile,
   HfModel,
+  HfMtpFile,
   HfQuant,
   HardwareProfile,
   ModelFitEstimate,
 } from "../../types";
 import { Button } from "../ui/Button";
 import { ProgressBar } from "../ui/ProgressBar";
-import { FitBadge } from "./FitBadge";
+import { FitBadge, fitBadgeCopy } from "./FitBadge";
 
 interface DownloadDialogProps {
   model: HfModel;
@@ -39,6 +40,7 @@ interface DownloadDialogProps {
   onDownload: (
     quant: HfQuant,
     mmproj?: HfMmprojFile,
+    mtp?: HfMtpFile,
     autoCompile?: boolean,
   ) => Promise<string>;
   onPause: (id: string) => void;
@@ -65,6 +67,9 @@ export function DownloadDialog({
   const [projectors, setProjectors] = useState<HfMmprojFile[]>([]);
   const [selectedMmproj, setSelectedMmproj] = useState<string | null>(null);
   const [includeMmproj, setIncludeMmproj] = useState(false);
+  const [mtpHeads, setMtpHeads] = useState<HfMtpFile[]>([]);
+  const [selectedMtp, setSelectedMtp] = useState<string | null>(null);
+  const [includeMtp, setIncludeMtp] = useState(false);
   const [draftHint, setDraftHint] = useState<HfDraftHint | null>(null);
   const [loading, setLoading] = useState(model.quants.length === 0);
   const [starting, setStarting] = useState(false);
@@ -104,6 +109,11 @@ export function DownloadDialog({
           bundles.recommended_mmproj ?? bundles.available_mmproj[0]?.path ?? null;
         setSelectedMmproj(recommended);
         setIncludeMmproj(Boolean(recommended));
+        const recommendedMtp =
+          bundles.recommended_mtp ?? bundles.available_mtp[0]?.path ?? null;
+        setMtpHeads(bundles.available_mtp);
+        setSelectedMtp(recommendedMtp);
+        setIncludeMtp(Boolean(recommendedMtp));
       })
       .catch((err) => {
         if (!cancelled) setError(errorMessage(err));
@@ -172,12 +182,19 @@ export function DownloadDialog({
     () => projectors.find((projector) => projector.path === selectedMmproj),
     [projectors, selectedMmproj],
   );
+  const mtp = useMemo(
+    () => mtpHeads.find((head) => head.path === selectedMtp),
+    [mtpHeads, selectedMtp],
+  );
   const chosenMmproj = includeMmproj ? mmproj : undefined;
+  const chosenMtp = includeMtp ? mtp : undefined;
   const combinedBytes =
-    (active?.size_bytes ?? 0) + (chosenMmproj?.size ?? 0);
+    (active?.size_bytes ?? 0) +
+    (chosenMmproj?.size ?? 0) +
+    (chosenMtp?.size ?? 0);
   const activeFit = active ? fits[active.quant] ?? null : null;
-  // Both tiers above the RAM budget need Janas SSD streaming; the slow one is
-  // the same situation with a warning attached.
+  // Both streaming tiers above the RAM budget need a .jns before anything can
+  // stream; the slow one is the same situation with a drive warning attached.
   const exceedsRam =
     activeFit?.tier === "requires_ssd_streaming" ||
     activeFit?.tier === "tight_or_slow";
@@ -199,7 +216,8 @@ export function DownloadDialog({
       const id = await onDownload(
         active,
         chosenMmproj,
-        autoCompile && exceedsRam,
+        chosenMtp,
+        autoCompile && exceedsRam && active.format !== "jns",
       );
       setDownloadId(id);
     } catch (err) {
@@ -361,6 +379,11 @@ export function DownloadDialog({
                       <div className="min-w-0">
                         <p className="text-xs font-medium text-slate-200">
                           {quant.quant}
+                          {quant.format === "jns" ? (
+                            <span className="ml-1.5 rounded border border-violet-400/25 bg-violet-400/10 px-1 py-0.5 align-middle text-[8.5px] font-medium uppercase tracking-wider text-violet-300">
+                              Janas .jns
+                            </span>
+                          ) : null}
                         </p>
                         <p className="text-[10px] text-slate-500">
                           {quant.files.length} file
@@ -371,15 +394,18 @@ export function DownloadDialog({
                         <span className="font-mono text-[10px] text-slate-400">
                           {formatBytes(quant.size_bytes)}
                         </span>
-                        <FitBadge fit={fits[quant.quant] ?? null} />
+                        <FitBadge
+                          fit={fits[quant.quant] ?? null}
+                          format={quant.format}
+                        />
                       </div>
                     </button>
                   ))
                 ) : (
                   <p className="rounded-xl border border-white/5 bg-white/[0.02] px-3 py-6 text-center text-[11px] text-slate-500">
                     {loading
-                      ? "Looking for GGUF files…"
-                      : "This repository has no convertible GGUF files."}
+                      ? "Looking for GGUF and .jns files…"
+                      : "This repository has no GGUF or .jns model files."}
                   </p>
                 )}
               </div>
@@ -435,6 +461,57 @@ export function DownloadDialog({
                   </select>
                 ) : null}
 
+                <div className="border-t border-white/5 pt-2">
+                  <div className="flex items-start justify-between gap-3">
+                    <label
+                      className={cn(
+                        "flex min-w-0 items-start gap-2",
+                        !mtpHeads.length && "opacity-50",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={includeMtp && mtpHeads.length > 0}
+                        disabled={!mtpHeads.length}
+                        onChange={(event) => setIncludeMtp(event.target.checked)}
+                        className="mt-0.5 h-3.5 w-3.5 accent-current text-acid-400"
+                      />
+                      <span className="min-w-0">
+                        <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
+                          <Sparkles className="h-3 w-3 text-violet-300" />
+                          Include MTP head
+                        </span>
+                        <span className="mt-0.5 block text-[9.5px] leading-4 text-slate-500">
+                          {mtpHeads.length
+                            ? `${mtpHeads.length} MTP head${mtpHeads.length === 1 ? "" : "s"} in this repo. A target GGUF without built-in NextN layers needs this file for speculative decoding.`
+                            : "This repository has no separate MTP head. Speculation stays off unless the model carries its own heads."}
+                        </span>
+                      </span>
+                    </label>
+                    {chosenMtp ? (
+                      <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                        +{formatBytes(chosenMtp.size)}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {mtpHeads.length ? (
+                    <select
+                      value={selectedMtp ?? ""}
+                      onChange={(event) => setSelectedMtp(event.target.value)}
+                      disabled={!includeMtp}
+                      className="field !py-1.5 font-mono text-[10.5px] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {mtpHeads.map((head) => (
+                        <option key={head.path} value={head.path}>
+                          {head.path} · {head.quant} · {formatBytes(head.size)}
+                          {head.recommended ? " · recommended" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  ) : null}
+                </div>
+
                 {draftHint ? (
                   <div className="flex items-start gap-2 rounded-lg border border-violet-400/15 bg-violet-400/5 px-2.5 py-2 text-[9.5px] leading-4 text-violet-200/80">
                     <Sparkles className="mt-0.5 h-3 w-3 shrink-0" />
@@ -452,7 +529,7 @@ export function DownloadDialog({
                 ) : null}
               </div>
 
-              {exceedsRam ? (
+              {exceedsRam && active?.format !== "jns" ? (
                 <label className="flex items-start gap-2 rounded-xl border border-amber-400/25 bg-amber-400/5 px-3 py-2.5">
                   <input
                     type="checkbox"
@@ -499,6 +576,14 @@ export function DownloadDialog({
                           </span>
                         </p>
                       ) : null}
+                      {chosenMtp ? (
+                        <p className="truncate text-violet-300/60">
+                          {chosenMtp.path}{" "}
+                          <span className="text-slate-700">
+                            ({formatBytes(chosenMtp.size)})
+                          </span>
+                        </p>
+                      ) : null}
                     </div>
                   </div>
 
@@ -526,9 +611,9 @@ export function DownloadDialog({
                     </div>
                     {activeFit ? (
                       <div className="mt-2 flex items-start gap-2">
-                        <FitBadge fit={activeFit} />
+                        <FitBadge fit={activeFit} format={active?.format} />
                         <p className="text-[9.5px] leading-4 text-slate-500">
-                          {activeFit.reason}
+                          {fitBadgeCopy(activeFit, active?.format).reason}
                         </p>
                       </div>
                     ) : null}
@@ -564,7 +649,8 @@ export function DownloadDialog({
                         </div>
                         <p className="mt-1.5 text-[9px] leading-4 text-slate-600">
                           Rough estimate: weights
-                          {chosenMmproj ? ", projector" : ""} and a 1.5 GiB
+                          {chosenMmproj ? ", projector" : ""}
+                          {chosenMtp ? ", MTP head" : ""} and a 1.5 GiB
                           margin for the KV cache and runtime. A
                           mixture-of-experts model streams unused experts from
                           disk, so resident RAM can be far lower.

@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  Download,
   Eye,
   Link2,
   Loader2,
@@ -12,12 +13,15 @@ import {
 import { useKeyboardShortcuts } from "../../hooks/useKeyboardShortcuts";
 import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
+import { isPathInRepoFolder } from "../../lib/companion-paths";
 import { errorMessage, formatBytes, formatParameters } from "../../lib/format";
 import type {
   BundleCheck,
   CompanionCandidate,
   CompanionPairing,
+  DownloadRequest,
   GgufCompanionInfo,
+  HfRepoBundles,
   ModelBundle,
 } from "../../types";
 import { Button } from "../ui/Button";
@@ -28,6 +32,7 @@ interface CompanionDrawerProps {
   onClose: () => void;
   onUse: (mainPath: string) => Promise<void>;
   onChanged: () => void;
+  onStartDownload: (request: DownloadRequest) => Promise<string>;
 }
 
 export function CompanionDrawer({
@@ -36,12 +41,16 @@ export function CompanionDrawer({
   onClose,
   onUse,
   onChanged,
+  onStartDownload,
 }: CompanionDrawerProps) {
   const [mmproj, setMmproj] = useState(
     pairing.vision.bound_path ?? pairing.vision.recommended?.path ?? "",
   );
   const [draft, setDraft] = useState(
     pairing.draft.bound_path ?? pairing.draft.recommended?.path ?? "",
+  );
+  const [mtp, setMtp] = useState(
+    pairing.mtp.bound_path ?? pairing.mtp.recommended?.path ?? "",
   );
   const [draftMax, setDraftMax] = useState(8);
   const [name, setName] = useState(
@@ -50,7 +59,44 @@ export function CompanionDrawer({
   const [check, setCheck] = useState<BundleCheck | null>(null);
   const [testing, setTesting] = useState(false);
   const [using, setUsing] = useState(false);
+  const [repoInput, setRepoInput] = useState(pairing.repo ?? "");
+  const [remote, setRemote] = useState<HfRepoBundles | null>(null);
+  const [remoteBusy, setRemoteBusy] = useState(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [downloadingPath, setDownloadingPath] = useState<string | null>(null);
+  const [startedLabels, setStartedLabels] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [draftBundles, setDraftBundles] = useState<HfRepoBundles | null>(null);
+  const [draftRepoInput, setDraftRepoInput] = useState("");
+  const [draftQuant, setDraftQuant] = useState("");
+  const [draftBusy, setDraftBusy] = useState(false);
+  const [downloadNote, setDownloadNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // The pairing already knows the source repository for models downloaded by
+  // the app. Load its sidecars immediately so the download options are visible
+  // without re-downloading the weights first.
+  useEffect(() => {
+    const repo = pairing.repo?.trim();
+    if (!repo) return;
+    let cancelled = false;
+    setRemoteBusy(true);
+    api
+      .inspectRepoBundles(repo)
+      .then((bundles) => {
+        if (!cancelled) setRemote(bundles);
+      })
+      .catch((err) => {
+        if (!cancelled) setRemoteError(errorMessage(err));
+      })
+      .finally(() => {
+        if (!cancelled) setRemoteBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pairing.repo]);
 
   // Escape closes this drawer before the global shortcut fallback can cancel
   // a background chat stream. Activation is not interrupted.
@@ -92,10 +138,30 @@ export function CompanionDrawer({
 
   const mmprojInfo = models.find((model) => model.path === mmproj) ?? null;
   const draftInfo = models.find((model) => model.path === draft) ?? null;
+  const mtpInfo = models.find((model) => model.path === mtp) ?? null;
   const combined =
     pairing.main.byte_size +
     (mmprojInfo?.byte_size ?? 0) +
-    (draftInfo?.byte_size ?? 0);
+    (draftInfo?.byte_size ?? 0) +
+    (mtpInfo?.byte_size ?? 0);
+
+  const draftHint = remote?.draft_hint ?? null;
+  // This drawer serves GGUF models, so only a GGUF head can be paired.
+  const ggufMtpHeads =
+    remote?.available_mtp.filter((head) =>
+      head.path.toLowerCase().endsWith(".gguf"),
+    ) ?? [];
+  const draftQuants =
+    draftBundles?.quants.filter((quant) => quant.format !== "jns") ?? [];
+  const selectedDraft =
+    draftQuants.find((quant) => quant.quant === draftQuant) ??
+    draftQuants[0] ??
+    null;
+  const draftLabel =
+    draftBundles && selectedDraft
+      ? `${draftBundles.repo} · ${selectedDraft.quant}`
+      : "";
+  const draftStarted = Boolean(draftLabel) && startedLabels.has(draftLabel);
 
   const bundle: ModelBundle = {
     id: pairing.active_bundle_id ?? "",
@@ -103,6 +169,7 @@ export function CompanionDrawer({
     main_model_path: pairing.main.path,
     mmproj_path: mmproj,
     draft_model_path: draft,
+    mtp_path: mtp,
     draft_max_tokens: draftMax,
     draft_min_tokens: 0,
     draft_p_min: 0.75,
@@ -119,6 +186,80 @@ export function CompanionDrawer({
       setError(errorMessage(err));
     } finally {
       setTesting(false);
+    }
+  };
+
+  // A filename alone is not enough: another model's projector or head may
+  // share the same basename. A downloaded companion only counts when its local
+  // path is inside this repository's folder.
+  const inRepoFolder = (repo: string, path: string) =>
+    models.some((model) => isPathInRepoFolder(model.path, repo, path));
+
+  const inspectRepo = async () => {
+    const repo = repoInput.trim();
+    if (!repo.includes("/")) {
+      setRemoteError(
+        "Use publisher/repository, for example Chungulus/Qwen4-35B-A3B-Uncensored-MTP-GGUF.",
+      );
+      return;
+    }
+    setRemoteBusy(true);
+    setRemoteError(null);
+    setDraftBundles(null);
+    setDraftQuant("");
+    try {
+      setRemote(await api.inspectRepoBundles(repo));
+    } catch (err) {
+      setRemote(null);
+      setRemoteError(errorMessage(err));
+    } finally {
+      setRemoteBusy(false);
+    }
+  };
+
+  const downloadFiles = async (
+    repo: string,
+    files: { path: string; size: number }[],
+    label: string,
+  ) => {
+    if (!files.length || startedLabels.has(label)) return;
+    setDownloadingPath(label);
+    setError(null);
+    setDownloadNote(null);
+    try {
+      await onStartDownload({ repo, files });
+      setStartedLabels((current) => new Set(current).add(label));
+      setDownloadNote(
+        `${label} is downloading. Rescan the library when it finishes, then pair it here.`,
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setDownloadingPath(null);
+    }
+  };
+
+  const loadDraftRepo = async (repo: string) => {
+    const trimmed = repo.trim();
+    if (!trimmed.includes("/")) {
+      setError(
+        "Use publisher/repository for the draft model, for example satellitedown/Qwen3.5-9B-RANA-abliterated-drafter-GGUF.",
+      );
+      return;
+    }
+    setDraftBusy(true);
+    setError(null);
+    setDraftBundles(null);
+    try {
+      const bundles = await api.inspectRepoBundles(trimmed);
+      const quants = bundles.quants.filter((quant) => quant.format !== "jns");
+      setDraftRepoInput(trimmed);
+      setDraftBundles(bundles);
+      setDraftQuant(quants[0]?.quant ?? "");
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setDraftBusy(false);
     }
   };
 
@@ -197,6 +338,19 @@ export function CompanionDrawer({
         </div>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          {error ? (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-400/20 bg-rose-500/5 px-3 py-2 text-[10px] leading-4 text-rose-300">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{error}</span>
+            </div>
+          ) : null}
+
+          {downloadNote ? (
+            <p className="rounded-xl border border-sky-400/20 bg-sky-400/5 px-3 py-2 text-[10px] leading-4 text-sky-200/80">
+              {downloadNote}
+            </p>
+          ) : null}
+
           <div className="rounded-xl border border-white/5 bg-white/[0.02] p-3">
             <p className="label">Bundle name</p>
             <input
@@ -206,6 +360,209 @@ export function CompanionDrawer({
               placeholder="My smart bundle"
             />
           </div>
+
+          <section className="space-y-2.5 rounded-xl border border-sky-400/15 bg-sky-400/[0.03] p-3">
+            <div className="flex items-start gap-2">
+              <Download className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-300" />
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-slate-200">
+                  Download missing companions
+                </p>
+                <p className="mt-0.5 text-[9px] leading-4 text-slate-500">
+                  Add a projector, MTP head or spec-decode draft without
+                  re-downloading this model&apos;s weights.
+                </p>
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <input
+                value={repoInput}
+                onChange={(event) => setRepoInput(event.target.value)}
+                className="field !py-1.5 font-mono text-[10px]"
+                placeholder="publisher/model-GGUF"
+                aria-label="Hugging Face repository"
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                busy={remoteBusy}
+                onClick={() => void inspectRepo()}
+                icon={<Link2 className="h-3 w-3" />}
+              >
+                Inspect
+              </Button>
+            </div>
+            {remoteError ? (
+              <p className="text-[9.5px] leading-4 text-rose-300">
+                {remoteError}
+              </p>
+            ) : null}
+            {remote && repoInput.trim() !== remote.repo ? (
+              <p className="text-[9px] leading-4 text-amber-300/80">
+                Press Inspect to load the repository in the field; the files
+                below still belong to {remote.repo}.
+              </p>
+            ) : null}
+            {remote ? (
+              <div className="space-y-2.5">
+                <div className="space-y-1">
+                  <p className="text-[8.5px] uppercase tracking-wider text-slate-600">
+                    Vision projectors
+                  </p>
+                  {remote.available_mmproj.length ? (
+                    remote.available_mmproj.map((projector) => (
+                      <RemoteAssetRow
+                        key={projector.path}
+                        path={projector.path}
+                        quant={projector.quant}
+                        size={projector.size}
+                        downloaded={inRepoFolder(
+                          remote.repo,
+                          projector.path,
+                        )}
+                        busy={downloadingPath === projector.path}
+                        started={startedLabels.has(projector.path)}
+                        onDownload={() =>
+                          void downloadFiles(
+                            remote.repo,
+                            [{ path: projector.path, size: projector.size }],
+                            projector.path,
+                          )
+                        }
+                      />
+                    ))
+                  ) : (
+                    <p className="text-[9px] text-slate-600">
+                      No projector in this repository.
+                    </p>
+                  )}
+                </div>
+
+                <div className="space-y-1">
+                  <p className="text-[8.5px] uppercase tracking-wider text-slate-600">
+                    MTP heads
+                  </p>
+                  {ggufMtpHeads.length ? (
+                    ggufMtpHeads.map((head) => (
+                      <RemoteAssetRow
+                        key={head.path}
+                        path={head.path}
+                        quant={head.quant}
+                        size={head.size}
+                        downloaded={inRepoFolder(remote.repo, head.path)}
+                        busy={downloadingPath === head.path}
+                        started={startedLabels.has(head.path)}
+                        onDownload={() =>
+                          void downloadFiles(
+                            remote.repo,
+                            [{ path: head.path, size: head.size }],
+                            head.path,
+                          )
+                        }
+                      />
+                    ))
+                  ) : (
+                    <p className="text-[9px] text-slate-600">
+                      No separate MTP head in this repository.
+                    </p>
+                  )}
+                </div>
+
+                <div className="space-y-1.5 border-t border-white/5 pt-2">
+                  <p className="text-[8.5px] uppercase tracking-wider text-slate-600">
+                    Spec-decode draft model
+                  </p>
+                  {draftHint ? (
+                    <p className="text-[9px] leading-4 text-slate-500">
+                      {draftHint.reason}{" "}
+                      <span className="font-mono text-slate-400">
+                        {draftHint.repo_id}
+                      </span>{" "}
+                      · {draftHint.size_label}
+                    </p>
+                  ) : (
+                    <p className="text-[9px] leading-4 text-slate-600">
+                      No same-publisher draft was found. Load a draft
+                      repository below, or search for one in Models.
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      value={draftRepoInput}
+                      onChange={(event) =>
+                        setDraftRepoInput(event.target.value)
+                      }
+                      className="field min-w-0 flex-1 !py-1.5 font-mono text-[10px]"
+                      placeholder={draftHint?.repo_id ?? "publisher/draft-GGUF"}
+                      aria-label="Draft model repository"
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      busy={draftBusy}
+                      onClick={() => void loadDraftRepo(draftRepoInput)}
+                    >
+                      Load
+                    </Button>
+                    {draftHint ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        busy={draftBusy}
+                        onClick={() => void loadDraftRepo(draftHint.repo_id)}
+                      >
+                        Use suggestion
+                      </Button>
+                    ) : null}
+                  </div>
+                  {draftBundles ? (
+                    draftQuants.length ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={draftQuant}
+                          onChange={(event) =>
+                            setDraftQuant(event.target.value)
+                          }
+                          className="field !w-auto !py-1.5 font-mono text-[10px]"
+                        >
+                          {draftQuants.map((quant) => (
+                            <option key={quant.quant} value={quant.quant}>
+                              {quant.quant} · {formatBytes(quant.size_bytes)}
+                            </option>
+                          ))}
+                        </select>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={!selectedDraft || draftStarted}
+                          busy={downloadingPath === draftLabel}
+                          onClick={() => {
+                            if (!selectedDraft) return;
+                            void downloadFiles(
+                              draftBundles.repo,
+                              selectedDraft.files,
+                              draftLabel,
+                            );
+                          }}
+                          icon={<Download className="h-3 w-3" />}
+                        >
+                          {draftStarted ? "Started" : "Download draft"}
+                        </Button>
+                      </div>
+                    ) : (
+                      <p className="text-[9px] text-slate-600">
+                        No GGUF build in {draftBundles.repo}.
+                      </p>
+                    )
+                  ) : null}
+                </div>
+              </div>
+            ) : remoteBusy ? (
+              <p className="text-[9px] text-slate-600">
+                Reading {repoInput}…
+              </p>
+            ) : null}
+          </section>
 
           <section className="space-y-2">
             <div className="flex items-center justify-between">
@@ -286,7 +643,10 @@ export function CompanionDrawer({
             </p>
             <select
               value={draft}
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                if (event.target.value) setMtp("");
+              }}
               className="field !py-1.5 font-mono text-[10.5px]"
             >
               <option value="">No draft model</option>
@@ -329,6 +689,53 @@ export function CompanionDrawer({
             </p>
           </section>
 
+          <section className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
+                <Sparkles className="h-3.5 w-3.5 text-violet-300" /> MTP head
+              </span>
+              <span className="text-[9.5px] text-slate-600">
+                {pairing.mtp.candidates.length} mtp-*.gguf
+              </span>
+            </div>
+            <p
+              className={cn(
+                "rounded-lg border px-2.5 py-2 text-[9.5px] leading-4",
+                pairing.mtp.bound_path || pairing.main.nextn_layers > 0
+                  ? "border-violet-400/20 bg-violet-400/5 text-violet-200/80"
+                  : "border-white/5 bg-white/[0.02] text-slate-500",
+              )}
+            >
+              {pairing.mtp.message}
+            </p>
+            <select
+              value={mtp}
+              onChange={(event) => {
+                setMtp(event.target.value);
+                if (event.target.value) setDraft("");
+              }}
+              className="field !py-1.5 font-mono text-[10.5px]"
+            >
+              <option value="">
+                {pairing.main.nextn_layers > 0
+                  ? "Built-in MTP layers (no file)"
+                  : "No MTP head"}
+              </option>
+              {pairing.mtp.candidates.map((candidate) => (
+                <option key={candidate.path} value={candidate.path}>
+                  {candidate.file_name} · {candidate.quant}
+                  {candidate.compatible
+                    ? " · usable MTP head"
+                    : ` · ${candidate.reasons[0] ?? "not usable"}`}
+                </option>
+              ))}
+            </select>
+            <p className="text-[9px] leading-4 text-slate-600">
+              A detached MTP head shares llama.cpp&apos;s speculative slot with
+              a draft model. Selecting one clears the other.
+            </p>
+          </section>
+
           {check ? (
             <div
               className={cn(
@@ -357,16 +764,9 @@ export function CompanionDrawer({
             </div>
           ) : null}
 
-          {error ? (
-            <div className="flex items-start gap-2 rounded-xl border border-rose-400/20 bg-rose-500/5 px-3 py-2 text-[10px] leading-4 text-rose-300">
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>{error}</span>
-            </div>
-          ) : null}
-
           <div className="rounded-xl border border-white/5 bg-white/[0.02] p-3">
             <p className="label">Combined memory footprint</p>
-            <div className="mt-2 grid grid-cols-3 gap-2 text-[10px]">
+            <div className="mt-2 grid grid-cols-2 gap-2 text-[10px] sm:grid-cols-4">
               <Footprint
                 label="Main"
                 value={formatBytes(pairing.main.byte_size)}
@@ -381,10 +781,15 @@ export function CompanionDrawer({
                 value={draftInfo ? formatBytes(draftInfo.byte_size) : "—"}
                 accent={Boolean(draftInfo)}
               />
+              <Footprint
+                label="MTP head"
+                value={mtpInfo ? formatBytes(mtpInfo.byte_size) : "—"}
+                accent={Boolean(mtpInfo)}
+              />
             </div>
             <div className="mt-2 flex items-center justify-between border-t border-white/5 pt-2">
               <span className="text-[10px] text-slate-500">
-                Main + Draft + MMPROJ
+                Main + MMPROJ + Draft + MTP
               </span>
               <span className="font-mono text-[11px] text-slate-200">
                 {formatBytes(combined)}
@@ -401,8 +806,8 @@ export function CompanionDrawer({
 
         <div className="flex items-center justify-between gap-3 border-t border-white/5 bg-ink-850/60 px-5 py-3.5">
           <p className="text-[9.5px] text-slate-600">
-            Activation sets the llama.cpp model, projector and draft model, then
-            restarts the engine.
+            Activation sets the llama.cpp model, projector, draft and MTP head,
+            then restarts the engine.
           </p>
           <div className="flex items-center gap-2">
             <Button
@@ -432,6 +837,49 @@ export function CompanionDrawer({
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+function RemoteAssetRow({
+  path,
+  quant,
+  size,
+  busy,
+  downloaded,
+  started,
+  onDownload,
+}: {
+  path: string;
+  quant: string;
+  size: number;
+  busy: boolean;
+  downloaded: boolean;
+  started: boolean;
+  onDownload: () => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-2 rounded-lg border border-white/5 bg-ink-950/50 px-2 py-1.5">
+      <span className="min-w-0 truncate font-mono text-[9.5px] text-slate-400">
+        {path} · {quant} · {formatBytes(size)}
+      </span>
+      {downloaded ? (
+        <span className="shrink-0 text-[9px] text-emerald-300/80">
+          In library
+        </span>
+      ) : started ? (
+        <span className="shrink-0 text-[9px] text-sky-300/80">Started</span>
+      ) : (
+        <Button
+          size="sm"
+          variant="secondary"
+          busy={busy}
+          onClick={onDownload}
+          icon={<Download className="h-3 w-3" />}
+        >
+          Download
+        </Button>
+      )}
     </div>
   );
 }

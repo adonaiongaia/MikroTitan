@@ -813,6 +813,15 @@ export interface HfQuant {
   quant: string;
   files: HfFile[];
   size_bytes: number;
+  /** `gguf` for convertible weights, `jns` for a pre-converted Janas build. */
+  format?: "gguf" | "jns" | string;
+}
+
+export interface HfMtpFile {
+  path: string;
+  size: number;
+  quant: string;
+  recommended: boolean;
 }
 
 export interface HfMmprojFile {
@@ -828,12 +837,14 @@ export interface HfDraftHint {
   reason: string;
 }
 
-/** A repository split into main quants, vision projectors and a draft hint. */
+/** A repository split into main builds, projectors, MTP heads and a draft hint. */
 export interface HfRepoBundles {
   repo: string;
   quants: HfQuant[];
   available_mmproj: HfMmprojFile[];
   recommended_mmproj: string | null;
+  available_mtp: HfMtpFile[];
+  recommended_mtp: string | null;
   draft_hint: HfDraftHint | null;
 }
 
@@ -1103,6 +1114,10 @@ export interface GgufCompanionInfo {
   vision_tensor_count: number;
   vision_markers: string[];
   vision_family: string | null;
+  /** `<architecture>.nextn_predict_layers`: built-in MTP heads, 0 when absent. */
+  nextn_layers: number;
+  /** A detached `mtp-*.gguf` beside this file that the launch pairs automatically. */
+  mtp_head: string | null;
 }
 
 export interface CompanionCandidate {
@@ -1135,10 +1150,18 @@ export interface DraftPairing {
   combined_bytes: number;
 }
 
+export interface MtpPairing {
+  bound_path: string | null;
+  recommended: CompanionCandidate | null;
+  candidates: CompanionCandidate[];
+  message: string;
+}
+
 export interface CompanionPairing {
   main: GgufCompanionInfo;
   vision: VisionPairing;
   draft: DraftPairing;
+  mtp: MtpPairing;
   combined_size_bytes: number;
   estimated_runtime_bytes: number;
   estimated_ram_bytes: number;
@@ -1159,6 +1182,8 @@ export interface ModelBundle {
   main_model_path: string;
   mmproj_path: string;
   draft_model_path: string;
+  /** A detached mtp-*.gguf; shares the speculative slot with the draft. */
+  mtp_path: string;
   draft_max_tokens: number;
   draft_min_tokens: number;
   draft_p_min: number;
@@ -1173,6 +1198,7 @@ export interface BundleCheck {
   main: GgufCompanionInfo | null;
   mmproj: GgufCompanionInfo | null;
   draft: GgufCompanionInfo | null;
+  mtp: GgufCompanionInfo | null;
   combined_size_bytes: number;
   estimated_runtime_bytes: number;
 }
@@ -1333,6 +1359,10 @@ export interface AgentCompaction {
   pinned_files?: string[];
   /** Characters in the pinned block. */
   pinned_chars?: number;
+  /** Full bounded compaction memory, kept for a manual handoff. */
+  memory?: string;
+  /** The compaction also refreshed `.MikroTitan/handoff.md`. */
+  handoff_written?: boolean;
   created_at: number;
 }
 
@@ -1394,8 +1424,43 @@ export interface AgentTrace {
   changes: AgentChangedFile[];
   /** Canonical workspace root pinned when this run started. */
   workspace_root: string;
+  /** The stop or compaction refreshed `.MikroTitan/handoff.md`. */
+  handoff_written?: boolean;
   started_at: number;
   finished_at: number | null;
+}
+
+/** Bounded resume checkpoint at `<workspace>/.MikroTitan/handoff.md`. */
+export interface AgentHandoffInfo {
+  content: string;
+  /** ISO-8601 timestamp from the file's modification time. */
+  updated_at: string;
+  byte_size: number;
+}
+
+export interface AgentHandoffStepInput {
+  tool: string;
+  status: AgentStepStatus;
+  output?: string | null;
+}
+
+/** The bounded slice of a finished trace the handoff writer accepts. */
+export interface AgentHandoffTraceInput {
+  status: AgentRunStatus;
+  stop_reason: string | null;
+  plan: string[];
+  steps: AgentHandoffStepInput[];
+  /** Every changed workspace-relative path, already deduplicated. */
+  files: string[];
+}
+
+export interface AgentHandoffWriteRequest {
+  chat_id: string;
+  workspace_path: string;
+  goal: string;
+  /** Latest compaction memory, reused as settled decisions. */
+  memory: string;
+  trace: AgentHandoffTraceInput;
 }
 
 /** Persisted per machine, next to the sampling preferences. */
@@ -1560,6 +1625,9 @@ export interface AgentCompactEvent {
   pinned?: boolean;
   pinned_files?: string[];
   pinned_chars?: number;
+  /** Full compaction memory; `summary` stays clipped for display. */
+  memory?: string;
+  handoff_written?: boolean;
 }
 
 export interface AgentDoneEvent {
@@ -1577,6 +1645,8 @@ export interface AgentDoneEvent {
   workspace_root?: string | null;
   /** Chunks returned by `search_knowledge_base` during the run. */
   rag_sources?: RagChunk[];
+  /** The stop also refreshed `.MikroTitan/handoff.md`. */
+  handoff_written?: boolean;
 }
 
 export interface AgentErrorEvent {

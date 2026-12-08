@@ -23,6 +23,7 @@ import { cn } from "../../lib/cn";
 import { errorMessage, formatBytes, formatRelativeDate } from "../../lib/format";
 import type {
   CompanionPairing,
+  DownloadRequest,
   LibraryCompanions,
   LibraryDisk,
   LibraryModel,
@@ -35,9 +36,13 @@ import { ModelImportDialog } from "./ModelImportDialog";
 
 interface ModelLibraryViewProps {
   onUseModel: (path: string) => Promise<void>;
+  onStartDownload: (request: DownloadRequest) => Promise<string>;
 }
 
-export function ModelLibraryView({ onUseModel }: ModelLibraryViewProps) {
+export function ModelLibraryView({
+  onUseModel,
+  onStartDownload,
+}: ModelLibraryViewProps) {
   const [models, setModels] = useState<LibraryModel[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -144,11 +149,17 @@ export function ModelLibraryView({ onUseModel }: ModelLibraryViewProps) {
     setQuickPairing(item.main.path);
     setError(null);
     try {
+      const draft =
+        item.draft.bound_path ?? item.draft.recommended?.path ?? null;
+      const mtp = draft
+        ? null
+        : (item.mtp.bound_path ?? item.mtp.recommended?.path ?? null);
       await api.pairModelCompanions(
         item.main.path,
         candidate.path,
-        item.draft.bound_path ?? item.draft.recommended?.path ?? null,
+        draft,
         8,
+        mtp,
       );
       await onUseModel(item.main.path);
     } catch (err) {
@@ -285,7 +296,7 @@ export function ModelLibraryView({ onUseModel }: ModelLibraryViewProps) {
                         : ""}
                     </p>
                     <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                      <FitBadge fit={model.fit} />
+                      <FitBadge fit={model.fit} format={model.format} />
                     </div>
                     {model.thinking || model.tools ? (
                       <div className="mt-1 flex flex-wrap items-center gap-1">
@@ -403,7 +414,7 @@ export function ModelLibraryView({ onUseModel }: ModelLibraryViewProps) {
                     {pairingByMain.has(model.path) ? (
                       <button
                         type="button"
-                        title="Choose and test the projector and draft model for this bundle"
+                        title="Choose and test the projector, draft and MTP head for this bundle"
                         onClick={() => {
                           const item = pairingByMain.get(model.path);
                           if (item) setPairing(item);
@@ -473,6 +484,7 @@ export function ModelLibraryView({ onUseModel }: ModelLibraryViewProps) {
           onClose={() => setPairing(null)}
           onUse={onUseModel}
           onChanged={() => void refresh()}
+          onStartDownload={onStartDownload}
         />
       ) : null}
     </div>
@@ -551,6 +563,20 @@ function CompanionRowBadges({
             Missing MMPROJ · Pair
           </button>
         )
+      ) : null}
+      {pairing.mtp.bound_path ? (
+        <span className="inline-flex items-center gap-1 rounded border border-violet-400/25 bg-violet-400/10 px-1.5 py-0.5 text-[8px] text-violet-200">
+          <Sparkles className="h-2.5 w-2.5" /> MTP head paired
+        </span>
+      ) : pairing.mtp.recommended ? (
+        <button
+          type="button"
+          onClick={onOpenPairing}
+          title={pairing.mtp.message}
+          className="inline-flex items-center gap-1 rounded border border-violet-400/20 bg-violet-400/5 px-1.5 py-0.5 text-[8px] text-violet-300 transition hover:bg-violet-400/10"
+        >
+          <Sparkles className="h-2.5 w-2.5" /> MTP head available · Pair
+        </button>
       ) : null}
       {draftPaired ? (
         <span className="inline-flex items-center gap-1 rounded border border-violet-400/25 bg-violet-400/10 px-1.5 py-0.5 text-[8px] text-violet-200">

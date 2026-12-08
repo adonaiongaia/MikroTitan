@@ -20,6 +20,11 @@ import {
   updateStep,
 } from "../lib/chatSessions";
 import { estimateTokens, fitContext } from "../lib/contextBudget";
+import {
+  buildHandoffRequest,
+  HANDOFF_RESUME_PROMPT,
+  handoffArchiveWorkspace,
+} from "../lib/handoff";
 import { mcpScopeNames, reconcileMcpScope } from "../lib/mcpScope";
 import { errorMessage, uid } from "../lib/format";
 import { appendMcpLog } from "../lib/mcpLog";
@@ -744,6 +749,12 @@ export function useChat() {
                   typeof event.payload.pinned_chars === "number"
                     ? event.payload.pinned_chars
                     : 0,
+                memory:
+                  typeof event.payload.memory === "string" &&
+                  event.payload.memory.trim()
+                    ? event.payload.memory
+                    : event.payload.summary,
+                handoff_written: Boolean(event.payload.handoff_written),
                 created_at: Date.now(),
               },
             ].slice(-12),
@@ -811,6 +822,7 @@ export function useChat() {
                   live_reasoning: "",
                   notice: null,
                   stop_reason: event.payload.stop_reason ?? null,
+                  handoff_written: Boolean(event.payload.handoff_written),
                   undo_available: event.payload.changed_files > 0,
                   undo_files: [],
                   workspace_root:
@@ -836,6 +848,24 @@ export function useChat() {
           setToolApproval(null);
           activeRequest.current = null;
           flushSession(request.sessionId);
+
+          // A resumed run that finished successfully has consumed its
+          // handoff. Archive it so the stale running snapshot is not offered
+          // to the next fresh chat. Failures keep it for a retry.
+          const session = sessionsRef.current.find(
+            (candidate) => candidate.id === request.sessionId,
+          );
+          const archiveWorkspace = handoffArchiveWorkspace({
+            status: event.payload.status,
+            workspaceRoot: event.payload.workspace_root,
+            sessionWorkspaceRoot: session?.workspace_root,
+            messages: session?.messages ?? [],
+          });
+          if (archiveWorkspace) {
+            void api.agentClearHandoff(archiveWorkspace).catch((err) => {
+              setError(`The handoff could not be archived: ${errorMessage(err)}`);
+            });
+          }
         },
       );
 
@@ -1230,6 +1260,7 @@ export function useChat() {
         undo_files: [],
         changes: [],
         workspace_root: options.agent.workspaceRoot.trim(),
+        handoff_written: false,
         started_at: now,
         finished_at: null,
       };
@@ -1780,6 +1811,62 @@ export function useChat() {
     return branch.id;
   }, []);
 
+  /**
+   * Write the handoff for a terminal run and open a clean chat that inherits
+   * only its workspace, prompt, collections and MCP scope.
+   */
+  const handoffAgentRun = useCallback(async (runId: string) => {
+    const sessionId = activeIdRef.current;
+    if (!sessionId) return null;
+    const session = sessionsRef.current.find(
+      (candidate) => candidate.id === sessionId,
+    );
+    if (!session) return null;
+    let trace: AgentTrace | undefined;
+    let goal = "";
+    for (const message of session.messages) {
+      if (message.role === "user") goal = message.content;
+      if (message.agentTrace?.run_id === runId) {
+        trace = message.agentTrace;
+        break;
+      }
+    }
+    const workspace = trace?.workspace_root.trim() ?? "";
+    if (!trace || !workspace) {
+      throw new Error("That run has no pinned workspace to hand off.");
+    }
+    // The Agent card loads per-file undo state asynchronously after
+    // `agent:done`. Read the checkpoint here too, so a handoff clicked in that
+    // window still lists every changed file.
+    let undoFiles = [...trace.undo_files];
+    if (!undoFiles.length) {
+      try {
+        const state = await api.agentUndoState(runId);
+        if (state.files.length) undoFiles = state.files;
+      } catch {
+        // A run without a checkpoint has no undo state; journal changes cover it.
+      }
+    }
+    await api.agentWriteHandoff(
+      buildHandoffRequest({
+        chatId: session.id,
+        workspacePath: workspace,
+        goal,
+        trace,
+        undoFiles,
+      }),
+    );
+    const stored = normalizeStoredSession(
+      await api.chatHandoffSession(session.id, HANDOFF_RESUME_PROMPT),
+    );
+    if (!stored) throw new Error("That handoff chat could not be read.");
+    savedRef.current.set(stored.id, stored);
+    deletedRef.current.delete(stored.id);
+    setSessions((previous) => [stored, ...previous]);
+    setActiveId(stored.id);
+    return stored.id;
+  }, []);
+
   /** Force every dirty session to disk, for window close and app shutdown. */
   const flushAll = useCallback(async () => {
     const pending = sessionsRef.current.filter(
@@ -1966,6 +2053,7 @@ export function useChat() {
     reconcileMcpScopes,
     switchVersion,
     branchFromMessage,
+    handoffAgentRun,
     flushAll,
     importChat,
     exportChat,

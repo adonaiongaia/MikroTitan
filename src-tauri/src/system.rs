@@ -2216,7 +2216,11 @@ pub fn delete_local_model(
                 && bundle.id == settings.active_bundle_id
                 && active_main(&settings.llama_model_path));
         bundle_is_active
-            && [bundle.mmproj_path.as_str(), bundle.draft_model_path.as_str()]
+            && [
+                bundle.mmproj_path.as_str(),
+                bundle.draft_model_path.as_str(),
+                bundle.mtp_path.as_str(),
+            ]
                 .iter()
                 .filter(|value| !value.trim().is_empty())
                 .filter_map(|value| expand_home(value).canonicalize().ok())
@@ -2224,7 +2228,7 @@ pub fn delete_local_model(
     });
     if bound_to_active_bundle {
         return Err(AppError::message(
-            "That file is bound to the active model bundle. Unpair the projector or draft model in the Library before deleting it.",
+            "That file is bound to the active model bundle. Unpair the projector, draft model or MTP head in the Library before deleting it.",
         ));
     }
     let bytes = fs::metadata(&target)?.len();

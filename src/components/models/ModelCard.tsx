@@ -53,7 +53,7 @@ export function ModelCard({
           </h3>
           <div className="mt-2 flex flex-wrap gap-1.5">
             <span className="rounded-md border border-acid-400/20 bg-acid-400/10 px-1.5 py-0.5 font-mono text-[9px] font-medium text-acid-300">
-              {primary?.quant ?? "GGUF"}
+              {primary?.format === "jns" ? "JNS" : (primary?.quant ?? "GGUF")}
             </span>
             <span
               title={model.pipeline_tag ?? undefined}
@@ -88,10 +88,10 @@ export function ModelCard({
             ? `${primary.files.length} file${primary.files.length === 1 ? "" : "s"} · ${formatBytes(
                 primary.size_bytes,
               )}`
-            : "No convertible GGUF files"}
+            : "No GGUF or .jns model files"}
         </span>
         <span className="shrink-0 font-mono text-[10px] text-slate-400">
-          {primary?.quant ?? "—"}
+          {primary?.format === "jns" ? "Janas" : (primary?.quant ?? "—")}
         </span>
       </div>
 

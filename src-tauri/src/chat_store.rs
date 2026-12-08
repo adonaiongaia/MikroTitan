@@ -423,6 +423,55 @@ impl ChatStore {
         self.save(source)
     }
 
+    /// Start a zero-history chat from a source session's pinned context. The
+    /// transcript, branches and pinned messages stay behind; only the scope a
+    /// fresh run needs (workspace, prompt, collections and MCP servers) is
+    /// copied. The composer draft points at the handoff file instead.
+    pub fn handoff_session(&self, id: &str, draft: &str) -> AppResult<StoredSession> {
+        validate_id(id)?;
+        let source = self.read_session(&self.session_path(id)?)?;
+        let now = now_ms();
+        let mut extra = serde_json::Map::new();
+        for key in [
+            "workspace_root",
+            "system_prompt",
+            "attached_collection_ids",
+            "mcp_server_ids",
+            "mcp_server_names",
+            "rag_top_k",
+            "rag_max_tokens",
+        ] {
+            if let Some(value) = source.extra.get(key) {
+                extra.insert(key.to_string(), value.clone());
+            }
+        }
+        extra.insert(
+            "draft".into(),
+            json!({
+                "text": draft,
+                "images": [],
+                "updated_at": now,
+            }),
+        );
+        let session = StoredSession {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+            title: format!("Handoff of {}", source.title)
+                .chars()
+                .take(80)
+                .collect(),
+            created_at: now,
+            updated_at: now,
+            pinned: false,
+            messages: Vec::new(),
+            archived_messages: Vec::new(),
+            pinned_context: Vec::new(),
+            evicted_context_ids: Vec::new(),
+            extra,
+        };
+        self.save(session)
+    }
+
     pub fn backup_list(&self) -> Vec<ChatBackupInfo> {
         let directory = self.root.join("backups");
         let Ok(entries) = fs::read_dir(directory) else {

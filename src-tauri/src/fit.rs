@@ -596,10 +596,17 @@ pub async fn auto_tune_for_model(
         }
     }
 
+    // A GGUF cannot stream until it is compiled, so the raw tier sentence
+    // must not claim the streaming path is available today.
     let notice = if estimate.uses_ssd_streaming && is_gguf {
+        let reason = estimate
+            .reason
+            .replace(
+                "SSD streaming will be I/O-bound",
+                "expect the slow drive to bottleneck .jns streaming",
+            );
         format!(
-            "{} llama.cpp cannot hold this model in RAM. Compile it to .jns in the Compiler tab, switch to Janas, then Auto-Tune again.",
-            estimate.reason
+            "{reason} llama.cpp cannot hold this model in RAM. Compile it to .jns in the Compiler tab, switch to Janas, then Auto-Tune again."
         )
     } else if changed.is_empty() {
         format!("Nothing to change. {}", estimate.reason)

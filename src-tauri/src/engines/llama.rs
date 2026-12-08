@@ -1521,10 +1521,24 @@ fn build_args(
                 }
                 draft_model = Some(path);
             } else {
-                // A model with native MTP heads can speculate without a
-                // separate file. Models without them report the error at
-                // load; there is nothing to pair here.
-                spec_kind = layout.spec_draft_mtp.then_some("draft-mtp");
+                // No head was chosen. A detached MTP head ships beside the
+                // weights as `mtp-*.gguf`; pair it automatically. Otherwise
+                // only a model that declares real NextN layers can run
+                // `draft-mtp`. Anything else would make llama.cpp exit at
+                // load with "model doesn't contain MTP layers", so launch
+                // without speculation and say why.
+                let model_text = model.to_string_lossy().to_string();
+                if let Some(head) = crate::companions::sibling_mtp_head(&model_text) {
+                    draft_model = Some(validate_spec_model(&head, "MTP head file")?);
+                    spec_kind = layout.spec_draft_mtp.then_some("draft-mtp");
+                } else if crate::companions::has_native_mtp(&model_text) {
+                    spec_kind = layout.spec_draft_mtp.then_some("draft-mtp");
+                } else {
+                    warnings.push(
+                        "Speculation is set to MTP, but this model has no built-in MTP layers and no mtp-*.gguf sits beside it, so llama.cpp would exit at load. It was launched without speculation; download the model's MTP head GGUF beside the weights (or choose it under MTP head file), or set Speculation to Auto."
+                            .into(),
+                    );
+                }
             }
         }
         _ => {
@@ -2013,6 +2027,22 @@ mod tests {
             spec_draft_mtp: false,
             spec_types: Vec::new(),
         }
+    }
+
+    /// A layout whose probed build advertises the speculative flags.
+    fn spec_layout() -> LlamaLayout {
+        let mut layout = test_layout(true);
+        layout.spec_type = true;
+        layout.draft_model_flag = Some("--spec-draft-model");
+        layout.draft_device_flag = Some("--spec-draft-device");
+        layout.draft_ngl_flag = Some("--spec-draft-ngl");
+        layout.draft_n_max_flag = Some("--spec-draft-n-max");
+        layout.draft_n_min_flag = Some("--spec-draft-n-min");
+        layout.draft_p_min_flag = Some("--spec-draft-p-min");
+        layout.spec_draft_simple = true;
+        layout.spec_draft_mtp = true;
+        layout.spec_types = vec!["none".into(), "draft-simple".into(), "draft-mtp".into()];
+        layout
     }
 
     /// The wrapped `-ngl` block from a real b12236 `llama-server --help`.
@@ -2552,6 +2582,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A minimal GGUF whose only metadata says it carries one built-in NextN
+    /// layer. That key is llama.cpp's sole gate for an MTP context.
+    fn write_native_mtp_model(path: &std::path::Path) {
+        fn push_key(bytes: &mut Vec<u8>, key: &str) {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.as_bytes());
+        }
+        fn push_string(bytes: &mut Vec<u8>, value: &str) {
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.as_bytes());
+        }
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes()); // tensor count
+        bytes.extend(2u64.to_le_bytes()); // metadata count
+        push_key(&mut bytes, "general.architecture");
+        bytes.extend(8u32.to_le_bytes());
+        push_string(&mut bytes, "qwen4exp");
+        push_key(&mut bytes, "qwen4exp.nextn_predict_layers");
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        std::fs::write(path, bytes).expect("write native MTP model");
+    }
+
+    #[test]
+    fn mtp_falls_back_when_the_model_has_no_mtp_layers_and_no_head_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-llama-mtp-missing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let model = dir.join("target.gguf");
+        std::fs::write(&model, b"GGUF-test").expect("write test model");
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = model.to_string_lossy().to_string();
+        settings.llama_mtp_mode = "mtp".into();
+        let (args, warnings) = build_args(&settings, &spec_layout()).expect("args");
+        let joined = args.join(" ");
+        assert!(!joined.contains("draft-mtp"), "{joined}");
+        assert!(!joined.contains("--spec-draft-model"), "{joined}");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("no built-in MTP layers")),
+            "{warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_sibling_mtp_head_is_paired_automatically() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-llama-mtp-sibling-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let model = dir.join("Qwen4-35B-A3B-Target-Q4_K_M.gguf");
+        let head = dir.join("mtp-Qwen4-35B-A3B-Q8_0.gguf");
+        std::fs::write(&model, b"GGUF-test").expect("write test model");
+        std::fs::write(&head, b"GGUF-head").expect("write test head");
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = model.to_string_lossy().to_string();
+        settings.llama_mtp_mode = "mtp".into();
+        let layout = spec_layout();
+        assert!(layout.spec_draft_mtp);
+        let (args, warnings) = build_args(&settings, &layout).expect("args");
+        let joined = args.join(" ");
+        assert!(joined.contains("--spec-type draft-mtp"), "{joined}");
+        assert!(
+            joined.contains(&format!("--spec-draft-model {}", head.to_string_lossy())),
+            "{joined}"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn speculative_flags_follow_the_mtp_and_draft_settings() {
         let dir = std::env::temp_dir().join(format!(
@@ -2561,7 +2667,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create test directory");
         let model = dir.join("model.gguf");
         let draft = dir.join("draft.gguf");
-        std::fs::write(&model, b"GGUF-test").expect("write test model");
+        write_native_mtp_model(&model);
         std::fs::write(&draft, b"GGUF-draft").expect("write test draft model");
         let draft_text = draft.to_string_lossy().to_string();
 

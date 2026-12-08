@@ -11,7 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 
-import type { ChatController } from "../../hooks/useChat";
+import { type ChatController } from "../../hooks/useChat";
 import type { EngineController } from "../../hooks/useEngine";
 import { useAgentPreferences } from "../../hooks/useAgentPreferences";
 import {
@@ -23,6 +23,11 @@ import { usePersistentState } from "../../hooks/usePersistentState";
 import { usePersonas } from "../../hooks/usePersonas";
 import { useSettings } from "../../hooks/useSettings";
 import { api } from "../../lib/api";
+import {
+  HANDOFF_RESUME_PROMPT,
+  handoffBannerState,
+  isHandoffResumeChat,
+} from "../../lib/handoff";
 import { selectedLaunch } from "../../lib/engine-controller";
 import {
   artifactGroupFor,
@@ -57,6 +62,7 @@ import {
   toggleServerInScope,
 } from "../../lib/mcpScope";
 import type {
+  AgentHandoffInfo,
   AppSettings,
   Citation,
   CompanionPairing,
@@ -414,6 +420,69 @@ export function ChatView({
   const selectedKind = engine.selected;
   const workspaceRoot =
     chat.workspaceRoot || agent.preferences.workspaceRoot;
+  const handoffChatId = chat.activeSession?.id ?? "";
+  const [handoffInfo, setHandoffInfo] = useState<AgentHandoffInfo | null>(null);
+  const handoffResumeChat = isHandoffResumeChat(chat.messages);
+  const lastAgentStatus =
+    [...chat.messages]
+      .reverse()
+      .find((message) => message.agentTrace)?.agentTrace?.status ?? "";
+  // A resumed chat keeps its checkpoint after a failed run, so the retry
+  // belongs here instead of requiring another fresh chat.
+  const handoffBanner = handoffBannerState({
+    info: handoffInfo,
+    draft: chat.draft.text,
+    messages: chat.messages,
+  });
+  const handoffRetry = handoffBanner.retry;
+  const showHandoff = handoffBanner.visible;
+
+  // A handoff banner belongs to a fresh chat in a pinned workspace. Detection
+  // is a small disk read; it never injects anything into a normal turn. A
+  // terminal status re-reads it, so a failed run cannot keep the banner hidden
+  // behind a stale null or an archive that already happened.
+  useEffect(() => {
+    let cancelled = false;
+    if (
+      !workspaceRoot.trim() ||
+      (chat.messages.length > 0 && !handoffResumeChat)
+    ) {
+      setHandoffInfo(null);
+      return;
+    }
+    void api
+      .agentReadHandoff(workspaceRoot)
+      .then((info) => {
+        if (!cancelled) setHandoffInfo(info);
+      })
+      .catch(() => {
+        if (!cancelled) setHandoffInfo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    workspaceRoot,
+    chat.messages.length,
+    handoffChatId,
+    handoffResumeChat,
+    lastAgentStatus,
+  ]);
+
+  const resumeHandoff = useCallback(() => {
+    chat.setDraft(HANDOFF_RESUME_PROMPT);
+  }, [chat]);
+
+  const archiveHandoff = useCallback(async () => {
+    if (!workspaceRoot.trim()) return;
+    try {
+      await api.agentClearHandoff(workspaceRoot);
+      setHandoffInfo(null);
+    } catch (err) {
+      chat.setError(errorMessage(err));
+    }
+  }, [chat, workspaceRoot]);
+
   const currentModelPath = settings?.model_path ?? "";
   const llamaModelPath = settings?.llama_model_path ?? "";
   const selectedModelPath =
@@ -692,6 +761,14 @@ export function ChatView({
           // useChat records the failure on the run's trace.
         }
       },
+      handoff: async (runId) => {
+        try {
+          await chat.handoffAgentRun(runId);
+          setHandoffInfo(null);
+        } catch (err) {
+          chat.setError(errorMessage(err));
+        }
+      },
     }),
     [chat],
   );
@@ -962,7 +1039,7 @@ export function ChatView({
     ],
   );
 
-  const handleSend = useCallback(async (override?: string) => {
+  const handleSend = useCallback(async (override?: string, forceAgent = false) => {
     const text = (override ?? input).trim();
     if (!text || chat.busy || !ready) return;
     if (images.length && (visionGuard || visionStale)) {
@@ -981,7 +1058,7 @@ export function ChatView({
 
     // In Agent Mode the agent decides when to search; pre-fetching here would
     // hide the tool call from the trace.
-    if (preferences.internet && !agent.preferences.enabled) {
+    if (preferences.internet && !agent.preferences.enabled && !forceAgent) {
       setActivity(`Searching DuckDuckGo for “${text.slice(0, 64)}”…`);
       try {
         const search = await api.webSearch(text, 3);
@@ -1009,7 +1086,7 @@ export function ChatView({
     }
 
     setActivity(null);
-    if (agent.preferences.enabled) {
+    if (agent.preferences.enabled || forceAgent) {
       try {
         await chat.sendAgent(text, {
           ...buildOptions(text, { extraContext: "" }),
@@ -1053,6 +1130,15 @@ export function ChatView({
     visionStale,
     workspaceRoot,
   ]);
+
+  // Failed resumed runs keep handoff.md on disk, so re-send the same resume
+  // prompt in this chat; a successful retry archives it like any other.
+  const retryHandoff = useCallback(() => {
+    if (!ready || chat.busy) return;
+    // A resume is an agent checkpoint, so retry through the agent path even
+    // while the composer's Agent toggle is off.
+    void handleSend(HANDOFF_RESUME_PROMPT, true);
+  }, [chat.busy, handleSend, ready]);
 
   // Chat-local shortcuts run before the app-wide handlers. Escape dismisses
   // the drawers in priority order and declines when none is open, so the
@@ -1702,6 +1788,11 @@ export function ChatView({
           ready={ready}
           contextUsed={contextUsed}
           contextMax={contextMax}
+          handoff={showHandoff ? handoffInfo : null}
+          handoffRetry={handoffRetry}
+          onResumeHandoff={resumeHandoff}
+          onRetryHandoff={retryHandoff}
+          onArchiveHandoff={() => void archiveHandoff()}
           pinnedTokens={pinnedTokens}
           contextCategories={contextCategories}
           onToggleContextPin={handleToggleContextPin}

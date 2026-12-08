@@ -35,25 +35,64 @@ const TONES: Record<
   },
 };
 
+interface FitBadgeCopy {
+  label: string;
+  reason: string;
+  hint: string;
+}
+
+/**
+ * Badge and tooltip text for one fit estimate. The tiers are format-agnostic:
+ * every file above RAM lands in a streaming tier, but only a `.jns` can stream
+ * from the SSD. A GGUF is told to compile instead of being promised a path
+ * llama.cpp does not have.
+ */
+export function fitBadgeCopy(
+  fit: ModelFitEstimate,
+  format?: string | null,
+): FitBadgeCopy {
+  const tone = TONES[fit.tier];
+  if (format?.toLowerCase() !== "gguf" || !fit.uses_ssd_streaming) {
+    return { label: fit.label, reason: fit.reason, hint: tone.hint };
+  }
+  return {
+    label: "Exceeds RAM",
+    reason: fit.reason
+      .replace(
+        "stream the .jns from the SSD with janas-server",
+        "compile it to .jns to stream it from the SSD with janas-server",
+      )
+      .replace(
+        "SSD streaming will be I/O-bound",
+        "expect the slow drive to bottleneck .jns streaming",
+      ),
+    hint: "llama.cpp cannot load it until it is converted.",
+  };
+}
+
 /** The four-tier fit verdict, shared by the Hub dialog and the local library. */
 export function FitBadge({
   fit,
+  format,
 }: {
   fit: ModelFitEstimate | null | undefined;
+  /** The file's format; only a .jns can stream from the SSD. */
+  format?: string | null;
 }) {
   if (!fit) return null;
   const tone = TONES[fit.tier];
   const Icon = tone.icon;
+  const copy = fitBadgeCopy(fit, format);
   return (
     <span
-      title={`${fit.label} — ${fit.reason} ${tone.hint}`}
+      title={`${copy.label} — ${copy.reason} ${copy.hint}`}
       className={cn(
         "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[8px] font-medium",
         tone.className,
       )}
     >
       <Icon className="h-2.5 w-2.5" />
-      {fit.label}
+      {copy.label}
     </span>
   );
 }

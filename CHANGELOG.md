@@ -4,6 +4,28 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [Unreleased]
+
+### Added
+
+- **A failed resume retries in the same chat.** A resumed chat whose run stops with **Error**, **Stopped**, **Budget reached**, **Stopped: no progress**, the step limit or a failed verification keeps `.MikroTitan/handoff.md` and now shows **Retry from handoff** above the composer. The button re-sends the resume prompt as an agent run in that chat even while the composer's Agent toggle is off, so the workspace, system prompt, collections and MCP scope stay as they are; a later **Completed** retry archives the file exactly like a first successful resume, and **Dismiss / Archive** still moves it to `handoff.bak.md` without retrying. Once any run in the chat has completed, the retry is not offered again because that run already archived the handoff.
+
+### Fixed
+
+- **The library only names SSD streaming for `.jns` files.** A GGUF larger than RAM was labelled **SSD Stream (.jns)** — and, on a slow drive, **Exceeds RAM (Slow Disk)** with a streaming warning — even though llama.cpp cannot stream a GGUF. Its badge now reads **Exceeds RAM** in both streaming tiers and its tooltip names the compile step, while those streaming labels stay on Janas models that can actually stream from the SSD. The Hub download rows, the dialog's memory-estimate paragraph, the Auto-Tune notice and the library tooltips share the same format-aware copy.
+
+## [0.2.9] - 2026-12-07
+
+### Added
+
+- **Agent runs leave a resume checkpoint.** Auto-compaction, a spent budget, a no-progress guardrail and the step limit now write a bounded `.MikroTitan/handoff.md` in the pinned workspace with the objective, plan progress, changed files, the last `verify_changes` / `review_diff` result, settled decisions, dead ends and an exact next step. A completed run can write the same file on demand from its Agent card.
+- **A fresh chat can resume without the transcript.** **Hand off to fresh chat** writes the checkpoint, then opens a zero-history chat that inherits the workspace, system prompt, document collections and MCP scope with a draft pointing at `@.MikroTitan/handoff.md`. A fresh chat whose workspace already has a handoff shows a dismissible **Resume from handoff** banner above the composer; **Dismiss / Archive** moves the file to `handoff.bak.md`.
+
+### Changed
+
+- **Undo never rolls back the handoff.** `.MikroTitan/handoff.md` and its backup are excluded from the workspace checkpoint shadow repository, so restoring an agent run cannot delete the state a fresh chat needs.
+- **A successful resume consumes its handoff.** When a chat resumed from `handoff.md` finishes with **Completed**, the app archives the file to `handoff.bak.md` so the stale running snapshot is not offered to the next fresh chat. Failed, aborted, budget-stopped and step-limited resumed runs keep the handoff for retry.
+
 ## [0.2.8] - 2026-12-06
 
 ### Added

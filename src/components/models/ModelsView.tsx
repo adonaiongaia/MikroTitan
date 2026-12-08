@@ -10,6 +10,7 @@ import type {
   DownloadRequest,
   HfMmprojFile,
   HfModel,
+  HfMtpFile,
   HfQuant,
   HardwareProfile,
 } from "../../types";
@@ -75,7 +76,9 @@ export function ModelsView({
         .finally(() => {
           if (!cancelled) setLoading(false);
         });
-    }, 350);
+      // Long enough that typing a model name is one Hub request, not one per
+      // keystroke; the backend also caches search pages and repo trees.
+    }, 700);
 
     return () => {
       cancelled = true;
@@ -104,6 +107,7 @@ export function ModelsView({
       model: HfModel,
       quant: HfQuant,
       mmproj?: HfMmprojFile,
+      mtp?: HfMtpFile,
       autoCompile = false,
     ) => {
       const files = quant.files.map((file) => ({
@@ -111,6 +115,7 @@ export function ModelsView({
         size: file.size,
       }));
       if (mmproj) files.push({ path: mmproj.path, size: mmproj.size });
+      if (mtp) files.push({ path: mtp.path, size: mtp.size });
       return onStart({
         repo: model.id,
         files,
@@ -129,7 +134,7 @@ export function ModelsView({
             <input
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search Hugging Face for GGUF models…"
+              placeholder="Search Hugging Face for GGUF and .jns models…"
               className="field pl-10"
               autoComplete="off"
               spellCheck={false}
@@ -153,7 +158,7 @@ export function ModelsView({
                 ggufOnly ? "bg-acid-400" : "bg-slate-600",
               )}
             />
-            GGUF only
+            GGUF / JNS
           </button>
 
           <Button
@@ -168,7 +173,7 @@ export function ModelsView({
         <div className="mt-3 flex items-center justify-between text-[10px] text-slate-600">
           <span className="inline-flex items-center gap-1.5">
             <Sparkles className="h-3 w-3 text-acid-500/70" />
-            Live Hugging Face Hub metadata and GGUF file sizes
+            Live Hugging Face Hub metadata, GGUF and pre-converted .jns builds
           </span>
           <span>
             {loading ? "Searching…" : `${results.length} models`}
@@ -215,8 +220,9 @@ export function ModelsView({
               No models found
             </p>
             <p className="mt-1 max-w-sm text-[11px] leading-5 text-slate-600">
-              Try a different search, or turn off “GGUF only” to see the full
-              Hub catalog. Only GGUF repositories can be converted to .jns.
+              Try a different search, or turn off “GGUF / JNS” to see the full
+              Hub catalog. Repositories need a .gguf or pre-converted .jns file
+              to download here.
             </p>
           </div>
         )}
@@ -230,8 +236,8 @@ export function ModelsView({
           hardware={hardware}
           contextSize={settings?.llama_ctx_size ?? null}
           onClose={() => setSelected(null)}
-          onDownload={(quant, mmproj, autoCompile) =>
-            downloadQuant(selected, quant, mmproj, autoCompile)
+          onDownload={(quant, mmproj, mtp, autoCompile) =>
+            downloadQuant(selected, quant, mmproj, mtp, autoCompile)
           }
           onPause={(id) => void onPause(id)}
           onResume={(id) => void onResume(id)}

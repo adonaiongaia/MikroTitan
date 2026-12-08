@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   Clock,
+  FileText,
   Layers,
   Loader2,
   ShieldAlert,
@@ -38,6 +39,8 @@ export interface AgentActions {
   undo: (runId: string) => void | Promise<void>;
   undoFile: (runId: string, path: string) => void | Promise<void>;
   keepFile: (runId: string, path: string) => void | Promise<void>;
+  /** Write the handoff and open a fresh chat in the same pinned scope. */
+  handoff?: (runId: string) => void | Promise<void>;
 }
 
 interface AgentTraceProps {
@@ -348,11 +351,16 @@ function CompactionRow({ event }: { event: AgentCompaction }) {
         pinnedFiles ? ` (${pinnedFiles} file${pinnedFiles === 1 ? "" : "s"})` : ""
       }`
     : "";
+  const handoffNote = event.handoff_written ? " · handoff saved" : "";
   const title = event.pinned
     ? `${event.summary}\n\nPinned workspace state: ${pinnedFiles} changed file${
         pinnedFiles === 1 ? "" : "s"
-      }, ${event.pinned_chars ?? 0} characters.`
-    : event.summary;
+      }, ${event.pinned_chars ?? 0} characters.${
+        event.handoff_written ? "\n\n.MikroTitan/handoff.md was refreshed." : ""
+      }`
+    : event.handoff_written
+      ? `${event.summary}\n\n.MikroTitan/handoff.md was refreshed.`
+      : event.summary;
   return (
     <li className="flex items-center gap-2 px-3 py-1.5">
       <span className="h-px flex-1 bg-white/5" />
@@ -363,6 +371,7 @@ function CompactionRow({ event }: { event: AgentCompaction }) {
         <Layers className="h-2.5 w-2.5" />
         Context compacted · {event.dropped_messages} messages → memory
         {pinnedNote}
+        {handoffNote}
       </span>
       <span className="h-px flex-1 bg-white/5" />
     </li>
@@ -732,6 +741,7 @@ function UndoFileRow({
 export function AgentTraceView({ trace, streaming, actions }: AgentTraceProps) {
   const [undoing, setUndoing] = useState(false);
   const [keepingAll, setKeepingAll] = useState(false);
+  const [handingOff, setHandingOff] = useState(false);
   const items = buildTimeline(trace);
   const liveText = trace.live_text.trim();
   const liveReasoning = trace.live_reasoning.trim();
@@ -781,6 +791,18 @@ export function AgentTraceView({ trace, streaming, actions }: AgentTraceProps) {
       // useChat records the failure on this trace.
     } finally {
       setKeepingAll(false);
+    }
+  };
+
+  const handoff = async () => {
+    if (handingOff || !actions.handoff || trace.status === "running") return;
+    setHandingOff(true);
+    try {
+      await actions.handoff(trace.run_id);
+    } catch {
+      // ChatView records the failure on the composer notice.
+    } finally {
+      setHandingOff(false);
     }
   };
 
@@ -1045,6 +1067,38 @@ export function AgentTraceView({ trace, streaming, actions }: AgentTraceProps) {
               }`
             : ""}
         </p>
+      ) : null}
+
+      {trace.handoff_written ||
+      trace.compactions.some((event) => event.handoff_written) ? (
+        <p className="flex items-center gap-1.5 border-t border-white/5 px-3 py-1.5 text-[9px] leading-4 text-slate-500">
+          <FileText className="h-2.5 w-2.5 shrink-0 text-acid-500/70" />
+          .MikroTitan/handoff.md updated for the next chat
+        </p>
+      ) : null}
+
+      {actions.handoff &&
+      trace.workspace_root.trim() &&
+      trace.status !== "running" ? (
+        <div className="flex items-center gap-2 border-t border-white/5 px-3 py-2">
+          <button
+            type="button"
+            disabled={handingOff}
+            onClick={() => void handoff()}
+            className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-acid-400/25 bg-acid-400/[0.06] px-2.5 text-[10px] text-acid-200 transition hover:bg-acid-400/10 disabled:opacity-50"
+            title="Write .MikroTitan/handoff.md and open a zero-history chat with the same workspace, prompt, collections and MCP scope."
+          >
+            {handingOff ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <FileText className="h-3 w-3" />
+            )}
+            Hand off to fresh chat
+          </button>
+          <span className="text-[9px] text-slate-600">
+            Keeps the scope, drops the transcript
+          </span>
+        </div>
       ) : null}
     </div>
   );

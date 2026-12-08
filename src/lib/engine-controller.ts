@@ -71,17 +71,23 @@ export function draftSpecType(
  * native MTP; a file in the draft slot keeps the drafter's own mode even when
  * Speculation is MTP, because llama.cpp exits if a drafter is sent as
  * `draft-mtp`.
+ *
+ * `mtpAvailable` mirrors the Rust launch guard: MTP mode with no head file is
+ * only `draft-mtp` when the model carries built-in NextN layers or a sibling
+ * `mtp-*.gguf` exists. Otherwise the launch falls back to no speculation.
  */
 export function effectiveSpecType(
   mode: string,
   draftPath: string,
   mtpPath: string,
   draftMode?: string | null,
+  mtpAvailable = true,
 ): string | null {
   if (mode === "off") return "none";
   if (draftPath.trim()) return draftMode ?? "draft-simple";
   if (mtpPath.trim()) return "draft-mtp";
-  return mode === "mtp" ? "draft-mtp" : null;
+  if (mode === "mtp") return mtpAvailable ? "draft-mtp" : null;
+  return null;
 }
 
 /** Runtime flags surfaced in the panel. The authoritative mapping lives in

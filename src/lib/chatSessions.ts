@@ -297,6 +297,8 @@ export function normalizeAgentTrace(value: unknown): AgentTrace | undefined {
               : [],
             pinned_chars:
               typeof event.pinned_chars === "number" ? event.pinned_chars : 0,
+            memory: typeof event.memory === "string" ? event.memory : undefined,
+            handoff_written: event.handoff_written === true,
             created_at:
               typeof event.created_at === "number"
                 ? event.created_at
@@ -326,6 +328,7 @@ export function normalizeAgentTrace(value: unknown): AgentTrace | undefined {
       : [],
     workspace_root:
       typeof trace.workspace_root === "string" ? trace.workspace_root : "",
+    handoff_written: trace.handoff_written === true,
     changes: Array.isArray(trace.changes)
       ? trace.changes
           .filter((change) => Boolean(change) && typeof change === "object")

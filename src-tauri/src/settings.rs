@@ -312,6 +312,7 @@ impl AppSettings {
             bundle.main_model_path = bundle.main_model_path.trim().to_string();
             bundle.mmproj_path = bundle.mmproj_path.trim().to_string();
             bundle.draft_model_path = bundle.draft_model_path.trim().to_string();
+            bundle.mtp_path = bundle.mtp_path.trim().to_string();
             bundle.draft_max_tokens = bundle.draft_max_tokens.clamp(1, 64);
             bundle.draft_min_tokens = bundle.draft_min_tokens.min(bundle.draft_max_tokens);
             if !bundle.draft_p_min.is_finite() {

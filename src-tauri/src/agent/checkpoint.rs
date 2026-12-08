@@ -41,6 +41,9 @@ const MAX_ATTEMPTS: usize = 20;
 const GIT_EXCLUDES: &str = "\
 .git/
 .tools/
+# Handoff checkpoints describe the run; Restore must never roll them back.
+.MikroTitan/handoff.md
+.MikroTitan/handoff.bak.md
 node_modules/
 target/
 dist/
@@ -2221,6 +2224,64 @@ mod tests {
             .iter()
             .all(|file| file.state == FileUndoState::Restored));
         assert!(!reopened.has_complete("run-complete"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn handoff_checkpoints_are_excluded_from_undo() {
+        if !git_available() {
+            eprintln!("Git is unavailable; skipping the handoff exclusion test.");
+            return;
+        }
+        assert!(GIT_EXCLUDES.lines().any(|line| line == ".MikroTitan/handoff.md"));
+        assert!(GIT_EXCLUDES
+            .lines()
+            .any(|line| line == ".MikroTitan/handoff.bak.md"));
+
+        let root = temp_root("handoff");
+        let workspace = root.join("ws");
+        fs::create_dir_all(workspace.join(".MikroTitan")).expect("handoff dir");
+        fs::write(
+            workspace.join(".MikroTitan/handoff.md"),
+            "before handoff\n",
+        )
+        .expect("handoff");
+        fs::write(workspace.join("code.txt"), "before code\n").expect("code");
+
+        let store = Arc::new(CheckpointStore::new(root.join("checkpoints")));
+        let checkpoint = store.begin("run-handoff", &workspace).expect("begin");
+        let recorder = checkpoint.recorder();
+        recorder.baseline().expect("baseline");
+        fs::write(
+            workspace.join(".MikroTitan/handoff.md"),
+            "after handoff\n",
+        )
+        .expect("update handoff");
+        fs::write(workspace.join("code.txt"), "after code\n").expect("update code");
+        recorder
+            .commit_step(&[
+                PathBuf::from(".MikroTitan/handoff.md"),
+                PathBuf::from("code.txt"),
+            ])
+            .expect("step");
+        assert_eq!(
+            checkpoint.finish().expect("finish"),
+            1,
+            "the handoff file must not be attributed to the run"
+        );
+
+        let outcome = store.undo("run-handoff").expect("undo");
+        assert!(outcome.complete);
+        assert_eq!(
+            fs::read_to_string(workspace.join(".MikroTitan/handoff.md"))
+                .expect("handoff survives"),
+            "after handoff\n"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.join("code.txt")).expect("code restored"),
+            "before code\n"
+        );
 
         let _ = fs::remove_dir_all(root);
     }

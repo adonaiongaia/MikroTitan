@@ -100,6 +100,13 @@ const PINNED_STATE_MAX_CHARS: usize = 4_000;
 const PINNED_STATE_OVERHEAD: usize = 260;
 const PINNED_MAX_PLAN_ITEMS: usize = 20;
 const PINNED_MAX_FILES: usize = 40;
+/// Workspace handoff checkpoint. The file is bounded to roughly 1,500 tokens
+/// so a fresh chat can resume from it without a slow full-history prefill.
+const HANDOFF_DIR: &str = ".MikroTitan";
+const HANDOFF_FILE: &str = "handoff.md";
+const HANDOFF_BACKUP: &str = "handoff.bak.md";
+const MAX_HANDOFF_CHARS: usize = 6_000;
+const MAX_HANDOFF_ITEMS: usize = 12;
 /// Share of a truncated output kept from the head; the rest is the tail.
 const HEAD_TRUNCATION_SHARE: usize = 30;
 const MAX_DIFF_LINES: usize = 160;
@@ -643,6 +650,13 @@ pub struct AgentCompactEvent {
     /// Character count of the pinned block.
     #[serde(default)]
     pub pinned_chars: u64,
+    /// The full bounded compaction memory. `summary` is clipped for display;
+    /// a manual handoff needs every bullet, so it reads this instead.
+    #[serde(default)]
+    pub memory: String,
+    /// True when this compaction also refreshed `.MikroTitan/handoff.md`.
+    #[serde(default)]
+    pub handoff_written: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -676,6 +690,57 @@ pub struct AgentDoneEvent {
     /// order they were first retrieved, so the chat can render their `[D#]`
     /// tags as clickable pills.
     pub rag_sources: Vec<rag::RetrievedChunk>,
+    /// True when the run's stop also refreshed `.MikroTitan/handoff.md`.
+    #[serde(default)]
+    pub handoff_written: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentHandoffInfo {
+    pub content: String,
+    /// ISO-8601 timestamp from the file's modification time.
+    pub updated_at: String,
+    pub byte_size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HandoffWriteRequest {
+    pub chat_id: String,
+    pub workspace_path: String,
+    #[serde(default)]
+    pub goal: String,
+    /// Latest compaction memory from the run, reused as settled decisions.
+    #[serde(default)]
+    pub memory: String,
+    #[serde(default)]
+    pub trace: HandoffTraceInput,
+}
+
+/// The completed/stopped run as the webview saw it. Only the bounded fields
+/// needed for a handoff are accepted; raw transcripts never cross the format.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HandoffTraceInput {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub plan: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<HandoffStepInput>,
+    /// Every workspace-relative path the run changed, from any source.
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HandoffStepInput {
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub output: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1797,10 +1862,24 @@ struct RecentToolCall {
 /// Working state that must survive compaction. It is recorded as the run
 /// happens so the pinned block can be rebuilt deterministically instead of
 /// relying on the summariser to remember it.
+#[derive(Debug, Clone)]
+struct HandoffCheck {
+    tool: String,
+    ok: bool,
+    output: String,
+}
+
 #[derive(Default)]
 struct PinnedRunState {
     plan: Mutex<Vec<String>>,
     recent_tools: Mutex<Vec<RecentToolCall>>,
+    /// Latest verification and review reports, kept out of the tiny pinned
+    /// block so a handoff can still name the exact failure location.
+    verification: Mutex<Option<HandoffCheck>>,
+    review: Mutex<Option<HandoffCheck>>,
+    last_failure: Mutex<Option<HandoffCheck>>,
+    /// Compaction memory, reused as the handoff's settled decisions.
+    memory: Mutex<String>,
 }
 
 impl PinnedRunState {
@@ -1815,22 +1894,65 @@ impl PinnedRunState {
     }
 
     fn record_tool(&self, tool: &str, ok: bool, output: &str) {
-        let Ok(mut guard) = self.recent_tools.lock() else {
-            return;
-        };
-        guard.push(RecentToolCall {
+        if let Ok(mut guard) = self.recent_tools.lock() {
+            guard.push(RecentToolCall {
+                tool: tool.to_string(),
+                ok,
+                output: output.to_string(),
+            });
+            let excess = guard.len().saturating_sub(PINNED_RECENT_TOOLS);
+            if excess > 0 {
+                guard.drain(0..excess);
+            }
+        }
+        let check = HandoffCheck {
             tool: tool.to_string(),
             ok,
             output: output.to_string(),
-        });
-        let excess = guard.len().saturating_sub(PINNED_RECENT_TOOLS);
-        if excess > 0 {
-            guard.drain(0..excess);
+        };
+        if tool == "verify_changes" {
+            if let Ok(mut guard) = self.verification.lock() {
+                *guard = Some(check.clone());
+            }
+        } else if tool == "review_diff" {
+            if let Ok(mut guard) = self.review.lock() {
+                *guard = Some(check.clone());
+            }
+        }
+        if !ok {
+            if let Ok(mut guard) = self.last_failure.lock() {
+                *guard = Some(check);
+            }
         }
     }
 
     fn recent_tools(&self) -> Vec<RecentToolCall> {
         self.recent_tools
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn verification(&self) -> Option<HandoffCheck> {
+        self.verification.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn review(&self) -> Option<HandoffCheck> {
+        self.review.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn last_failure(&self) -> Option<HandoffCheck> {
+        self.last_failure.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn set_memory(&self, memory: &str) {
+        if let Ok(mut guard) = self.memory.lock() {
+            *guard = memory.to_string();
+        }
+    }
+
+    fn memory(&self) -> String {
+        self.memory
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
@@ -2293,9 +2415,10 @@ impl RunContext<'_> {
         dropped_messages: usize,
         estimated_tokens: usize,
         context_window: usize,
-        summary: &str,
+        memory: &str,
         pinned: &str,
         pinned_files: &[String],
+        handoff_written: bool,
     ) {
         self.events.emit(
             "agent:context_compacted",
@@ -2305,10 +2428,14 @@ impl RunContext<'_> {
                 dropped_messages,
                 estimated_tokens: estimated_tokens as u64,
                 context_window: context_window as u64,
-                summary: summary.to_string(),
+                // The trace shows a clipped line; the handoff writer needs the
+                // whole bounded memory, so both cross the event.
+                summary: truncate_line(memory, 600),
+                memory: memory.to_string(),
                 pinned: true,
                 pinned_files: pinned_files.to_vec(),
                 pinned_chars: pinned.chars().count() as u64,
+                handoff_written,
             },
         );
     }
@@ -2442,6 +2569,22 @@ async fn run_agent(
         journal_changes
     };
 
+    // Early stop reasons are exactly when a fresh chat needs the work resumed
+    // without the whole transcript. Completed runs write on demand from the
+    // Agent card instead, so an ordinary finish never touches the workspace.
+    let handoff_written = match status {
+        "budget_exceeded" => {
+            write_run_handoff(&context, "budget-stop", status, stop_reason.as_deref())
+        }
+        "no_progress" => {
+            write_run_handoff(&context, "no-progress", status, stop_reason.as_deref())
+        }
+        "max_iterations" => {
+            write_run_handoff(&context, "iteration-limit", status, stop_reason.as_deref())
+        }
+        _ => false,
+    };
+
     // Remove the run before announcing it as done: the UI offers Undo as soon
     // as this event arrives, and undo refuses while a run is active.
     manager.finish(&run_id);
@@ -2460,6 +2603,7 @@ async fn run_agent(
             changes,
             workspace_root,
             rag_sources,
+            handoff_written,
         },
     );
 }
@@ -3764,15 +3908,18 @@ async fn maybe_compact(
     );
     compaction.pinned = pinned;
     compaction.memory = summary;
+    context.run_state.set_memory(&compaction.memory);
     install_compaction_state(messages, base_system, compaction);
 
+    let handoff_written = write_run_handoff(context, "auto-compaction", "running", None);
     context.compacted(
         consumed,
         before,
         context_window,
-        &truncate_line(&compaction.memory, 600),
+        &compaction.memory,
         &compaction.pinned,
         &files,
+        handoff_written,
     );
 }
 
@@ -6925,6 +7072,539 @@ fn kill_process_tree(pid: i32) {
 }
 
 // ---------------------------------------------------------------------------
+// Handoff checkpoint
+// ---------------------------------------------------------------------------
+
+/// Bounded view of a run, used to write `.MikroTitan/handoff.md` without
+/// another model call and without dumping the transcript.
+#[derive(Debug, Clone, Default)]
+struct HandoffSnapshot {
+    objective: String,
+    plan: Vec<String>,
+    changed_files: Vec<String>,
+    decisions: String,
+    verification: Option<HandoffCheck>,
+    review: Option<HandoffCheck>,
+    last_failure: Option<HandoffCheck>,
+    status: String,
+    stop_reason: Option<String>,
+    workspace: String,
+}
+
+fn auto_handoff_snapshot(
+    context: &RunContext<'_>,
+    status: &str,
+    stop_reason: Option<&str>,
+) -> HandoffSnapshot {
+    let mut changed_files = context
+        .recorder
+        .as_ref()
+        .map(|recorder| recorder.changed_paths())
+        .unwrap_or_default();
+    if changed_files.is_empty() {
+        changed_files = context
+            .journal
+            .summaries()
+            .into_iter()
+            .map(|change| change.path)
+            .collect();
+    }
+    changed_files.sort();
+    changed_files.dedup();
+    HandoffSnapshot {
+        objective: context.request.goal.clone(),
+        plan: context.run_state.plan(),
+        changed_files,
+        decisions: context.run_state.memory(),
+        verification: context.run_state.verification(),
+        review: context.run_state.review(),
+        last_failure: context.run_state.last_failure(),
+        status: status.to_string(),
+        stop_reason: stop_reason.map(str::to_string),
+        workspace: context.request.workspace_root.clone(),
+    }
+}
+
+fn manual_handoff_snapshot(request: &HandoffWriteRequest) -> HandoffSnapshot {
+    let trace = &request.trace;
+    let mut changed_files: Vec<String> = trace
+        .files
+        .iter()
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty())
+        .collect();
+    changed_files.sort();
+    changed_files.dedup();
+    let mut verification = None;
+    let mut review = None;
+    let mut last_failure = None;
+    for step in &trace.steps {
+        let check = HandoffCheck {
+            tool: step.tool.clone(),
+            ok: step.status == "succeeded",
+            output: step.output.clone().unwrap_or_default(),
+        };
+        // `verify` is the run's configured command, recorded by
+        // run_verification; `verify_changes` is the model-invoked sub-agent.
+        if step.tool == "verify_changes" || step.tool == "verify" {
+            verification = Some(check.clone());
+        } else if step.tool == "review_diff" {
+            review = Some(check.clone());
+        }
+        if !check.ok && !check.output.trim().is_empty() {
+            last_failure = Some(check);
+        }
+    }
+    HandoffSnapshot {
+        objective: request.goal.clone(),
+        plan: trace.plan.clone(),
+        changed_files,
+        decisions: request.memory.trim().to_string(),
+        verification,
+        review,
+        last_failure,
+        status: trace.status.clone(),
+        stop_reason: trace.stop_reason.clone(),
+        workspace: request.workspace_path.clone(),
+    }
+}
+
+fn handoff_check_passed(check: &HandoffCheck) -> bool {
+    let upper = check.output.to_ascii_uppercase();
+    if upper.contains("STATUS: PASS") || upper.contains("APPROVED") {
+        true
+    } else if upper.contains("STATUS: FAIL") || upper.contains("ISSUES:") {
+        false
+    } else {
+        check.ok
+    }
+}
+
+fn first_nonempty_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Extracts the first `path:line[:col]` token from a report, so a failing
+/// handoff names an exact place to inspect instead of pasting logs.
+fn first_location(text: &str) -> Option<String> {
+    for raw in text.split_whitespace() {
+        let token = raw.trim_matches(|character: char| {
+            !(character.is_ascii_alphanumeric()
+                || matches!(character, '/' | '.' | ':' | '-' | '_'))
+        });
+        let parts: Vec<&str> = token.split(':').collect();
+        if parts.len() < 2 || !parts[parts.len() - 1].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let mut end = parts.len() - 1;
+        if end >= 2 && parts[end - 1].chars().all(|c| c.is_ascii_digit()) {
+            end -= 1;
+        }
+        let path = parts[..end].join(":");
+        if !path.contains('.') && !path.contains('/') {
+            continue;
+        }
+        return Some(token.trim_matches(|c: char| c == '`' || c == ')' || c == ',').to_string());
+    }
+    None
+}
+
+fn check_line(label: &str, check: Option<&HandoffCheck>) -> String {
+    let Some(check) = check else {
+        return format!("- {label}: Not run\n");
+    };
+    let passed = handoff_check_passed(check);
+    let status = if passed { "PASS" } else { "FAIL" };
+    let detail = if passed {
+        truncate_line(&first_nonempty_line(&check.output), 240)
+    } else {
+        let location = first_location(&check.output);
+        let line = first_nonempty_line(&check.output);
+        match location {
+            Some(location) => format!("{location} — {}", truncate_line(&line, 200)),
+            None => truncate_line(&line, 240),
+        }
+    };
+    if detail.trim().is_empty() {
+        format!("- {label}: {status}\n")
+    } else {
+        format!("- {label}: {status} — {detail}\n")
+    }
+}
+
+fn handoff_plan_item(item: &str) -> (Option<bool>, String) {
+    let trimmed = item.trim().trim_start_matches(['-', '*', '•']).trim();
+    if let Some(rest) = trimmed.strip_prefix("[x]").or_else(|| trimmed.strip_prefix("[X]")) {
+        return (Some(true), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[ ]") {
+        return (Some(false), rest.trim().to_string());
+    }
+    (None, trimmed.to_string())
+}
+
+fn render_handoff(snapshot: &HandoffSnapshot, trigger: &str) -> String {
+    let mut output = String::new();
+    output.push_str("# MikroTitan Agent Handoff\n\n");
+    output.push_str(&format!("- **Updated:** {}\n", iso8601_now()));
+    output.push_str(&format!("- **Trigger:** {trigger}\n"));
+    if !snapshot.status.trim().is_empty() {
+        output.push_str(&format!("- **Status:** {}\n", snapshot.status.trim()));
+    }
+    if let Some(reason) = snapshot.stop_reason.as_deref().filter(|reason| !reason.trim().is_empty()) {
+        output.push_str(&format!("- **Stop reason:** {}\n", truncate_line(reason, 240)));
+    }
+
+    output.push_str("\n## Objective & Plan Progress\n");
+    let objective = truncate_line(snapshot.objective.trim(), 400);
+    if objective.is_empty() {
+        output.push_str("Objective: Continue the task from the pinned workspace.\n");
+    } else {
+        output.push_str(&format!("Objective: {objective}\n"));
+    }
+    let all_done = snapshot.status == "completed";
+    if snapshot.plan.is_empty() {
+        if all_done {
+            output.push_str("- [x] The run completed with no remaining plan items.\n");
+        } else {
+            output.push_str(&format!(
+                "- [ ] Continue: {}\n",
+                truncate_line(&objective, 240)
+            ));
+        }
+    } else {
+        for (index, item) in snapshot.plan.iter().take(MAX_HANDOFF_ITEMS).enumerate() {
+            let (marker, text) = handoff_plan_item(item);
+            let done = marker.unwrap_or(all_done);
+            output.push_str(&format!(
+                "- [{}] {}\n",
+                if done { 'x' } else { ' ' },
+                truncate_line(&text, 240)
+            ));
+            if index + 1 == MAX_HANDOFF_ITEMS && snapshot.plan.len() > MAX_HANDOFF_ITEMS {
+                output.push_str(&format!(
+                    "- … {} more plan items not shown\n",
+                    snapshot.plan.len() - MAX_HANDOFF_ITEMS
+                ));
+            }
+        }
+    }
+
+    output.push_str("\n## Modified Files & Verification Status\n");
+    if snapshot.changed_files.is_empty() {
+        output.push_str("- No files changed in this run.\n");
+    } else {
+        for path in snapshot.changed_files.iter().take(MAX_HANDOFF_ITEMS) {
+            output.push_str(&format!("- `{path}`\n"));
+        }
+        if snapshot.changed_files.len() > MAX_HANDOFF_ITEMS {
+            output.push_str(&format!(
+                "- … {} more changed files not shown\n",
+                snapshot.changed_files.len() - MAX_HANDOFF_ITEMS
+            ));
+        }
+    }
+    let verification_label = snapshot
+        .verification
+        .as_ref()
+        .map(|check| match check.tool.as_str() {
+            "verify" => "verification",
+            "verify_changes" => "verify_changes",
+            other => other,
+        })
+        .unwrap_or("verify_changes");
+    output.push_str(&check_line(verification_label, snapshot.verification.as_ref()));
+    output.push_str(&check_line("review_diff", snapshot.review.as_ref()));
+
+    output.push_str("\n## Settled Decisions & Constraints\n");
+    let decisions = snapshot
+        .decisions
+        .lines()
+        .map(str::trim)
+        .map(|line| line.trim_start_matches(['-', '*', '•']).trim())
+        .filter(|line| !line.is_empty())
+        .take(8)
+        .collect::<Vec<_>>();
+    if decisions.is_empty() {
+        output.push_str("- No decisions were recorded before this handoff.\n");
+    } else {
+        for decision in decisions {
+            output.push_str(&format!("- {}\n", truncate_line(decision, 220)));
+        }
+    }
+    output.push_str("- Keep using the pinned workspace; do not restart the task from scratch.\n");
+
+    output.push_str("\n## Dead Ends & Failed Approaches\n");
+    match snapshot.last_failure.as_ref() {
+        Some(failure) => {
+            let detail = first_location(&failure.output)
+                .map(|location| format!("{location} — {}", truncate_line(&first_nonempty_line(&failure.output), 220)))
+                .unwrap_or_else(|| truncate_line(&first_nonempty_line(&failure.output), 240));
+            output.push_str(&format!("- `{}` failed: {}\n", failure.tool, detail));
+        }
+        None => output.push_str("- None recorded.\n"),
+    }
+
+    output.push_str("\n## Exact Next Step\n");
+    let failing = snapshot
+        .verification
+        .as_ref()
+        .filter(|check| !handoff_check_passed(check))
+        .or_else(|| {
+            snapshot
+                .review
+                .as_ref()
+                .filter(|check| !handoff_check_passed(check))
+        });
+    let remaining = snapshot
+        .plan
+        .iter()
+        .map(|item| handoff_plan_item(item))
+        .find(|(done, _)| !done.unwrap_or(all_done))
+        .map(|(_, text)| text);
+    if let Some(check) = failing {
+        let location = first_location(&check.output)
+            .or_else(|| snapshot.changed_files.first().cloned())
+            .unwrap_or_else(|| "the changed files".to_string());
+        output.push_str(&format!(
+            "- Inspect `{location}`, fix the reported failure, then rerun `{}`.\n",
+            check.tool
+        ));
+    } else if let Some(item) = remaining {
+        let anchor = snapshot
+            .changed_files
+            .first()
+            .map(|path| format!(" Start at `{path}:1`."))
+            .unwrap_or_default();
+        output.push_str(&format!("- Continue with: {}{anchor}\n", truncate_line(&item, 240)));
+    } else if all_done {
+        let anchor = snapshot
+            .changed_files
+            .first()
+            .map(|path| format!(" Re-read `{path}:1` before making new edits."))
+            .unwrap_or_default();
+        output.push_str(&format!(
+            "- No remaining plan items. Review the diff and answer the user.{anchor}\n"
+        ));
+    } else {
+        let anchor = snapshot
+            .changed_files
+            .first()
+            .cloned()
+            .or_else(|| Some(snapshot.workspace.trim().to_string()))
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| "the workspace".to_string());
+        output.push_str(&format!(
+            "- Inspect `{anchor}:1` and continue the objective: {}\n",
+            truncate_line(&objective, 240)
+        ));
+    }
+
+    clip_chars(&output, MAX_HANDOFF_CHARS)
+}
+
+fn iso8601_now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or_default();
+    iso8601_from_unix(seconds)
+}
+
+fn iso8601_from_unix(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let remainder = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        remainder / 3_600,
+        (remainder % 3_600) / 60,
+        remainder % 60
+    )
+}
+
+/// Howard Hinnant's civil-from-days algorithm, so timestamps need no crate.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month as u32, day as u32)
+}
+
+fn handoff_path_for_write(root: &Path) -> Result<PathBuf, String> {
+    let dir = root.join(HANDOFF_DIR);
+    if let Ok(metadata) = std::fs::symlink_metadata(&dir) {
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a symlink; refusing to write a handoff through it.",
+                dir.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+    let canonical = std::fs::canonicalize(&dir)
+        .map_err(|error| format!("Could not resolve {}: {error}", dir.display()))?;
+    ensure_inside(root, &canonical)?;
+    let path = canonical.join(HANDOFF_FILE);
+    if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a symlink; refusing to replace it.",
+                path.display()
+            ));
+        }
+    }
+    Ok(path)
+}
+
+fn existing_handoff_path(root: &Path) -> Result<Option<PathBuf>, String> {
+    let path = root.join(HANDOFF_DIR).join(HANDOFF_FILE);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not read {}: {error}", path.display())),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "{} is a symlink; refusing to read it as a handoff.",
+            path.display()
+        ));
+    }
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|error| format!("Could not resolve {}: {error}", path.display()))?;
+    ensure_inside(root, &canonical)?;
+    Ok(Some(canonical))
+}
+
+fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory.", path.display()))?;
+    let temporary = directory.join(format!(".handoff-{}.tmp", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&temporary, contents)
+        .map_err(|error| format!("Could not write {}: {error}", temporary.display()))?;
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(path);
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("Could not replace {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+fn write_handoff(root: &Path, snapshot: &HandoffSnapshot, trigger: &str) -> Result<AgentHandoffInfo, String> {
+    let path = handoff_path_for_write(root)?;
+    let content = render_handoff(snapshot, trigger);
+    write_atomic(&path, &content)?;
+    Ok(AgentHandoffInfo {
+        byte_size: content.len() as u64,
+        content,
+        updated_at: iso8601_now(),
+    })
+}
+
+fn read_handoff(root: &Path) -> Result<Option<AgentHandoffInfo>, String> {
+    let Some(path) = existing_handoff_path(root)? else {
+        return Ok(None);
+    };
+    let content = std::fs::read_to_string(&path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let byte_size = std::fs::metadata(&path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(content.len() as u64);
+    let updated_at = std::fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| iso8601_from_unix(elapsed.as_secs()))
+        .unwrap_or_else(iso8601_now);
+    Ok(Some(AgentHandoffInfo {
+        content,
+        updated_at,
+        byte_size,
+    }))
+}
+
+fn write_run_handoff(
+    context: &RunContext<'_>,
+    trigger: &str,
+    status: &str,
+    stop_reason: Option<&str>,
+) -> bool {
+    let Ok(Some(root)) = prepare_workspace(&context.request.workspace_root) else {
+        return false;
+    };
+    let snapshot = auto_handoff_snapshot(context, status, stop_reason);
+    match write_handoff(&root, &snapshot, trigger) {
+        Ok(_) => true,
+        Err(error) => {
+            context.notice(format!("The handoff checkpoint could not be written: {error}"));
+            false
+        }
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn agent_write_handoff(request: HandoffWriteRequest) -> AppResult<AgentHandoffInfo> {
+    let _ = request.chat_id.trim();
+    let root = prepare_workspace(&request.workspace_path)
+        .map_err(AppError::message)?
+        .ok_or_else(|| AppError::message("Pin a workspace before writing a handoff."))?;
+    let snapshot = manual_handoff_snapshot(&request);
+    write_handoff(&root, &snapshot, "manual").map_err(AppError::message)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn agent_read_handoff(workspace_path: String) -> AppResult<Option<AgentHandoffInfo>> {
+    let Some(root) = prepare_workspace(&workspace_path).map_err(AppError::message)? else {
+        return Ok(None);
+    };
+    read_handoff(&root).map_err(AppError::message)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn agent_clear_handoff(workspace_path: String) -> AppResult<()> {
+    let Some(root) = prepare_workspace(&workspace_path).map_err(AppError::message)? else {
+        return Ok(());
+    };
+    let Some(path) = existing_handoff_path(&root).map_err(AppError::message)? else {
+        return Ok(());
+    };
+    let Some(directory) = path.parent() else {
+        return Ok(());
+    };
+    let backup = directory.join(HANDOFF_BACKUP);
+    if let Err(error) = std::fs::remove_file(&backup) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(AppError::message(format!(
+                "Could not replace {}: {error}",
+                backup.display()
+            )));
+        }
+    }
+    std::fs::rename(&path, &backup).map_err(|error| {
+        AppError::message(format!(
+            "Could not archive {}: {error}",
+            path.display()
+        ))
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Sandboxing
 // ---------------------------------------------------------------------------
 
@@ -9885,6 +10565,186 @@ mod tests {
             error.contains(&missing.display().to_string()),
             "error should name the path: {error}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn handoff_snapshot_for_test(root: &Path) -> HandoffSnapshot {
+        HandoffSnapshot {
+            objective: "Fix the downloader".into(),
+            plan: vec![
+                "[x] Inspect the queue".into(),
+                "[ ] Patch retries".into(),
+                "Run tests".into(),
+            ],
+            changed_files: vec!["src/download.rs".into()],
+            decisions: "- Keep the pinned workspace\n- Do not restart the task".into(),
+            verification: Some(HandoffCheck {
+                tool: "verify_changes".into(),
+                ok: false,
+                output: "STATUS: FAIL\nFailures:\n- `src/download.rs:12:3` — retry loop never resets"
+                    .into(),
+            }),
+            review: Some(HandoffCheck {
+                tool: "review_diff".into(),
+                ok: true,
+                output: "APPROVED".into(),
+            }),
+            last_failure: Some(HandoffCheck {
+                tool: "run_command".into(),
+                ok: false,
+                output: "cargo test failed at src/download.rs:12:3".into(),
+            }),
+            status: "budget_exceeded".into(),
+            stop_reason: Some("the 5-minute time budget was reached".into()),
+            workspace: root.display().to_string(),
+        }
+    }
+
+    #[test]
+    fn handoff_writes_bounded_schema_and_reads_back() {
+        let root = temp_workspace("handoff-write");
+        let info = write_handoff(&root, &handoff_snapshot_for_test(&root), "budget-stop")
+            .expect("write handoff");
+        for section in [
+            "# MikroTitan Agent Handoff",
+            "- **Trigger:** budget-stop",
+            "## Objective & Plan Progress",
+            "## Modified Files & Verification Status",
+            "## Settled Decisions & Constraints",
+            "## Dead Ends & Failed Approaches",
+            "## Exact Next Step",
+        ] {
+            assert!(info.content.contains(section), "missing {section}: {}", info.content);
+        }
+        assert!(info.content.contains("- [x] Inspect the queue"));
+        assert!(info.content.contains("- [ ] Patch retries"));
+        assert!(info.content.contains("verify_changes: FAIL"));
+        assert!(info.content.contains("src/download.rs:12:3"));
+        assert!(info.content.contains("review_diff: PASS"));
+        assert!(info.content.len() <= MAX_HANDOFF_CHARS);
+        assert!(info.updated_at.ends_with('Z'));
+
+        let read = read_handoff(&root)
+            .expect("read handoff")
+            .expect("handoff present");
+        assert_eq!(read.content, info.content);
+        assert_eq!(read.byte_size, info.content.len() as u64);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handoff_stays_bounded_when_plan_and_files_are_huge() {
+        let root = temp_workspace("handoff-bounds");
+        let mut snapshot = handoff_snapshot_for_test(&root);
+        snapshot.plan = (0..80)
+            .map(|index| format!("[ ] Step {index} {}", "x".repeat(200)))
+            .collect();
+        snapshot.changed_files = (0..80)
+            .map(|index| format!("src/generated/file_{index}.rs"))
+            .collect();
+        let info = write_handoff(&root, &snapshot, "manual").expect("write handoff");
+        assert!(info.content.len() <= MAX_HANDOFF_CHARS);
+        assert!(info.content.contains("more plan items not shown"));
+        assert!(info.content.contains("more changed files not shown"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn handoff_refuses_a_symlinked_directory_escape() {
+        let root = temp_workspace("handoff-symlink");
+        let outside = std::env::temp_dir().join(format!(
+            "janas-handoff-outside-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, root.join(HANDOFF_DIR)).expect("symlink");
+        let error = write_handoff(&root, &handoff_snapshot_for_test(&root), "manual")
+            .expect_err("symlink escape must be rejected");
+        assert!(error.contains("symlink"), "{error}");
+        assert!(!outside.join(HANDOFF_FILE).exists());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn handoff_refuses_a_symlinked_file() {
+        let root = temp_workspace("handoff-file-symlink");
+        let outside = std::env::temp_dir().join(format!(
+            "janas-handoff-file-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::create_dir_all(root.join(HANDOFF_DIR)).expect("handoff dir");
+        std::fs::write(outside.join("target.md"), "untouched\n").expect("target");
+        std::os::unix::fs::symlink(
+            outside.join("target.md"),
+            root.join(HANDOFF_DIR).join(HANDOFF_FILE),
+        )
+        .expect("symlink");
+        let error = write_handoff(&root, &handoff_snapshot_for_test(&root), "manual")
+            .expect_err("file symlink must be rejected");
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("target.md")).expect("target"),
+            "untouched\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn manual_handoff_uses_memory_files_and_verification_state() {
+        let root = temp_workspace("handoff-manual");
+        let request = HandoffWriteRequest {
+            chat_id: "chat-1".into(),
+            workspace_path: root.display().to_string(),
+            goal: "Ship the handoff".into(),
+            // The event's display summary is clipped at 600 chars; the full
+            // memory is what the manual handoff must carry.
+            memory: format!(
+                "- {}\n- {}\n- {}\n- {}\n- {}\n- DECISION_AFTER_600_SURVIVES",
+                "a".repeat(200),
+                "b".repeat(200),
+                "c".repeat(200),
+                "d".repeat(200),
+                "e".repeat(200)
+            ),
+            trace: HandoffTraceInput {
+                status: "completed".into(),
+                stop_reason: None,
+                plan: vec!["Finish the UI".into()],
+                steps: vec![
+                    HandoffStepInput {
+                        tool: "verify".into(),
+                        status: "failed".into(),
+                        output: Some("test failed at src/lib.rs:7:2".into()),
+                    },
+                    HandoffStepInput {
+                        tool: "review_diff".into(),
+                        status: "succeeded".into(),
+                        output: Some("APPROVED".into()),
+                    },
+                ],
+                // The frontend fills these from the checkpoint when the
+                // Agent card has not loaded undo state yet.
+                files: vec!["src/lib.rs".into()],
+            },
+        };
+        let snapshot = manual_handoff_snapshot(&request);
+        assert_eq!(snapshot.changed_files, vec!["src/lib.rs".to_string()]);
+        assert!(snapshot.decisions.contains("DECISION_AFTER_600_SURVIVES"));
+        let info = write_handoff(&root, &snapshot, "manual").expect("write handoff");
+        assert!(info.content.contains("- `src/lib.rs`"), "{}", info.content);
+        assert!(
+            info.content.contains("- DECISION_AFTER_600_SURVIVES"),
+            "the full memory must survive past the 600-char display clip: {}",
+            info.content
+        );
+        assert!(info.content.contains("verification: FAIL"), "{}", info.content);
+        assert!(info.content.contains("src/lib.rs:7:2"), "{}", info.content);
+        assert!(info.content.contains("review_diff: PASS"), "{}", info.content);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

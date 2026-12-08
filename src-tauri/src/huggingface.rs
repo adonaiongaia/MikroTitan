@@ -1,9 +1,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -35,6 +36,17 @@ pub struct HfQuant {
     pub quant: String,
     pub files: Vec<HfFile>,
     pub size_bytes: u64,
+    /// `gguf` for convertible weights, `jns` for a pre-converted Janas build.
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HfMtpFile {
+    pub path: String,
+    pub size: u64,
+    pub quant: String,
+    /// The MTP head the dialog selects by default.
+    pub recommended: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +73,10 @@ pub struct HfRepoBundles {
     pub quants: Vec<HfQuant>,
     pub available_mmproj: Vec<HfMmprojFile>,
     pub recommended_mmproj: Option<String>,
+    /// Detached MTP heads (`mtp-*.gguf`), which llama.cpp needs beside a
+    /// target model that has no built-in NextN layers.
+    pub available_mtp: Vec<HfMtpFile>,
+    pub recommended_mtp: Option<String>,
     pub draft_hint: Option<HfDraftHint>,
 }
 
@@ -156,7 +172,9 @@ fn authorized(builder: reqwest::RequestBuilder, token: &str) -> reqwest::Request
 }
 
 fn access_error(status: reqwest::StatusCode) -> String {
-    if status == reqwest::StatusCode::UNAUTHORIZED {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        "Hugging Face rate limit reached (HTTP 429). Wait a minute before searching again; this app and your browser share the same limit.".into()
+    } else if status == reqwest::StatusCode::UNAUTHORIZED {
         "Hugging Face rejected the access token (HTTP 401). The token may be missing, invalid or expired; update it in Settings, then retry.".into()
     } else if status == reqwest::StatusCode::FORBIDDEN {
         "Hugging Face denied access (HTTP 403). This repository may be gated or private: accept its licence on huggingface.co, then add or update the access token in Settings and retry.".into()
@@ -169,6 +187,37 @@ fn access_error(status: reqwest::StatusCode) -> String {
     }
 }
 
+fn token_fingerprint(token: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut hasher);
+    hasher.finish()
+}
+
+static SEARCH_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<HfModel>)>>> = OnceLock::new();
+const SEARCH_TTL: Duration = Duration::from_secs(180);
+
+/// After a 429, stop sending Hub requests for a while. The limit is shared
+/// with the user's browser, and retrying on every keystroke only extends it.
+static RATE_LIMITED_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn rate_limit_remaining() -> Option<u64> {
+    let guard = RATE_LIMITED_UNTIL.get_or_init(Default::default).lock().ok()?;
+    let until = (*guard)?;
+    let now = Instant::now();
+    if until > now {
+        Some((until - now).as_secs().max(1))
+    } else {
+        None
+    }
+}
+
+fn note_rate_limit() {
+    if let Ok(mut guard) = RATE_LIMITED_UNTIL.get_or_init(Default::default).lock() {
+        *guard = Some(Instant::now() + RATE_LIMIT_COOLDOWN);
+    }
+}
+
 pub async fn search(request: SearchRequest, token: &str) -> AppResult<Vec<HfModel>> {
     let limit = request.limit.clamp(1, 40);
     let mut url = format!("{HF_API}?limit={limit}&sort=downloads&direction=-1&full=true");
@@ -177,24 +226,79 @@ pub async fn search(request: SearchRequest, token: &str) -> AppResult<Vec<HfMode
         url.push_str("&search=");
         url.push_str(&urlencoding::encode(query));
     }
+    let only_model_files = request.gguf_only;
+    // The repository filter belongs on the Hub query: without it the default
+    // page is dominated by non-model repositories and almost nothing survives
+    // the local model-file check. Pre-converted `.jns` repositories are picked
+    // up by the tag pass below and are not tagged `gguf`.
     if request.gguf_only {
         url.push_str("&filter=gguf");
     }
-
-    let client = metadata_client();
-    let response = authorized(client.get(&url), token)
-        .send()
-        .await
-        .map_err(|err| AppError::message(format!("Hugging Face search failed: {err}")))?;
-
-    if !response.status().is_success() {
-        return Err(AppError::message(access_error(response.status())));
+    let cache_key = format!(
+        "{query}|{}|{limit}|{:x}",
+        request.gguf_only,
+        token_fingerprint(token)
+    );
+    if let Ok(guard) = SEARCH_CACHE.get_or_init(Default::default).lock() {
+        if let Some((at, cached)) = guard.get(&cache_key) {
+            if at.elapsed() < SEARCH_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    if let Some(seconds) = rate_limit_remaining() {
+        return Err(AppError::message(format!(
+            "Hugging Face rate limit reached (HTTP 429). The app is backing off for about {seconds}s; cached results still work. Your browser shares this limit."
+        )));
     }
 
-    let models: Vec<ApiModel> = response
-        .json()
-        .await
-        .map_err(|err| AppError::message(format!("Could not read the Hugging Face response: {err}")))?;
+    let client = metadata_client();
+    // `filter=gguf` hid every pre-converted Janas repository: they hold `.jns`
+    // files and are tagged `janas`, not `gguf`. Run the plain query, then a
+    // tag-scoped one so a low-download `*-JNS` repository still surfaces when
+    // its model family is searched. The tag pass is best-effort; every result
+    // gets its tree inspected below anyway.
+    let mut queries = vec![url];
+    if !query.is_empty() {
+        let mut janas = format!(
+            "{HF_API}?limit={}&sort=downloads&direction=-1&full=true&filter=janas&search=",
+            limit.min(12)
+        );
+        janas.push_str(&urlencoding::encode(query));
+        queries.push(janas);
+    }
+
+    let mut models: Vec<ApiModel> = Vec::new();
+    for (index, url) in queries.iter().enumerate() {
+        let response = authorized(client.get(url), token)
+            .send()
+            .await
+            .map_err(|err| AppError::message(format!("Hugging Face search failed: {err}")))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                note_rate_limit();
+            }
+            if index == 0 {
+                return Err(AppError::message(access_error(status)));
+            }
+            continue;
+        }
+        let batch: Vec<ApiModel> = match response.json().await {
+            Ok(batch) => batch,
+            // The tag pass is optional; a malformed reply must not hide the
+            // ordinary search results.
+            Err(_) if index > 0 => continue,
+            Err(err) => {
+                return Err(AppError::message(format!(
+                    "Could not read the Hugging Face response: {err}"
+                )))
+            }
+        };
+        models.extend(batch);
+    }
+    let mut seen = std::collections::HashSet::new();
+    models.retain(|model| seen.insert(model.id.clone()));
 
     let mut enriched = futures_util::stream::iter(models.into_iter().map(|model| {
         let client = client.clone();
@@ -228,11 +332,22 @@ pub async fn search(request: SearchRequest, token: &str) -> AppResult<Vec<HfMode
             }
         }
     }))
-    .buffer_unordered(8)
+    // Eight concurrent tree reads made a short search burst look like abuse
+    // to the Hub. Four stays responsive without tripping the rate limit.
+    .buffer_unordered(4)
     .collect::<Vec<HfModel>>()
     .await;
 
+    if only_model_files {
+        enriched.retain(|model| !model.quants.is_empty());
+    }
     enriched.sort_by(|a, b| b.downloads.cmp(&a.downloads));
+    if let Ok(mut guard) = SEARCH_CACHE.get_or_init(Default::default).lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(cache_key, (Instant::now(), enriched.clone()));
+    }
     Ok(enriched)
 }
 
@@ -259,6 +374,11 @@ pub async fn inspect_repo_bundles(repo: String, token: &str) -> AppResult<HfRepo
     if let Some(first) = available_mmproj.first_mut() {
         first.recommended = true;
     }
+    let mut available_mtp = build_mtp_files(&entries);
+    let recommended_mtp = available_mtp.first().map(|head| head.path.clone());
+    if let Some(first) = available_mtp.first_mut() {
+        first.recommended = true;
+    }
     let draft_hint = detect_draft_hint(&client, &repo, token).await;
 
     Ok(HfRepoBundles {
@@ -266,8 +386,73 @@ pub async fn inspect_repo_bundles(repo: String, token: &str) -> AppResult<HfRepo
         quants,
         available_mmproj,
         recommended_mmproj,
+        available_mtp,
+        recommended_mtp,
         draft_hint,
     })
+}
+
+/// Detached MTP heads: `mtp-*.gguf` beside a target, or the separate
+/// `<model>-mtp-*.jns` head in a pre-converted Janas repository.
+fn build_mtp_files(entries: &[TreeEntry]) -> Vec<HfMtpFile> {
+    let mut heads: Vec<HfMtpFile> = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .kind
+                .as_deref()
+                .map(|kind| kind == "file")
+                .unwrap_or(true)
+        })
+        .filter(|entry| {
+            let lower = entry.path.to_ascii_lowercase();
+            let name = lower.rsplit('/').next().unwrap_or(&lower);
+            (lower.ends_with(".gguf") || lower.ends_with(".jns"))
+                && (name.starts_with("mtp")
+                    || name.contains("-mtp-")
+                    || name.contains("_mtp_"))
+        })
+        .map(|entry| {
+            let lower = entry.path.to_ascii_lowercase();
+            let name = lower.rsplit('/').next().unwrap_or(&lower);
+            HfMtpFile {
+                path: entry.path.clone(),
+                size: entry
+                    .lfs
+                    .as_ref()
+                    .and_then(|lfs| lfs.size)
+                    .or(entry.size)
+                    .unwrap_or(0),
+                quant: detect_quant(name).unwrap_or_else(|| {
+                    if lower.ends_with(".jns") {
+                        "JNS".into()
+                    } else {
+                        "GGUF".into()
+                    }
+                }),
+                recommended: false,
+            }
+        })
+        .collect();
+    heads.sort_by(|a, b| {
+        mtp_rank(&a.quant)
+            .cmp(&mtp_rank(&b.quant))
+            .then(a.size.cmp(&b.size))
+            .then(a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    heads
+}
+
+/// Prefer the Q8_0 head (the format the Qwen MTP releases publish), then
+/// reference widths. A head is small, so quality-first is the safe default.
+fn mtp_rank(quant: &str) -> usize {
+    match quant.to_ascii_uppercase().as_str() {
+        "Q8_0" => 0,
+        "BF16" => 1,
+        "F16" => 2,
+        "F32" => 3,
+        _ => 9,
+    }
 }
 
 fn build_mmproj_files(entries: &[TreeEntry]) -> Vec<HfMmprojFile> {
@@ -425,12 +610,26 @@ async fn fetch_quants_from(
     ))
 }
 
+static TREE_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<TreeEntry>)>>> = OnceLock::new();
+const TREE_TTL: Duration = Duration::from_secs(600);
+
 async fn fetch_tree_from(
     client: &reqwest::Client,
     api_base: &str,
     repo: &str,
     token: &str,
 ) -> Result<Vec<TreeEntry>, String> {
+    let key = format!("{api_base}/{repo}#{:x}", token_fingerprint(token));
+    if let Ok(guard) = TREE_CACHE.get_or_init(Default::default).lock() {
+        if let Some((at, entries)) = guard.get(&key) {
+            if at.elapsed() < TREE_TTL {
+                return Ok(entries.clone());
+            }
+        }
+    }
+    if rate_limit_remaining().is_some() {
+        return Err("Hugging Face rate limit is cooling down.".into());
+    }
     let url = format!("{api_base}/{repo}/tree/main?recursive=true&expand=true");
     let response = authorized(client.get(url), token)
         .timeout(Duration::from_secs(8))
@@ -438,12 +637,22 @@ async fn fetch_tree_from(
         .await
         .map_err(|err| format!("Hugging Face request failed: {err}"))?;
     if !response.status().is_success() {
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            note_rate_limit();
+        }
         return Err(access_error(response.status()));
     }
-    response
+    let entries: Vec<TreeEntry> = response
         .json()
         .await
-        .map_err(|err| format!("Unexpected Hugging Face response: {err}"))
+        .map_err(|err| format!("Unexpected Hugging Face response: {err}"))?;
+    if let Ok(mut guard) = TREE_CACHE.get_or_init(Default::default).lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, (Instant::now(), entries.clone()));
+    }
+    Ok(entries)
 }
 
 async fn fetch_checksums(
@@ -480,29 +689,42 @@ fn build_quants(entries: Vec<TreeEntry>) -> Vec<HfQuant> {
             continue;
         }
         let lower = entry.path.to_ascii_lowercase();
-        if !lower.ends_with(".gguf") {
+        if !lower.ends_with(".gguf") && !lower.ends_with(".jns") {
             continue;
         }
         let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+        let jns = lower.ends_with(".jns");
+        let format = if jns { "jns" } else { "gguf" };
         // Vision encoders, draft/MTP blocks and importance matrices are not the
         // chat model itself; keep them out of the download picker.
         if file_name.starts_with("mmproj")
             || file_name.starts_with("mtp-")
+            || file_name.contains("-mtp-")
+            || file_name.contains("_mtp_")
             || lower.contains("imatrix")
             || lower.contains("vision")
         {
             continue;
         }
-        let quant = detect_quant(&lower).unwrap_or_else(|| "GGUF".into());
+        // A pre-converted build is one file per quantization, and its stem is
+        // the only label the repository gives it. GGUF files still group by
+        // their quant token so split shards stay one download.
+        let quant = if jns {
+            file_name.trim_end_matches(".jns").to_string()
+        } else {
+            detect_quant(&lower).unwrap_or_else(|| "GGUF".into())
+        };
         let size = entry
             .lfs
             .and_then(|lfs| lfs.size)
             .or(entry.size)
             .unwrap_or(0);
-        let group = groups.entry(quant.clone()).or_insert_with(|| HfQuant {
+        let key = format!("{format}:{quant}");
+        let group = groups.entry(key).or_insert_with(|| HfQuant {
             quant,
             files: Vec::new(),
             size_bytes: 0,
+            format: format.into(),
         });
         group.size_bytes = group.size_bytes.saturating_add(size);
         group.files.push(HfFile {
@@ -518,8 +740,10 @@ fn build_quants(entries: Vec<TreeEntry>) -> Vec<HfQuant> {
             .sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
     }
     quants.sort_by(|a, b| {
-        quant_rank(&a.quant)
-            .cmp(&quant_rank(&b.quant))
+        let format_rank = |format: &str| if format == "jns" { 1 } else { 0 };
+        format_rank(&a.format)
+            .cmp(&format_rank(&b.format))
+            .then(quant_rank(&a.quant).cmp(&quant_rank(&b.quant)))
             .then(a.size_bytes.cmp(&b.size_bytes))
     });
     quants
@@ -1338,9 +1562,50 @@ mod tests {
         ]);
         assert_eq!(quants.len(), 2);
         assert_eq!(quants[0].quant, "Q4_K_M");
+        assert_eq!(quants[0].format, "gguf");
         assert_eq!(quants[0].files.len(), 2);
         assert_eq!(quants[0].size_bytes, 200);
         assert_eq!(quants[1].quant, "Q8_0");
+    }
+
+    #[test]
+    fn lists_preconverted_jns_builds_apart_from_gguf_quants() {
+        let quants = build_quants(vec![
+            entry("qwen3.5-9b-q4km.jns", 120),
+            entry("qwen3.5-9b-mtp-q4k.jns", 10),
+            entry("Qwen3.5-9B-Q4_K_M.gguf", 200),
+        ]);
+        assert_eq!(quants.len(), 2);
+        assert_eq!(quants[0].format, "gguf");
+        let jns = quants
+            .iter()
+            .find(|quant| quant.format == "jns")
+            .expect("the pre-converted build is listed");
+        assert_eq!(jns.quant, "qwen3.5-9b-q4km");
+        assert_eq!(jns.files.len(), 1);
+        assert!(!jns.files[0].path.contains("mtp"));
+    }
+
+    #[test]
+    fn finds_detached_mtp_heads_for_gguf_and_jns_repos() {
+        let entries = vec![
+            entry("Qwen4-35B-A3B-Target-Q4_K_M.gguf", 100),
+            entry("mtp-Qwen4-35B-A3B-Q8_0.gguf", 20),
+            entry("mtp-Qwen4-35B-A3B-F16.gguf", 40),
+            entry("mmproj-Qwen4-35B-A3B-F16.gguf", 50),
+        ];
+        let heads = build_mtp_files(&entries);
+        assert_eq!(heads.len(), 2);
+        assert_eq!(heads[0].quant, "Q8_0");
+        assert_eq!(heads[1].quant, "F16");
+        assert!(heads.iter().all(|head| !head.path.contains("mmproj")));
+
+        let janas = build_mtp_files(&[
+            entry("qwen3.5-9b-q4km.jns", 120),
+            entry("qwen3.5-9b-mtp-q4k.jns", 10),
+        ]);
+        assert_eq!(janas.len(), 1);
+        assert_eq!(janas[0].path, "qwen3.5-9b-mtp-q4k.jns");
     }
 
     #[test]

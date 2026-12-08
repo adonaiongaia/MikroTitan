@@ -85,3 +85,52 @@ describe("AgentTraceView workspace undo controls", () => {
     expect(html).not.toContain("Keep my version");
   });
 });
+
+describe("AgentTraceView handoff controls", () => {
+  const withHandoff: AgentActions = { ...actions, handoff: () => undefined };
+  const renderWith = (value: AgentTrace, next: AgentActions) =>
+    renderToStaticMarkup(
+      <AgentTraceView trace={value} streaming={false} actions={next} />,
+    );
+
+  it("offers a fresh chat once the run is no longer running", () => {
+    const html = renderWith(trace(), withHandoff);
+
+    expect(html).toContain("Hand off to fresh chat");
+  });
+
+  it("marks a compaction that refreshed the handoff file", () => {
+    const html = renderWith(
+      trace({
+        compactions: [
+          {
+            id: "c1",
+            dropped_messages: 4,
+            estimated_tokens: 900,
+            context_window: 8_000,
+            summary: "compacted",
+            memory: "- a much longer memory than the display summary",
+            pinned: true,
+            pinned_files: ["src/lib.rs"],
+            pinned_chars: 120,
+            handoff_written: true,
+            created_at: 1_700_000_000_000,
+          },
+        ],
+      }),
+      withHandoff,
+    );
+
+    expect(html).toContain("handoff saved");
+    expect(html).toContain(".MikroTitan/handoff.md updated for the next chat");
+  });
+
+  it("offers no handoff without a pinned workspace or while running", () => {
+    expect(renderWith(trace({ workspace_root: "" }), withHandoff)).not.toContain(
+      "Hand off to fresh chat",
+    );
+    expect(renderWith(trace({ status: "running" }), withHandoff)).not.toContain(
+      "Hand off to fresh chat",
+    );
+  });
+});

@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   ActiveEngineInfo,
   AgentApprovalReply,
+  AgentHandoffInfo,
+  AgentHandoffWriteRequest,
   AppUpdateBackup,
   AppUpdateCleanupPreview,
   AppUpdateCleanupResult,
@@ -206,6 +208,8 @@ export const api = {
       id,
       message_id: messageId,
     }),
+  chatHandoffSession: (id: string, draft: string) =>
+    invoke<ChatSession>("chat_handoff_session", { id, draft }),
   chatExportAll: (path: string) =>
     invoke<number>("chat_export_all", { path }),
   chatImportAll: (path: string) =>
@@ -395,12 +399,14 @@ export const api = {
     mmprojPath?: string | null,
     draftPath?: string | null,
     draftMaxTokens?: number,
+    mtpPath?: string | null,
   ) =>
     invoke<AppSettings>("pair_model_companions", {
       main_path: mainPath,
       mmproj_path: mmprojPath ?? null,
       draft_path: draftPath ?? null,
       draft_max_tokens: draftMaxTokens ?? null,
+      mtp_path: mtpPath ?? null,
     }),
   mcpProbe: (server: McpServerInput) =>
     invoke<McpProbe>("mcp_probe", { server }),
@@ -421,6 +427,14 @@ export const api = {
     invoke<string[]>("agent_undo_availability", { run_ids: runIds }),
   agentUndoState: (runId: string) =>
     invoke<AgentUndoResult>("agent_undo_state", { run_id: runId }),
+  agentWriteHandoff: (request: AgentHandoffWriteRequest) =>
+    invoke<AgentHandoffInfo>("agent_write_handoff", { request }),
+  agentReadHandoff: (workspacePath: string) =>
+    invoke<AgentHandoffInfo | null>("agent_read_handoff", {
+      workspace_path: workspacePath,
+    }),
+  agentClearHandoff: (workspacePath: string) =>
+    invoke<void>("agent_clear_handoff", { workspace_path: workspacePath }),
   agentValidateWorkspace: (path: string) =>
     invoke<string | null>("agent_validate_workspace", { path }),
   agentApprovalRules: (workspace: string) =>

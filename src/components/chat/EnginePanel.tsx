@@ -1126,6 +1126,10 @@ function LlamaEngineSection({
   const draftPath = form.llama_draft_path.trim();
   const projectorPath = form.llama_mmproj_path.trim();
   const [draftMode, setDraftMode] = useState<string | null>(null);
+  const [modelMtp, setModelMtp] = useState<{
+    nextn_layers: number;
+    mtp_head: string | null;
+  } | null>(null);
 
   // A cross-architecture drafter runs through its own --spec-type. Read the
   // header so the preview can name the mode instead of guessing draft-simple.
@@ -1146,6 +1150,36 @@ function LlamaEngineSection({
     };
   }, [draftPath]);
 
+  // MTP without an explicit head file only works when the weights carry
+  // built-in NextN layers or a sibling mtp-*.gguf is present. Read the model
+  // header so the preview names the launch the adapter will actually build.
+  useEffect(() => {
+    let cancelled = false;
+    setModelMtp(null);
+    if (!modelPath.trim()) return;
+    void api
+      .inspectGgufCompanion(modelPath)
+      .then((info) => {
+        if (!cancelled) {
+          setModelMtp({
+            nextn_layers: info.nextn_layers ?? 0,
+            mtp_head: info.mtp_head ?? null,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setModelMtp(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [modelPath]);
+
+  // Unknown or failed inspection stays on the safe side: do not claim
+  // `draft-mtp` until the header proves the model can run it.
+  const mtpAvailable =
+    Boolean(form.llama_mtp_path.trim() || modelMtp?.mtp_head) ||
+    (modelMtp?.nextn_layers ?? 0) > 0;
   const autoSpec = effectiveSpecType(
     "auto",
     draftPath,
@@ -1157,6 +1191,7 @@ function LlamaEngineSection({
     draftPath,
     form.llama_mtp_path,
     draftMode,
+    mtpAvailable,
   );
   const activeSpec =
     form.llama_mtp_mode === "off"
@@ -1164,9 +1199,20 @@ function LlamaEngineSection({
       : form.llama_mtp_mode === "mtp"
         ? mtpSpec
         : autoSpec;
+  const mtpFallback =
+    form.llama_mtp_mode === "mtp" && !draftPath && activeSpec === null;
+  const autoPairedMtp =
+    form.llama_mtp_mode === "mtp" &&
+    !mtpFallback &&
+    Boolean(modelMtp?.mtp_head) &&
+    !form.llama_mtp_path.trim();
   const launchPreview = [
     projectorPath ? "--mmproj" : null,
-    activeSpec ? `--spec-type ${activeSpec}` : "llama.cpp default",
+    activeSpec
+      ? `--spec-type ${activeSpec}`
+      : mtpFallback
+        ? "no speculation · MTP unavailable"
+        : "llama.cpp default",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -1326,7 +1372,12 @@ function LlamaEngineSection({
                 : "Auto · llama.cpp default",
             ],
             ["off", "Off · --spec-type none"],
-            ["mtp", `MTP · --spec-type ${mtpSpec ?? "draft-mtp"}`],
+            [
+              "mtp",
+              mtpSpec
+                ? `MTP · --spec-type ${mtpSpec}`
+                : "MTP · no speculation (no MTP head)",
+            ],
           ]}
         />
         <p className="flex items-center justify-between gap-2 rounded-lg border border-white/5 bg-ink-950/40 px-2 py-1.5">
@@ -1344,6 +1395,22 @@ function LlamaEngineSection({
             onChange={(value) => update("llama_mtp_path", value)}
             placeholder="optional mtp-*.gguf"
           />
+        ) : null}
+        {form.llama_mtp_mode === "mtp" && mtpFallback ? (
+          <p className="px-1 text-[9px] leading-4 text-amber-300/80">
+            No MTP head found: this model has no built-in MTP layers and no
+            mtp-*.gguf sits beside it. The launch will run without speculation.
+            Download the head from Models (Include MTP head), or choose it
+            above.
+          </p>
+        ) : null}
+        {autoPairedMtp && modelMtp?.mtp_head ? (
+          <p className="px-1 text-[9px] leading-4 text-slate-600">
+            Auto-paired head:{" "}
+            <span className="font-mono text-slate-400">
+              {basename(modelMtp.mtp_head)}
+            </span>
+          </p>
         ) : null}
         <TextField
           label="Draft model"

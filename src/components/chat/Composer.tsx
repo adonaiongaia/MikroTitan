@@ -6,6 +6,7 @@ import {
   Check,
   Database,
   Eye,
+  FileText,
   FolderOpen,
   Globe,
   ImagePlus,
@@ -24,7 +25,7 @@ import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
 import { errorMessage, formatCount } from "../../lib/format";
 import { shortcutLabel } from "../../lib/shortcuts";
-import type { WhisperStatus } from "../../types";
+import type { AgentHandoffInfo, WhisperStatus } from "../../types";
 import { Button } from "../ui/Button";
 import { ProgressBar } from "../ui/ProgressBar";
 import {
@@ -80,6 +81,14 @@ interface ComposerProps {
   ready: boolean;
   contextUsed: number;
   contextMax: number;
+  /** A handoff checkpoint found in a fresh chat's pinned workspace. */
+  handoff: AgentHandoffInfo | null;
+  /** The checkpoint was kept by a failed resume in this chat. */
+  handoffRetry: boolean;
+  onResumeHandoff: () => void;
+  /** Re-send the resume prompt in this chat after a failed resume. */
+  onRetryHandoff: () => void;
+  onArchiveHandoff: () => void;
   /** Token cost of the items the user pinned, for the breakdown warning. */
   pinnedTokens: number;
   contextCategories: ContextBreakdownCategory[];
@@ -141,6 +150,11 @@ export function Composer({
   ready,
   contextUsed,
   contextMax,
+  handoff,
+  handoffRetry,
+  onResumeHandoff,
+  onRetryHandoff,
+  onArchiveHandoff,
   pinnedTokens,
   contextCategories,
   onToggleContextPin,
@@ -179,6 +193,11 @@ export function Composer({
   const [voiceBusy, setVoiceBusy] = useState(false);
   const recorder = useVoiceRecorder();
   const holdMode = voice.activation === "hold";
+  const handoffSize = handoff
+    ? handoff.byte_size >= 1024
+      ? `${(handoff.byte_size / 1024).toFixed(1)} KB`
+      : `${handoff.byte_size} B`
+    : "";
 
   useEffect(() => {
     const element = textareaRef.current;
@@ -494,6 +513,58 @@ export function Composer({
               </span>
             </div>
             <ProgressBar value={null} tone="sky" className="mt-1.5" />
+          </div>
+        ) : null}
+
+        {handoff ? (
+          <div className="mb-2 flex flex-wrap items-center gap-2 rounded-xl border border-acid-400/25 bg-acid-400/[0.06] px-2.5 py-2">
+            <FileText className="h-3.5 w-3.5 shrink-0 text-acid-300" />
+            <div className="min-w-0">
+              <p className="text-[10px] text-acid-100/90">
+                <code className="font-mono">handoff.md</code>{" "}
+                {handoffRetry ? "kept for a retry in" : "detected in"}{" "}
+                <code className="font-mono">.MikroTitan/</code>
+              </p>
+              <p className="text-[9px] text-slate-500">
+                {handoffRetry
+                  ? "The last resume did not finish"
+                  : `Updated ${handoff.updated_at}`}{" "}
+                · {handoffSize}
+              </p>
+            </div>
+            <div className="ml-auto flex items-center gap-1.5">
+              {handoffRetry ? (
+                <button
+                  type="button"
+                  onClick={onRetryHandoff}
+                  disabled={streaming || !ready}
+                  title={
+                    ready
+                      ? "Re-run the agent with the resume prompt in this chat; the handoff file stays until a run completes."
+                      : "The engine is not ready yet."
+                  }
+                  className="inline-flex h-7 items-center rounded-lg border border-acid-400/30 bg-acid-400/10 px-2.5 text-[10px] text-acid-100 transition hover:bg-acid-400/20 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Retry from handoff
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onResumeHandoff}
+                  className="inline-flex h-7 items-center rounded-lg border border-acid-400/30 bg-acid-400/10 px-2.5 text-[10px] text-acid-100 transition hover:bg-acid-400/20"
+                >
+                  Resume from handoff
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onArchiveHandoff}
+                title="Archive it to .MikroTitan/handoff.bak.md"
+                className="inline-flex h-7 items-center rounded-lg border border-white/10 bg-white/5 px-2.5 text-[10px] text-slate-400 transition hover:bg-white/10 hover:text-slate-200"
+              >
+                Dismiss / Archive
+              </button>
+            </div>
           </div>
         ) : null}
 

@@ -440,6 +440,15 @@ fn chat_branch_session(
     store.branch_session(&id, &message_id)
 }
 
+#[tauri::command(rename_all = "snake_case")]
+fn chat_handoff_session(
+    store: State<'_, Arc<ChatStore>>,
+    id: String,
+    draft: String,
+) -> AppResult<StoredSession> {
+    store.handoff_session(&id, &draft)
+}
+
 #[tauri::command]
 fn chat_export_all(store: State<'_, Arc<ChatStore>>, path: String) -> AppResult<usize> {
     store.export_all(&path)
@@ -714,6 +723,7 @@ fn main() {
             artifact_register_frame,
             chat_import_session,
             chat_branch_session,
+            chat_handoff_session,
             chat_export_all,
             chat_import_all,
             chat_backup_list,
@@ -817,6 +827,9 @@ fn main() {
             agent::agent_keep_file,
             agent::agent_undo_availability,
             agent::agent_undo_state,
+            agent::agent_write_handoff,
+            agent::agent_read_handoff,
+            agent::agent_clear_handoff,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build MikroTitan");
