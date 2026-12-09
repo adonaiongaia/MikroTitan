@@ -11,6 +11,8 @@ interface DownloadsTrayProps {
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onClearFinished: () => void;
+  /** Open the Library Pair drawer for a compatible local base model. */
+  onPairBase?: (basePath: string) => void;
 }
 
 const STATUS_STYLE: Record<string, string> = {
@@ -28,6 +30,7 @@ export function DownloadsTray({
   onPause,
   onResume,
   onClearFinished,
+  onPairBase,
 }: DownloadsTrayProps) {
   const items = Object.values(downloads);
   if (!items.length) return null;
@@ -100,6 +103,16 @@ export function DownloadsTray({
                       ? `${download.percent.toFixed(0)}%`
                       : "—"}
                 </span>
+                {download.status === "complete" && download.matching_base && onPairBase ? (
+                  <button
+                    type="button"
+                    onClick={() => onPairBase(download.matching_base as string)}
+                    title={download.matching_base}
+                    className="shrink-0 rounded-md border border-acid-400/25 bg-acid-400/10 px-1.5 py-0.5 text-[9px] font-medium text-acid-200 transition hover:bg-acid-400/20"
+                  >
+                    Pair with Base Model
+                  </button>
+                ) : null}
                 {running || paused ? (
                   <div className="flex shrink-0 items-center gap-0.5">
                     <button

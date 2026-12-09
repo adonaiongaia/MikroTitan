@@ -47,6 +47,7 @@ export function useDownloads() {
           status: "preparing",
           message: "Queued",
           saved_path: null,
+          matching_base: null,
         },
       };
     });

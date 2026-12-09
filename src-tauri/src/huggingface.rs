@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::Engine as _;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -59,6 +60,15 @@ pub struct HfMmprojFile {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct HfLoraFile {
+    pub path: String,
+    pub size: u64,
+    pub quant: String,
+    /// The adapter build the dialog selects by default (f16, then bf16).
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct HfDraftHint {
     pub repo_id: String,
     pub size_label: String,
@@ -70,6 +80,8 @@ pub struct HfDraftHint {
 #[derive(Debug, Clone, Serialize)]
 pub struct HfRepoBundles {
     pub repo: String,
+    /// `base`, `lora` or `mixed`, from the Hub tags and the file tree.
+    pub repo_kind: String,
     pub quants: Vec<HfQuant>,
     pub available_mmproj: Vec<HfMmprojFile>,
     pub recommended_mmproj: Option<String>,
@@ -77,6 +89,12 @@ pub struct HfRepoBundles {
     /// target model that has no built-in NextN layers.
     pub available_mtp: Vec<HfMtpFile>,
     pub recommended_mtp: Option<String>,
+    /// LoRA adapter GGUFs, kept apart from the base quantizations.
+    pub available_loras: Vec<HfLoraFile>,
+    /// The base model the repository names in its card or tags.
+    pub base_model_hint: Option<String>,
+    /// Library base models that look compatible with `base_model_hint`.
+    pub matching_local_bases: Vec<String>,
     pub draft_hint: Option<HfDraftHint>,
 }
 
@@ -92,6 +110,16 @@ pub struct HfModel {
     pub parameters: Option<u64>,
     pub last_modified: Option<String>,
     pub quants: Vec<HfQuant>,
+    /// `base`, `lora` or `mixed`.
+    pub repo_kind: String,
+    /// `cardData.base_model` or a `base_model:*` tag.
+    pub base_model_hint: Option<String>,
+    /// `cardData.license`, or the `license:*` tag.
+    pub license: Option<String>,
+    /// `cardData.language`, or the `language:*` tags.
+    pub languages: Vec<String>,
+    /// `cardData.datasets`.
+    pub datasets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,10 +130,26 @@ pub struct SearchRequest {
     pub gguf_only: bool,
     #[serde(default = "default_limit")]
     pub limit: u32,
+    /// `all`, `base` or `lora`. An unknown value behaves like `all`.
+    #[serde(default = "default_filter_mode")]
+    pub filter_mode: String,
 }
 
 fn default_limit() -> u32 {
     24
+}
+
+fn default_filter_mode() -> String {
+    "all".into()
+}
+
+/// The three marketplace filters. Anything else is treated as `all`.
+fn normalize_filter_mode(value: &str) -> &'static str {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "base" => "base",
+        "lora" | "loras" => "lora",
+        _ => "all",
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,6 +169,12 @@ struct ApiModel {
     last_modified: Option<String>,
     #[serde(default)]
     safetensors: Option<SafetensorsInfo>,
+    /// The model card fields, used only to read `base_model`. Kept as a raw
+    /// JSON value because the Hub returns a string, a list or a list of
+    /// objects for the same field, and a strict type would drop the whole
+    /// search page.
+    #[serde(default, rename = "cardData")]
+    card_data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +270,7 @@ fn note_rate_limit() {
 
 pub async fn search(request: SearchRequest, token: &str) -> AppResult<Vec<HfModel>> {
     let limit = request.limit.clamp(1, 40);
+    let filter_mode = normalize_filter_mode(&request.filter_mode);
     let mut url = format!("{HF_API}?limit={limit}&sort=downloads&direction=-1&full=true");
     let query = request.query.trim();
     if !query.is_empty() {
@@ -230,12 +281,17 @@ pub async fn search(request: SearchRequest, token: &str) -> AppResult<Vec<HfMode
     // The repository filter belongs on the Hub query: without it the default
     // page is dominated by non-model repositories and almost nothing survives
     // the local model-file check. Pre-converted `.jns` repositories are picked
-    // up by the tag pass below and are not tagged `gguf`.
+    // up by the tag pass below and are not tagged `gguf`. The LoRA filter also
+    // carries the `lora` tag so the Hub ranks adapter repositories itself.
     if request.gguf_only {
-        url.push_str("&filter=gguf");
+        if filter_mode == "lora" {
+            url.push_str("&filter=gguf,lora");
+        } else {
+            url.push_str("&filter=gguf");
+        }
     }
     let cache_key = format!(
-        "{query}|{}|{limit}|{:x}",
+        "{query}|{}|{limit}|{filter_mode}|{:x}",
         request.gguf_only,
         token_fingerprint(token)
     );
@@ -266,6 +322,17 @@ pub async fn search(request: SearchRequest, token: &str) -> AppResult<Vec<HfMode
         );
         janas.push_str(&urlencoding::encode(query));
         queries.push(janas);
+    }
+    // Many adapter repositories are not tagged `lora`, so a strict tag query
+    // hides them. A best-effort "<query> lora" pass finds those by name; the
+    // local classification below still decides what each result is.
+    if filter_mode == "lora" && !query.is_empty() {
+        let mut lora = format!(
+            "{HF_API}?limit={}&sort=downloads&direction=-1&full=true&filter=gguf&search=",
+            limit.min(16)
+        );
+        lora.push_str(&urlencoding::encode(&format!("{query} lora")));
+        queries.push(lora);
     }
 
     let mut models: Vec<ApiModel> = Vec::new();
@@ -304,9 +371,18 @@ pub async fn search(request: SearchRequest, token: &str) -> AppResult<Vec<HfMode
         let client = client.clone();
         let token = token.to_string();
         async move {
-            let quants = fetch_quants(&client, &model.id, &token)
+            // One tree read supplies the quants, the repository kind and the
+            // LoRA list. It comes from the shared tree cache.
+            let entries = fetch_tree_from(&client, HF_API, &model.id, &token)
                 .await
                 .unwrap_or_default();
+            let quants = build_quants(entries.clone());
+            let repo_kind = classify_repo_kind(&model.tags, &entries);
+            let base_model_hint =
+                extract_base_model_hint(&model.tags, model.card_data.as_ref());
+            let license = extract_license(&model.tags, model.card_data.as_ref());
+            let languages = extract_languages(&model.tags, model.card_data.as_ref());
+            let datasets = extract_datasets(model.card_data.as_ref());
             let author = model
                 .author
                 .clone()
@@ -329,6 +405,11 @@ pub async fn search(request: SearchRequest, token: &str) -> AppResult<Vec<HfMode
                 parameters: model.safetensors.and_then(|info| info.total),
                 last_modified: model.last_modified,
                 quants,
+                repo_kind,
+                base_model_hint,
+                license,
+                languages,
+                datasets,
             }
         }
     }))
@@ -338,8 +419,16 @@ pub async fn search(request: SearchRequest, token: &str) -> AppResult<Vec<HfMode
     .collect::<Vec<HfModel>>()
     .await;
 
+    // A LoRA-only repository has no base quantization to download. It is
+    // still a valid result under the LoRA and All filters, because its
+    // adapters are listed in the download dialog.
     if only_model_files {
-        enriched.retain(|model| !model.quants.is_empty());
+        enriched.retain(|model| !model.quants.is_empty() || model.repo_kind != "base");
+    }
+    match filter_mode {
+        "lora" => enriched.retain(|model| model.repo_kind != "base"),
+        "base" => enriched.retain(|model| model.repo_kind == "base" || model.repo_kind == "mixed"),
+        _ => {}
     }
     enriched.sort_by(|a, b| b.downloads.cmp(&a.downloads));
     if let Ok(mut guard) = SEARCH_CACHE.get_or_init(Default::default).lock() {
@@ -359,13 +448,378 @@ pub async fn list_quants(repo: String, token: &str) -> AppResult<Vec<HfQuant>> {
         .map_err(|err| AppError::message(format!("Could not list this model's files: {err}")))
 }
 
+/// The readable part of a repository's model card, fetched only when the user
+/// opens the details view. The YAML header stays on the Hub; the prose below
+/// it is enough to judge the model.
+#[derive(Debug, Clone, Serialize)]
+pub struct HfModelCard {
+    pub repo: String,
+    pub readme: String,
+    /// The README was larger than the cap and is cut.
+    pub truncated: bool,
+}
+
+const HF_MAX_CARD_BYTES: usize = 256 * 1024;
+const HF_MAX_CARD_CHARS: usize = 120_000;
+const CARD_TTL: Duration = Duration::from_secs(600);
+static CARD_CACHE: OnceLock<Mutex<HashMap<String, (Instant, HfModelCard)>>> = OnceLock::new();
+
+pub async fn model_card(repo: String, token: &str) -> AppResult<HfModelCard> {
+    validate_repo(&repo)?;
+    let cache_key = format!("{repo}|{:x}", token_fingerprint(token));
+    if let Ok(guard) = CARD_CACHE.get_or_init(Default::default).lock() {
+        if let Some((at, cached)) = guard.get(&cache_key) {
+            if at.elapsed() < CARD_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let client = metadata_client();
+    let card = fetch_model_card(&client, &repo, token).await?;
+    if let Ok(mut guard) = CARD_CACHE.get_or_init(Default::default).lock() {
+        guard.insert(cache_key, (Instant::now(), card.clone()));
+    }
+    Ok(card)
+}
+
+async fn fetch_model_card(
+    client: &reqwest::Client,
+    repo: &str,
+    token: &str,
+) -> AppResult<HfModelCard> {
+    let url = format!("{HF_RESOLVE}/{repo}/raw/main/README.md");
+    let response = authorized(client.get(url), token)
+        .header(reqwest::header::ACCEPT, "text/plain")
+        .send()
+        .await
+        .map_err(|err| AppError::message(format!("Could not reach the model card: {err}")))?;
+    let status = response.status();
+    // A repository without a card is not an error: the facts still help.
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(HfModelCard {
+            repo: repo.to_string(),
+            readme: String::new(),
+            truncated: false,
+        });
+    }
+    if !status.is_success() {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            note_rate_limit();
+        }
+        return Err(AppError::message(access_error(status)));
+    }
+
+    let mut body = Vec::new();
+    let mut truncated = false;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|err| AppError::message(format!("Could not read the model card: {err}")))?;
+        let room = HF_MAX_CARD_BYTES.saturating_sub(body.len());
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            truncated = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    let text = String::from_utf8_lossy(&body);
+    let prose = strip_frontmatter(&text);
+    let prose = prose.trim();
+    let readme = if prose.chars().count() > HF_MAX_CARD_CHARS {
+        truncated = true;
+        truncate_chars(prose, HF_MAX_CARD_CHARS)
+    } else {
+        prose.to_string()
+    };
+    Ok(HfModelCard {
+        repo: repo.to_string(),
+        readme,
+        truncated,
+    })
+}
+
+/// Drop the YAML metadata block that starts a Hugging Face README. A card
+/// without a closing marker is left whole.
+fn strip_frontmatter(text: &str) -> &str {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return text;
+    };
+    if first.trim_end_matches(&['\r', '\n'][..]) != "---" {
+        return text;
+    }
+    let mut offset = first.len();
+    let mut looks_like_yaml = false;
+    for line in lines {
+        offset += line.len();
+        let marker = line.trim_end_matches(&['\r', '\n'][..]);
+        if marker == "---" || marker == "..." {
+            // Two horizontal rules in a plain README are not frontmatter.
+            return if looks_like_yaml { &text[offset..] } else { text };
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && trimmed.contains(':') {
+            looks_like_yaml = true;
+        }
+    }
+    text
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((index, _)) => text[..index].trim_end().to_string(),
+        None => text.to_string(),
+    }
+}
+
+/// A model card points at screenshots and badges with `https:` addresses,
+/// which the app's `img-src` refuses. The backend fetches the bytes instead:
+/// the webview policy stays closed, the token never reaches a page, and a
+/// gated repository's own images still resolve. The reply is a data URL,
+/// which `img-src` already allows.
+const HF_MAX_CARD_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// A cached picture larger than this is not kept; the cache stays small.
+const HF_CARD_IMAGE_CACHE_MAX_CHARS: usize = 2 * 1024 * 1024;
+const CARD_IMAGE_TTL: Duration = Duration::from_secs(600);
+static CARD_IMAGE_CACHE: OnceLock<Mutex<HashMap<String, (Instant, String)>>> = OnceLock::new();
+
+pub async fn model_card_image(repo: String, url: String, token: &str) -> AppResult<String> {
+    validate_repo(&repo)?;
+    let target = card_image_url(&url)?;
+    let cache_key = format!("{target}|{:x}", token_fingerprint(token));
+    if let Ok(guard) = CARD_IMAGE_CACHE.get_or_init(Default::default).lock() {
+        if let Some((at, cached)) = guard.get(&cache_key) {
+            if at.elapsed() < CARD_IMAGE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    ensure_public_image_host(&target).await?;
+
+    let client = metadata_client();
+    let mut request = client
+        .get(target.clone())
+        .header(reqwest::header::ACCEPT, "image/*");
+    // The Hub token belongs to the Hub. Any other image host must not see it.
+    if is_hub_host(target.host_str().unwrap_or_default()) {
+        request = authorized(request, token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|err| AppError::message(format!("Could not reach this image: {err}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            note_rate_limit();
+        }
+        return Err(AppError::message(image_access_error(status)));
+    }
+    if response.content_length().unwrap_or(0) > HF_MAX_CARD_IMAGE_BYTES {
+        return Err(image_too_large());
+    }
+    let header_mime = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|err| AppError::message(format!("Could not read this image: {err}")))?;
+        if body.len() as u64 + chunk.len() as u64 > HF_MAX_CARD_IMAGE_BYTES {
+            return Err(image_too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    let mime = card_image_mime(header_mime.as_deref(), &body)
+        .ok_or_else(|| AppError::message("That address did not return an image."))?;
+    let data_url = format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&body)
+    );
+    if data_url.len() <= HF_CARD_IMAGE_CACHE_MAX_CHARS {
+        if let Ok(mut guard) = CARD_IMAGE_CACHE.get_or_init(Default::default).lock() {
+            if guard.len() >= 12 {
+                guard.clear();
+            }
+            guard.insert(cache_key, (Instant::now(), data_url.clone()));
+        }
+    }
+    Ok(data_url)
+}
+
+fn image_access_error(status: reqwest::StatusCode) -> String {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        "Hugging Face rate limit reached (HTTP 429). Wait a minute before you retry.".into()
+    } else if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        "This image needs access that the saved token does not have.".into()
+    } else {
+        format!("The image server returned HTTP {status}.")
+    }
+}
+
+fn image_too_large() -> AppError {
+    AppError::message(format!(
+        "That image is larger than {} MiB.",
+        HF_MAX_CARD_IMAGE_BYTES / (1024 * 1024)
+    ))
+}
+
+fn card_image_url(raw: &str) -> AppResult<reqwest::Url> {
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|_| AppError::message("That image address is not valid."))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().map_or(true, str::is_empty) {
+        return Err(AppError::message("Only http and https images can load."));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::message("That image address is not valid."));
+    }
+    Ok(url)
+}
+
+/// A model card is untrusted text. Refuse image hosts that point into this
+/// machine or the local network, so a card cannot make the app probe them.
+async fn ensure_public_image_host(url: &reqwest::Url) -> AppResult<()> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| AppError::message("That image address has no host."))?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return if is_public_ip(ip) {
+            Ok(())
+        } else {
+            Err(image_host_blocked())
+        };
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let mut resolved = false;
+    for address in tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| AppError::message("Could not find this image's server."))?
+    {
+        resolved = true;
+        if !is_public_ip(address.ip()) {
+            return Err(image_host_blocked());
+        }
+    }
+    if !resolved {
+        return Err(AppError::message("Could not find this image's server."));
+    }
+    Ok(())
+}
+
+fn image_host_blocked() -> AppError {
+    AppError::message("That image is on a local or private address, so it was not loaded.")
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let octets = ip.octets();
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_multicast()
+                || octets[0] == 0
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 198 && matches!(octets[1], 18 | 19))
+                || octets[0] >= 240)
+        }
+        std::net::IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let segments = ip.segments();
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+fn is_hub_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "huggingface.co"
+        || host.ends_with(".huggingface.co")
+        || host == "hf.co"
+        || host.ends_with(".hf.co")
+}
+
+/// Prefer the bytes over the header: a CDN may label a picture as a binary
+/// stream, and a card may point at an HTML error page that claims an image.
+fn card_image_mime(header: Option<&str>, body: &[u8]) -> Option<String> {
+    if let Some(sniffed) = sniff_image_mime(body) {
+        return Some(sniffed.to_string());
+    }
+    let header = header?
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    header.starts_with("image/").then_some(header)
+}
+
+fn sniff_image_mime(body: &[u8]) -> Option<&'static str> {
+    if body.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if body.starts_with(b"\xff\xd8\xff") {
+        return Some("image/jpeg");
+    }
+    if body.starts_with(b"GIF87a") || body.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if body.len() >= 12 && &body[..4] == b"RIFF" && &body[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if body.len() >= 12 && &body[4..8] == b"ftyp" {
+        return match &body[8..12] {
+            b"avif" | b"avis" => Some("image/avif"),
+            _ => None,
+        };
+    }
+    None
+}
+
 pub async fn inspect_repo_bundles(repo: String, token: &str) -> AppResult<HfRepoBundles> {
     validate_repo(&repo)?;
     let client = metadata_client();
     let entries = fetch_tree_from(&client, HF_API, &repo, token)
         .await
         .map_err(|err| AppError::message(format!("Could not inspect this repository: {err}")))?;
+    // The tags and the model card say whether this repository holds adapters,
+    // and which base they were trained for. The metadata read is best-effort:
+    // the file tree alone still classifies the repository.
+    let api_model = fetch_api_model(&client, &repo, token).await.ok();
+    let tags = api_model
+        .as_ref()
+        .map(|model| model.tags.clone())
+        .unwrap_or_default();
+    let base_model_hint = extract_base_model_hint(
+        &tags,
+        api_model.as_ref().and_then(|model| model.card_data.as_ref()),
+    );
+    let repo_kind = classify_repo_kind(&tags, &entries);
     let quants = build_quants(entries.clone());
+    let available_loras = build_lora_files(&entries);
     let mut available_mmproj = build_mmproj_files(&entries);
     // One recommendation only: the first file after the preference sort.
     let recommended_mmproj = available_mmproj
@@ -379,17 +833,124 @@ pub async fn inspect_repo_bundles(repo: String, token: &str) -> AppResult<HfRepo
     if let Some(first) = available_mtp.first_mut() {
         first.recommended = true;
     }
-    let draft_hint = detect_draft_hint(&client, &repo, token).await;
+    // A pure LoRA repository needs no draft hint: nothing here runs alone.
+    let draft_hint = if repo_kind == "lora" {
+        None
+    } else {
+        detect_draft_hint(&client, &repo, token).await
+    };
 
     Ok(HfRepoBundles {
         repo,
+        repo_kind,
         quants,
         available_mmproj,
         recommended_mmproj,
         available_mtp,
         recommended_mtp,
+        available_loras,
+        base_model_hint,
+        matching_local_bases: Vec::new(),
         draft_hint,
     })
+}
+
+/// The Hub's model record for one repository. Used only for `tags` and
+/// `cardData`; the token never appears in an error message.
+async fn fetch_api_model(
+    client: &reqwest::Client,
+    repo: &str,
+    token: &str,
+) -> Result<ApiModel, String> {
+    let url = format!("{HF_API}/{repo}");
+    let response = authorized(client.get(url), token)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|err| format!("Hugging Face request failed: {err}"))?;
+    if !response.status().is_success() {
+        return Err(access_error(response.status()));
+    }
+    response
+        .json()
+        .await
+        .map_err(|err| format!("Unexpected Hugging Face response: {err}"))
+}
+
+/// Tokens used to compare a base-model hint with a local file name. Length-1
+/// tokens (`3` from `3.1`) are dropped because they match unrelated sizes.
+fn descriptor_tokens(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|token| token.len() >= 2)
+        .filter(|token| {
+            !matches!(
+                *token,
+                "gguf" | "lora" | "adapter" | "safetensors" | "peft" | "model" | "the"
+            )
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_size_token(token: &str) -> bool {
+    let digits = token.trim_end_matches(['b', 'm']);
+    !digits.is_empty()
+        && digits
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+        && (token.ends_with('b') || token.ends_with('m'))
+}
+
+/// Local base models that plausibly match the repository's `base_model` hint
+/// (or, when no hint exists, its own name). Only a runnable GGUF counts, and
+/// two shared name tokens are required so one family alone is not a match.
+/// A size mismatch (`8b` against `3b`) always rejects the pair.
+pub fn matching_local_bases(
+    hint: Option<&str>,
+    repo: &str,
+    library: &[crate::system::LibraryModel],
+) -> Vec<String> {
+    let descriptor = hint
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| repo.to_string());
+    let target = descriptor_tokens(&descriptor);
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let target_sizes: Vec<&String> = target.iter().filter(|token| is_size_token(token)).collect();
+    let mut matches: Vec<(usize, String)> = library
+        .iter()
+        .filter(|model| !model.lora && model.format.eq_ignore_ascii_case("GGUF"))
+        .filter_map(|model| {
+            let haystack = format!("{} {}", model.name, model.architecture);
+            let tokens = descriptor_tokens(&haystack);
+            let shared = target.iter().filter(|token| tokens.contains(token)).count();
+            let sizes: Vec<&String> = tokens
+                .iter()
+                .filter(|token| is_size_token(token))
+                .collect();
+            if !target_sizes.is_empty()
+                && !sizes.is_empty()
+                && !sizes.iter().any(|size| target_sizes.contains(size))
+            {
+                return None;
+            }
+            let architecture = model.architecture.trim().to_ascii_lowercase();
+            let architecture_ok = architecture.is_empty()
+                || architecture == "unknown"
+                || target.iter().any(|token| *token == architecture);
+            (shared >= 2 && architecture_ok).then(|| (shared, model.name.clone()))
+        })
+        .collect();
+    matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    matches
+        .into_iter()
+        .map(|(_, name)| name)
+        .take(5)
+        .collect()
 }
 
 /// Detached MTP heads: `mtp-*.gguf` beside a target, or the separate
@@ -676,6 +1237,260 @@ async fn fetch_checksums_from(
         .collect())
 }
 
+/// A GGUF file that holds LoRA weights, not a runnable model. Projectors and
+/// MTP heads are excluded first so a `mmproj-lora.gguf` test file cannot look
+/// like an adapter.
+fn is_lora_file_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return false;
+    }
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    if name.starts_with("mmproj")
+        || name.starts_with("mtp-")
+        || name.contains("-mtp-")
+        || name.contains("_mtp_")
+    {
+        return false;
+    }
+    name.contains("lora") || name.contains("adapter")
+}
+
+/// A standard base-model quantization: a `.gguf` with a known quant token,
+/// excluding adapters, projectors and MTP heads.
+fn is_base_quant_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") || is_lora_file_name(path) {
+        return false;
+    }
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    if name.starts_with("mmproj")
+        || name.starts_with("mtp-")
+        || name.contains("-mtp-")
+        || name.contains("_mtp_")
+    {
+        return false;
+    }
+    detect_quant(&lower).is_some()
+}
+
+/// Classify one repository from its tags and file tree.
+///
+/// A `lora`/`peft` tag marks the repository as an adapter even when its file
+/// names are neutral. When base quantizations and adapters live side by side
+/// the repository is `mixed`, because it can be downloaded either way.
+fn classify_repo_kind(tags: &[String], entries: &[TreeEntry]) -> String {
+    let tagged_lora = tags.iter().any(|tag| {
+        let tag = tag.trim().to_ascii_lowercase();
+        tag == "lora" || tag == "peft"
+    });
+    let files: Vec<&str> = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .kind
+                .as_deref()
+                .map(|kind| kind == "file")
+                .unwrap_or(true)
+        })
+        .map(|entry| entry.path.as_str())
+        .collect();
+    let has_lora = files.iter().any(|path| is_lora_file_name(path));
+    let has_base = files.iter().any(|path| is_base_quant_file(path));
+    if (tagged_lora || has_lora) && has_base {
+        "mixed".into()
+    } else if tagged_lora || has_lora {
+        "lora".into()
+    } else {
+        "base".into()
+    }
+}
+
+/// Strip the variant prefixes the Hub adds to a `base_model` value, such as
+/// `adapter:org/model` or `quantized:org/model`.
+fn clean_base_hint(value: &str) -> Option<String> {
+    let mut value = value.trim();
+    for prefix in ["adapter:", "quantized:"] {
+        if value.len() > prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            value = value[prefix.len()..].trim();
+        }
+    }
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// Read `cardData.base_model`. The Hub returns a string, a list of strings or
+/// a list of objects with an `id`, so every shape is accepted.
+fn base_model_from_card(card: Option<&serde_json::Value>) -> Option<String> {
+    let value = card?.get("base_model")?;
+    fn pick(value: &serde_json::Value) -> Option<String> {
+        if let Some(text) = value.as_str() {
+            return clean_base_hint(text);
+        }
+        if let Some(list) = value.as_array() {
+            return list
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::to_string)
+                        .or_else(|| {
+                            item.get("id")
+                                .and_then(|id| id.as_str())
+                                .map(str::to_string)
+                        })
+                })
+                .find_map(|text| clean_base_hint(&text));
+        }
+        None
+    }
+    pick(value)
+}
+
+/// The base model a repository states, from its card or its `base_model:*`
+/// tags. This only informs the user; it never binds a file.
+fn extract_base_model_hint(
+    tags: &[String],
+    card: Option<&serde_json::Value>,
+) -> Option<String> {
+    if let Some(hint) = base_model_from_card(card) {
+        return Some(hint);
+    }
+    let prefix = "base_model:";
+    tags.iter().find_map(|tag| {
+        if tag.len() > prefix.len() && tag[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            clean_base_hint(&tag[prefix.len()..])
+        } else {
+            None
+        }
+    })
+}
+
+/// Read a `cardData` field that the Hub may send as a string, a list of
+/// strings, or a list of objects. Order is kept and duplicates are dropped.
+fn card_text_list(card: Option<&serde_json::Value>, key: &str) -> Vec<String> {
+    fn push(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) => {
+                let text = text.trim();
+                if !text.is_empty() {
+                    out.push(text.to_string());
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    push(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for field in ["name", "id", "value"] {
+                    if let Some(text) = map.get(field).and_then(|value| value.as_str()) {
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            out.push(text.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(value) = card.and_then(|card| card.get(key)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    push(value, &mut out);
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|text| seen.insert(text.to_ascii_lowercase()));
+    out
+}
+
+/// Tag values such as `license:mit` or `language:en`.
+fn tag_values(tags: &[String], prefix: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    tags.iter()
+        .filter_map(|tag| tag.strip_prefix(prefix))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .filter(|value| seen.insert(value.to_ascii_lowercase()))
+        .collect()
+}
+
+fn extract_license(tags: &[String], card: Option<&serde_json::Value>) -> Option<String> {
+    card_text_list(card, "license")
+        .into_iter()
+        .next()
+        .or_else(|| tag_values(tags, "license:").into_iter().next())
+}
+
+fn extract_languages(tags: &[String], card: Option<&serde_json::Value>) -> Vec<String> {
+    let from_card = card_text_list(card, "language");
+    if from_card.is_empty() {
+        tag_values(tags, "language:")
+    } else {
+        from_card
+    }
+}
+
+fn extract_datasets(card: Option<&serde_json::Value>) -> Vec<String> {
+    card_text_list(card, "datasets")
+}
+
+/// LoRA adapter builds in one repository, best quality first.
+fn build_lora_files(entries: &[TreeEntry]) -> Vec<HfLoraFile> {
+    let mut loras: Vec<HfLoraFile> = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .kind
+                .as_deref()
+                .map(|kind| kind == "file")
+                .unwrap_or(true)
+        })
+        .filter(|entry| is_lora_file_name(&entry.path))
+        .map(|entry| {
+            let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+            HfLoraFile {
+                path: entry.path.clone(),
+                size: entry
+                    .lfs
+                    .as_ref()
+                    .and_then(|lfs| lfs.size)
+                    .or(entry.size)
+                    .unwrap_or(0),
+                quant: detect_quant(name).unwrap_or_else(|| "GGUF".into()),
+                recommended: false,
+            }
+        })
+        .collect();
+    loras.sort_by(|a, b| {
+        lora_rank(&a.quant)
+            .cmp(&lora_rank(&b.quant))
+            .then(a.size.cmp(&b.size))
+            .then(a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    if let Some(first) = loras.first_mut() {
+        first.recommended = true;
+    }
+    loras
+}
+
+/// f16 keeps the adapter at its trained precision; bf16 is equivalent on
+/// bf16-trained weights; q8_0 is the smaller, slightly lossy fallback.
+fn lora_rank(quant: &str) -> usize {
+    match quant.to_ascii_uppercase().as_str() {
+        "F16" => 0,
+        "BF16" => 1,
+        "F32" => 2,
+        "Q8_0" => 3,
+        _ => 9,
+    }
+}
+
 fn build_quants(entries: Vec<TreeEntry>) -> Vec<HfQuant> {
     let mut groups: BTreeMap<String, HfQuant> = BTreeMap::new();
 
@@ -703,6 +1518,9 @@ fn build_quants(entries: Vec<TreeEntry>) -> Vec<HfQuant> {
             || file_name.contains("_mtp_")
             || lower.contains("imatrix")
             || lower.contains("vision")
+            // A LoRA adapter is not a base build: the dialog offers it in its
+            // own checklist so the two cannot be confused.
+            || is_lora_file_name(&entry.path)
         {
             continue;
         }
@@ -824,6 +1642,9 @@ pub struct DownloadProgress {
     pub status: String,
     pub message: String,
     pub saved_path: Option<String>,
+    /// A local base model that can use a LoRA adapter from this download.
+    /// `None` when the job downloaded no adapter, or no base matches it yet.
+    pub matching_base: Option<String>,
 }
 
 #[derive(Default)]
@@ -992,6 +1813,7 @@ async fn run_download(
             status: "preparing".into(),
             message: format!("Preparing {files_total} file(s)…"),
             saved_path: Some(root.to_string_lossy().to_string()),
+            matching_base: None,
         },
     );
 
@@ -1146,6 +1968,7 @@ async fn run_download(
                         status: "paused".into(),
                         message: format!("Paused at {} - resume any time", file.path),
                         saved_path: Some(root.to_string_lossy().to_string()),
+                        matching_base: None,
                     },
                 );
                 while pause.load(Ordering::Relaxed) {
@@ -1186,6 +2009,7 @@ async fn run_download(
                         status: "downloading".into(),
                         message: format!("Resumed {}", file.path),
                         saved_path: Some(root.to_string_lossy().to_string()),
+                        matching_base: None,
                     },
                 );
             }
@@ -1242,6 +2066,7 @@ async fn run_download(
                         status: "downloading".into(),
                         message: format!("Downloading {}", file.path),
                         saved_path: Some(root.to_string_lossy().to_string()),
+                        matching_base: None,
                     },
                 );
             }
@@ -1317,9 +2142,41 @@ async fn run_download(
                 status: "downloading".into(),
                 message: format!("Saved {}", file.path),
                 saved_path: Some(root.to_string_lossy().to_string()),
+                matching_base: None,
             },
         );
     }
+
+    // Inspect every saved GGUF once so its real architecture is cached for the
+    // Library, the Pair drawer and the LoRA compatibility check. Then look for
+    // a local base that can use a downloaded adapter, so the tray can offer a
+    // one-click Pair action.
+    for file in &files {
+        if !file.path.to_ascii_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        if let Ok(relative) = safe_relative(&file.path) {
+            let _ = crate::companions::inspect_gguf_metadata(
+                &root.join(relative).to_string_lossy(),
+            );
+        }
+    }
+    let matching_base = app
+        .try_state::<Arc<SettingsStore>>()
+        .and_then(|store| {
+            let models_dir = store.get().models_dir;
+            files
+                .iter()
+                .filter(|file| is_lora_file_name(&file.path))
+                .filter_map(|file| safe_relative(&file.path).ok())
+                .map(|relative| root.join(relative))
+                .find_map(|path| {
+                    crate::companions::find_compatible_local_base(
+                        &path.to_string_lossy(),
+                        &models_dir,
+                    )
+                })
+        });
 
     // The conversion belongs to the job, not the view that started it: the
     // dialog can close and the user can switch tabs while this runs.
@@ -1350,6 +2207,7 @@ async fn run_download(
             status: "complete".into(),
             message,
             saved_path: Some(root.to_string_lossy().to_string()),
+            matching_base,
         },
     );
 
@@ -1446,6 +2304,7 @@ fn cancelled_payload(
         status: "cancelled".into(),
         message: "Download cancelled.".into(),
         saved_path: Some(root.to_string_lossy().to_string()),
+        matching_base: None,
     }
 }
 
@@ -1475,6 +2334,7 @@ fn emit_error(
             status: "error".into(),
             message,
             saved_path: None,
+            matching_base: None,
         },
     );
 }
@@ -1678,6 +2538,60 @@ mod tests {
         assert!(validate_repo("Qwen/Qwen3-4B-GGUF").is_ok());
         assert!(validate_repo("not-a-repo").is_err());
         assert!(validate_repo("../evil").is_err());
+    }
+
+    #[test]
+    fn card_image_urls_accept_web_addresses_only() {
+        assert!(card_image_url("https://huggingface.co/a/b/resolve/main/x.png").is_ok());
+        assert!(card_image_url("http://example.com/x.png").is_ok());
+        assert!(card_image_url("file:///etc/passwd").is_err());
+        assert!(card_image_url("javascript:alert(1)").is_err());
+        assert!(card_image_url("data:image/png;base64,AAAA").is_err());
+        assert!(card_image_url("https://user:pass@example.com/x.png").is_err());
+        assert!(card_image_url("not a url").is_err());
+    }
+
+    #[test]
+    fn private_image_hosts_are_refused() {
+        assert!(!is_public_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_public_ip("10.1.2.3".parse().unwrap()));
+        assert!(!is_public_ip("192.168.0.2".parse().unwrap()));
+        assert!(!is_public_ip("169.254.1.1".parse().unwrap()));
+        assert!(!is_public_ip("100.64.0.1".parse().unwrap()));
+        assert!(!is_public_ip("::1".parse().unwrap()));
+        assert!(!is_public_ip("fd00::1".parse().unwrap()));
+        assert!(!is_public_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_public_ip("1.1.1.1".parse().unwrap()));
+        assert!(is_public_ip("2606:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn only_hub_hosts_receive_the_token() {
+        assert!(is_hub_host("huggingface.co"));
+        assert!(is_hub_host("HuggingFace.co."));
+        assert!(is_hub_host("cdn-lfs.hf.co"));
+        assert!(!is_hub_host("hf.co.evil.example"));
+        assert!(!is_hub_host("not-huggingface.co"));
+        assert!(!is_hub_host("img.shields.io"));
+    }
+
+    #[test]
+    fn card_image_mime_prefers_the_bytes() {
+        assert_eq!(
+            card_image_mime(Some("application/octet-stream"), b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png".into())
+        );
+        assert_eq!(
+            card_image_mime(Some("text/html"), b"GIF89a...."),
+            Some("image/gif".into())
+        );
+        assert_eq!(
+            card_image_mime(Some("image/webp"), b"RIFF\0\0\0\0WEBPVP8 "),
+            Some("image/webp".into())
+        );
+        assert_eq!(card_image_mime(Some("image/svg+xml"), b"<svg/>"), Some("image/svg+xml".into()));
+        assert_eq!(card_image_mime(Some("text/html"), b"<html>"), None);
+        assert_eq!(card_image_mime(None, b"<html>"), None);
     }
 
     #[test]
@@ -1890,5 +2804,206 @@ mod tests {
             size: 1,
         }];
         assert!(compile_target(Path::new("/models"), &escape).is_none());
+    }
+
+    fn library_model(name: &str, architecture: &str, lora: bool) -> crate::system::LibraryModel {
+        crate::system::LibraryModel {
+            name: name.into(),
+            path: format!("/models/{name}.gguf"),
+            format: "GGUF".into(),
+            size_bytes: 100 * 1024 * 1024,
+            quant: "Q4_K_M".into(),
+            architecture: architecture.into(),
+            parameters: "8B".into(),
+            publisher: "local".into(),
+            repo: None,
+            downloaded_at: None,
+            thinking: false,
+            tools: false,
+            capabilities_source: "test".into(),
+            duplicate: false,
+            same_repo_count: 1,
+            fit: crate::fit::estimate_model_fit(
+                100 * 1024 * 1024,
+                Some(32),
+                4_096,
+                &crate::fit::HardwareProfile::default(),
+            ),
+            lora,
+        }
+    }
+
+    #[test]
+    fn classifies_repositories_from_tags_and_file_trees() {
+        let mixed = vec![
+            entry("model-Q4_K_M.gguf", 100),
+            entry("mmproj-f16.gguf", 10),
+            entry("adapter-lora-f16.gguf", 5),
+        ];
+        let tags = vec![
+            "gguf".to_string(),
+            "lora".to_string(),
+            "base_model:meta-llama/Llama-3.1-8B-Instruct".to_string(),
+        ];
+        assert_eq!(classify_repo_kind(&tags, &mixed), "mixed");
+
+        let base_only = vec![
+            entry("model-Q4_K_M.gguf", 100),
+            entry("mmproj-f16.gguf", 10),
+        ];
+        assert_eq!(classify_repo_kind(&["gguf".to_string()], &base_only), "base");
+        assert_eq!(
+            classify_repo_kind(&["gguf".to_string(), "peft".to_string()], &base_only),
+            "mixed"
+        );
+
+        let lora_only = vec![entry("style-lora-f16.gguf", 5)];
+        assert_eq!(classify_repo_kind(&["gguf".to_string()], &lora_only), "lora");
+        // A neutral file name still counts when the tag says adapter.
+        assert_eq!(
+            classify_repo_kind(
+                &["gguf".to_string(), "lora".to_string()],
+                &[entry("style.weights.gguf", 5)]
+            ),
+            "lora"
+        );
+        // Projectors and MTP heads are never adapters or base quants.
+        assert!(!is_lora_file_name("mmproj-lora.gguf"));
+        assert!(!is_lora_file_name("mtp-lora.gguf"));
+        assert!(is_lora_file_name("Qwen2.5-7B-lora-Q8_0.gguf"));
+    }
+
+    #[test]
+    fn reads_a_base_model_hint_from_the_card_or_tags() {
+        let card = serde_json::json!({"base_model": "meta-llama/Llama-3.1-8B-Instruct"});
+        assert_eq!(
+            extract_base_model_hint(&[], Some(&card)).as_deref(),
+            Some("meta-llama/Llama-3.1-8B-Instruct")
+        );
+
+        let list = serde_json::json!({"base_model": ["org/Model-A", "org/Model-B"]});
+        assert_eq!(
+            extract_base_model_hint(&[], Some(&list)).as_deref(),
+            Some("org/Model-A")
+        );
+
+        let objects = serde_json::json!({"base_model": [{"id": "org/Model-C"}]});
+        assert_eq!(
+            extract_base_model_hint(&[], Some(&objects)).as_deref(),
+            Some("org/Model-C")
+        );
+
+        let tags = vec![
+            "gguf".to_string(),
+            "lora".to_string(),
+            "base_model:adapter:qwen/Qwen2.5-7B-Instruct".to_string(),
+        ];
+        assert_eq!(
+            extract_base_model_hint(&tags, None).as_deref(),
+            Some("qwen/Qwen2.5-7B-Instruct")
+        );
+
+        assert_eq!(extract_base_model_hint(&["gguf".to_string()], None), None);
+    }
+
+    #[test]
+    fn lists_lora_adapters_apart_from_base_quants() {
+        let entries = vec![
+            entry("model-Q4_K_M.gguf", 100),
+            entry("mmproj-f16.gguf", 10),
+            entry("adapter-lora-q8_0.gguf", 3),
+            entry("adapter-lora-f16.gguf", 5),
+        ];
+        let quants = build_quants(entries.clone());
+        assert!(
+            quants
+                .iter()
+                .all(|quant| quant.files.iter().all(|file| !file.path.contains("lora"))),
+            "adapters must stay out of the base quantization list"
+        );
+        assert_eq!(quants.len(), 1);
+        assert_eq!(quants[0].quant, "Q4_K_M");
+
+        let loras = build_lora_files(&entries);
+        assert_eq!(loras.len(), 2);
+        assert_eq!(loras[0].path, "adapter-lora-f16.gguf");
+        assert!(loras[0].recommended);
+        assert_eq!(loras[1].quant, "Q8_0");
+    }
+
+    #[test]
+    fn matching_local_bases_respects_family_and_size() {
+        let library = vec![
+            library_model("Llama-3.1-8B-Instruct-Q4_K_M", "Llama", false),
+            library_model("Llama-3.2-3B-Instruct-Q4_K_M", "Llama", false),
+            library_model("Qwen2.5-7B-Instruct-Q4_K_M", "Qwen2", false),
+            library_model("style-lora-f16", "Llama", true),
+        ];
+        assert_eq!(
+            matching_local_bases(
+                Some("meta-llama/Llama-3.1-8B-Instruct"),
+                "someone/Llama-3.1-8B-Instruct-lora",
+                &library,
+            ),
+            vec!["Llama-3.1-8B-Instruct-Q4_K_M".to_string()]
+        );
+        // Without a hint, the repository name is the descriptor.
+        assert_eq!(
+            matching_local_bases(None, "someone/Qwen2.5-7B-Instruct-lora", &library),
+            vec!["Qwen2.5-7B-Instruct-Q4_K_M".to_string()]
+        );
+
+        // A pre-converted .jns model cannot load a GGUF adapter.
+        let mut janas = library_model("Llama-3.1-8B-Instruct", "Llama", false);
+        janas.format = "JNS".into();
+        assert!(matching_local_bases(
+            Some("meta-llama/Llama-3.1-8B-Instruct"),
+            "someone/lora",
+            &[janas]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn reads_license_languages_and_datasets_from_every_card_shape() {
+        let card = serde_json::json!({
+            "license": "apache-2.0",
+            "language": ["en", "fr", "en"],
+            "datasets": [{"name": "squad"}, "wikitext"]
+        });
+        assert_eq!(
+            extract_license(&[], Some(&card)).as_deref(),
+            Some("apache-2.0")
+        );
+        assert_eq!(extract_languages(&[], Some(&card)), vec!["en", "fr"]);
+        assert_eq!(extract_datasets(Some(&card)), vec!["squad", "wikitext"]);
+
+        // Older cards carry the same facts as tags.
+        let tags = vec!["license:mit".to_string(), "language:de".to_string()];
+        assert_eq!(extract_license(&tags, None).as_deref(), Some("mit"));
+        assert_eq!(extract_languages(&tags, None), vec!["de"]);
+        assert!(extract_datasets(None).is_empty());
+    }
+
+    #[test]
+    fn strips_yaml_frontmatter_from_model_cards() {
+        let card = "---\nlicense: mit\nbase_model: org/base\n---\n# Title\n\nBody.\n";
+        assert_eq!(strip_frontmatter(card), "# Title\n\nBody.\n");
+        let crlf = "---\r\nlicense: mit\r\n---\r\nBody\r\n";
+        assert_eq!(strip_frontmatter(crlf), "Body\r\n");
+        assert_eq!(strip_frontmatter("# Plain\n"), "# Plain\n");
+        assert_eq!(strip_frontmatter("---\nunterminated\n"), "---\nunterminated\n");
+        // Horizontal rules are not YAML and stay in the body.
+        assert_eq!(
+            strip_frontmatter("---\n\n---\nBody\n"),
+            "---\n\n---\nBody\n"
+        );
+    }
+
+    #[test]
+    fn truncates_long_cards_on_a_character_boundary() {
+        let text = "é".repeat(10);
+        assert_eq!(truncate_chars(&text, 3), "ééé");
+        assert_eq!(truncate_chars(&text, 10), text);
     }
 }

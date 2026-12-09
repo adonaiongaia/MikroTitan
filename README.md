@@ -27,6 +27,8 @@ MikroTitan is a local AI studio with **agent mode**, **live artifacts**, a side-
 - **Per-chat context** — drafts, project bundles, workspace roots, system prompts and MCP tool scopes follow the chat instead of the window.
 - **Persona library** — save a prompt as a reusable persona; chats without their own prompt inherit a separate saved default.
 - **Smart model companions** — GGUF header inspection pairs vision projectors and vocabulary-matched speculative draft models, saves them as one-click bundles, and refuses unsafe combinations before llama.cpp starts.
+- **LoRA adapters** — pair a local GGUF adapter with a compatible base model, set each scale from 0.00 to 2.00 and save it in a one-click bundle. When the running llama.cpp build exposes `/lora-adapters`, a **Live** slider changes the scale without a restart; an older build or a new adapter falls back to **Apply & Restart**.
+- **Model cards before download** — a **Details** button on every Hugging Face result opens the repository's README with the description, licence, languages, base model, datasets, tags, downloads and best build. The card is fetched only when you open it, and raw HTML is not rendered.
 - **Gated models** — an optional Hugging Face access token unlocks gated and private repositories without affecting public downloads.
 - **Crash-safe history** — one JSON file per chat, schema v2, atomic writes, automatic previous-version backups, image assets on disk, and export/import/restore.
 - **In-app updates** — checks published GitHub releases at startup and in **Settings → Updates**, downloads the unsigned AppImage with progress, verifies it is a non-empty ELF, installs the versioned file beside the running one, and keeps the previous copy as a managed hidden `.bak`. AppImage runs restart into the new build; source runs open the release page instead. **Settings → Recovery and shortcuts** can revert to the previous build, clean old backups, and repair or create desktop launchers.
@@ -65,9 +67,9 @@ All six images were captured from the 0.2.7 debug build on Linux x86-64 with pla
 
 ## Quickstart (AppImage)
 
-1. **Launch it.** `chmod +x "MikroTitan_0.2.9_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
+1. **Launch it.** `chmod +x "MikroTitan_0.3.0_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
 2. **Let first-run setup finish.** The window opens immediately while the backend detects the CPU/GPU and downloads `llama-server` plus the current Janas release's `janas-server`, `janas-chat`, `gguf2jns` and `janas-mcp` into its managed `bin` folder. Progress, installed versions and warnings are in **Settings → Automatic engine setup**; **Retry setup** runs it again. **Settings → GPU doctor** checks the resulting GPU path and tells you which piece to repair. The first run needs network access for both engines; later launches reuse the managed tools.
-3. **Get a model.** Open **Models**, search Hugging Face, pick a quantization and download it. The file lands in your models folder and appears in **Library**. If it is already in LM Studio or Ollama, use **Library → Import models** instead; the dialog links it into the same folder and leaves the original in place.
+3. **Get a model.** Open **Models**, search Hugging Face, and press **Details** to read the model card, licence and languages before you choose. Pick a quantization and download it. The file lands in your models folder and appears in **Library**. If it is already in LM Studio or Ollama, use **Library → Import models** instead; the dialog links it into the same folder and leaves the original in place.
 4. **Load it.** Press **Use** in **Library**, or pick the file in the model selector at the top of the chat. A `.gguf` loads with llama.cpp; a `.jns` loads with Janas. To run a GGUF on Janas, compile it first in the **Compiler**. The Janas / llama.cpp switch and runtime flags live in **Engine Settings** on the right.
 5. **Wait for Ready, then chat.** The bottom-left status card and the header pill show **Ready** once the engine is up. **Agent** enables agent mode, and **Tools** opens the per-chat MCP scope. A reply that contains HTML, SVG, Mermaid, Markdown, JSON or CSV opens in the **Artifacts** pane (the header button) with Preview, Code and Diff tabs and Save or Download actions.
 6. **Optional: set up voice input.** In **Settings → Voice**, install the managed `whisper-cli`, download a speech model, and turn on **Enable voice input in the composer** (the voice toggles save the moment you click them). The mic button then records the system-default input; `Ctrl + Space` toggles dictation from the chat view.
@@ -129,15 +131,15 @@ Before launch, the backend asynchronously runs `{binary} --version` and `{binary
 
 ##### Vulkan KV-cache guard
 
-llama.cpp's Vulkan backend cannot schedule the KV cache of a sliding-window or recurrent-hybrid model while that cache lives in a GPU buffer. Qwen3.8 (`qwen35`) is one example: it declares recurrent layers and a full-attention interval instead of a sliding-window size. Builds after b12236 abort inside the scheduler before the server binds its port:
+llama.cpp's Vulkan backend cannot schedule the KV cache of a sliding-window or hybrid model while that cache lives in a GPU buffer. Qwen3.8 (`qwen35`) is one example: it declares recurrent layers and a full-attention interval instead of a sliding-window size. LFM2 (`lfm2moe`) is another: it mixes a few attention blocks with short convolutions (`<architecture>.shortconv.*`) and declares neither of the other two keys. Builds b12237 through b13131 abort inside the scheduler before the server binds its port; b13132 fixes it:
 
 ```text
 ggml-backend.cpp:1358: pre-allocated tensor (cache_k_l1 (view)) in a buffer (Vulkan0) that cannot run the operation (SET_ROWS)
 ```
 
-The process dies with `SIGABRT`, which the app only sees as an immediate exit. Upstream issue #29082 tracks the regression. The probe therefore also runs `--list-devices` (skipped when the build does not advertise it), and the launch adapter falls back to CPU execution (`--device none`) when all of these hold: the build advertises `-nkvo`, a Vulkan device is available, GPU layers are requested, the build is newer than b12236, and the selected GGUF declares sliding-window or hybrid recurrent attention (`<architecture>.attention.sliding_window`, `<architecture>.attention.recurrent_layers`, or a nonzero `<architecture>.full_attention_interval`).
+The process dies with `SIGABRT`, which the app only sees as an immediate exit. Upstream issue #29082 tracks the regression. The probe therefore also runs `--list-devices` (skipped when the build does not advertise it), and the launch adapter falls back to CPU execution (`--device none`) when all of these hold: the build advertises `-nkvo`, a Vulkan device is available, GPU layers are requested, the build is in the broken range (b12237–b13131), and the selected GGUF declares sliding-window or hybrid attention (`<architecture>.attention.sliding_window`, `<architecture>.attention.recurrent_layers`, a nonzero `<architecture>.full_attention_interval`, or `<architecture>.shortconv.*`).
 
-`-nkvo` is not a free substitute here: it leaves attention on the CPU while the weights stay on the GPU. Measured on a Radeon 660M iGPU with a 4 B Q5_K_M sliding-window model, that split produced 6.7 tok/s against 14.2 tok/s for a full CPU launch and 17.1 tok/s for b12236 with GPU KV offload, so a CPU launch is the safer automatic default. The substitution emits an `engine://adapter-warning` that names the issue and both overrides: `-nkvo` in **Extra llama arguments** keeps the weights on the GPU with a host KV cache (better when the model is larger than RAM), and `-kvo` forces GPU KV offload back on. Any explicit `--device`, `-nkvo` or `-kvo` in the extra arguments disables the fallback. Full-attention models, CPU-only launches, CUDA/ROCm/Metal hosts and b12236 and older are untouched.
+`-nkvo` is not a free substitute here: it leaves attention on the CPU while the weights stay on the GPU. Measured on a Radeon 660M iGPU with a 4 B Q5_K_M sliding-window model, that split produced 6.7 tok/s against 14.2 tok/s for a full CPU launch and 17.1 tok/s for b12236 with GPU KV offload, so a CPU launch is the safer automatic default. The substitution emits an `engine://adapter-warning` that names the issue and both overrides: `-nkvo` in **Extra llama arguments** keeps the weights on the GPU with a host KV cache (better when the model is larger than RAM), and `-kvo` forces GPU KV offload back on. Any explicit `--device`, `-nkvo` or `-kvo` in the extra arguments disables the fallback. On a convolution hybrid such as LFM2 the host-KV split does not help either: b13107 segfaults with `-nkvo` and with partial offload, so the warning for that family names `--device none` as the only launch that reaches `/health`. Full-attention models, CPU-only launches, CUDA/ROCm/Metal hosts, b12236 and older, and b13132 or newer are untouched. b13132 was checked with the same LFM2 24B model at the app's 16K context: it put all 41 layers on Vulkan0, with a 320 MiB Vulkan0 KV buffer and a 213.76 MiB compute buffer, and reached `/health`. Both bounds come from `compat.json` when it is reachable (`vulkan_broken_above_build` and `vulkan_fixed_in_build`), with b12236 and b13132 as the built-in defaults, so a later fix or regression does not need an app release.
 
 #### Engine binary updates, backup and rollback
 
@@ -160,7 +162,9 @@ The Sampling block is capability-aware. On mount and whenever the active engine 
 
 #### Models, downloads and the GGUF → JNS compiler
 
-- **Hugging Face explorer:** live search against `https://huggingface.co/api/models` with a GGUF-only filter and download/likes metadata. Results are enriched by reading each repository's tree API, showing real GGUF quantizations, file counts and byte sizes.
+- **Hugging Face explorer:** live search against `https://huggingface.co/api/models` with a GGUF-only filter, the **All GGUFs / Base Models / LoRAs** filters, and download/likes metadata. Results are enriched by reading each repository's tree API, showing real GGUF quantizations, file counts and byte sizes, plus the licence, languages, base-model hint and dataset names from the model card.
+- **Model details drawer:** a **Details** button on every result opens the repository's README beside the facts the search already has: downloads, likes, last update, licence, languages, datasets, base model, tags and the best build. The README is fetched only when the drawer opens, with the saved Hugging Face token, and cached for 10 minutes; it is capped, stripped of its YAML header, rendered without raw HTML, and only http(s) links open. Its pictures are fetched by the backend too, inside a 5 MiB cap, and handed to the drawer as inline data, so the webview's image policy stays closed and a gated repository's images still resolve; a picture that fails leaves a short placeholder, not a broken icon. The drawer links to the full Hub page and carries its own **Download** button.
+- **LoRA adapters:** the companion inspector recognises GGUF LoRA files, pairs an adapter only with a base model of the same architecture and width, and stores a scale from 0.00 to 2.00 in the saved bundle. The Hub filter marks adapter repositories and reads their base model from `cardData` or the `base_model:*` tags; the pairing drawer lists compatible local adapters and can download one. With a running llama.cpp build that advertises `/lora-adapters`, Engine Settings shows an **On/Off** switch, a debounced scale slider and a **Live** badge. A new or removed adapter, an unsupported build, or another pending launch change uses **Apply & Restart**; Janas hides the controls. A live change is written back to `settings.json` and the matching bundle.
 - **Download dialog and tray:** pick a quantization, preview destination paths and a RAM/VRAM estimate, then stream to disk with aggregate progress. Downloads run in Rust, are cancellable, emit `download://progress`, and support pause/resume; pausing keeps the stream open and resume continues from the same byte.
 - **Gated repositories:** Settings has an optional Hugging Face access token. When set, it is sent only to `huggingface.co` on search, tree/checksum and download requests, so gated or private GGUF repositories work. A 401 points to an invalid or expired token; a 403 points to the model licence or the token's access. Public models keep working without one.
 - **Model Library:** local `.jns`/`.gguf` files with architecture, parameter count, publisher, size and quantization, plus one-click activation. Thinking and Tools badges come from a GGUF chat template when present, otherwise from the model family/name; the badge tooltip says which source was used.
@@ -411,7 +415,7 @@ The build ends with `scripts/check-appimage-glibc.sh`, which extracts the AppIma
 The artifact is written to:
 
 ```text
-src-tauri/target/release/bundle/appimage/MikroTitan_0.2.9_amd64.AppImage
+src-tauri/target/release/bundle/appimage/MikroTitan_0.3.0_amd64.AppImage
 ```
 
 Run it with `chmod +x` and execute directly. The image bundles its WebKitGTK/GTK runtime libraries (verified with `ldd` on the extracted payload); a graphical Linux session with working display and GPU drivers is still required.
@@ -426,7 +430,7 @@ If Docker is installed but the host is not Ubuntu 22.04, build the release artif
 npm run appimage:docker
 ```
 
-This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.2.9_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
+This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.3.0_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
 
 ### Publishing an update
 
@@ -443,7 +447,7 @@ With the rolling `MikroTitan` tag there is no semantic version in the tag, so th
 Upload a local Docker build with the GitHub UI (**Releases → the release → Edit → Attach binaries**) or:
 
 ```bash
-gh release upload MikroTitan release/MikroTitan_0.2.9_amd64.AppImage --clobber
+gh release upload MikroTitan release/MikroTitan_0.3.0_amd64.AppImage --clobber
 ```
 
 Older builds see the release on their next startup check. The artifact details in the [Verification summary](#verification-summary) describe the historical local Docker build that was inspected; an Actions rebuild uses the same base image but is not byte-identical, so compare the published asset's SHA-256 if you want the README to name it exactly.
@@ -554,7 +558,7 @@ Voice capture lives in `hooks/useVoiceRecorder.ts`. On Linux it delegates to the
 | `get_active_engine` | active engine metadata |
 | `stream_chat`, `cancel_chat` | SSE proxy and cancellation |
 | `start_conversion`, `cancel_conversion` | converter lifecycle |
-| `search_models`, `list_model_quants` | Hugging Face metadata |
+| `search_models`, `list_model_quants`, `get_model_card`, `get_model_card_image` | Hugging Face metadata, the on-demand model card and its images |
 | `start_download`, `cancel_download`, `pause_download`, `resume_download` | downloads and pause/resume |
 | `get_settings`, `save_settings`, `probe_binary`, `scan_local_models` | configuration |
 | `get_telemetry`, `benchmark_storage` | hardware sampling and drive test |
@@ -587,7 +591,7 @@ Voice capture lives in `hooks/useVoiceRecorder.ts`. On Linux it delegates to the
 | `run_gpu_doctor` | read-only GPU, driver, backend, CUDA and offload check with a fix per warning |
 | `scan_importable_models`, `import_local_models` | LM Studio / Ollama scan and hardlink-or-copy import |
 | `get_sandbox_status` | bubblewrap availability and mode for the agent shell |
-| `inspect_repo_bundles`, `inspect_gguf_companion`, `inspect_model_companions`, `library_companions`, `pair_model_companions`, `validate_model_bundle`, `save_model_bundle`, `delete_model_bundle`, `apply_model_bundle`, `choose_llama_model` | companion inspection, bundle validation and the one-model launch rule |
+| `inspect_repo_bundles`, `inspect_gguf_companion`, `inspect_model_companions`, `library_companions`, `pair_model_companions`, `validate_model_bundle`, `save_model_bundle`, `delete_model_bundle`, `apply_model_bundle`, `choose_llama_model`, `update_live_lora_scales` | companion inspection, live LoRA scales, bundle validation and the one-model launch rule |
 | `library_disk` | model folder size and free disk space |
 | `list_update_backups`, `preview_update_cleanup`, `revert_app_update`, `restore_update_park`, `cleanup_update_backups` | managed AppImage recovery points and cleanup |
 | `get_desktop_launcher_status`, `repair_desktop_shortcuts`, `create_desktop_shortcut` | desktop entry repair, sync and creation |
@@ -635,6 +639,8 @@ The OpenAI-compatible `/v1/chat/completions` SSE proxy is reused for both engine
 The **0.2.4** AppImage was rebuilt against Tauri 2.12.6 with the in-app updater and companion fixes, using the Ubuntu 22.04 Docker target, and inspected on Linux x86-64. The local artifact is `release/MikroTitan_0.2.4_amd64.AppImage`; AppImages are Git-ignored, so each checkout builds its own. `npm run build` (TypeScript + Vite), `cargo check`, the full Vitest suite and the full Rust suite pass for this revision. The updater recovery panel and a 9B llama.cpp launch with a vision projector and a `dflash` draft model were smoke-tested in this build; the long-running manual checks further down were recorded during earlier verification and were not repeated.
 
 The **0.2.6** build repeated the Ubuntu 22.04 Docker path on 2026-12-05: the glibc 2.35 check passed in the container and on the host, `npm run check`, `npm test` (11 files, 110 tests) and `cargo test` (436 passed, 3 ignored) passed, and the AppImage launched on Linux x86-64. The extracted binary contains the new sub-agent prompt rules. The detailed artifact checks below remain the 0.2.4 record.
+
+The **0.3.0** build repeated the Ubuntu 22.04 Docker path on 2026-12-09. The version guard reported `0.3.0` for all six manifest entries, the glibc 2.35 check passed in the container and on the host, `npm run check`, `npm test` (17 files, 164 tests) and `cargo test` (487 passed, 3 ignored) passed, and the extracted binary reports `MikroTitan 0.3.0`. The local artifact is `release/MikroTitan_0.3.0_amd64.AppImage` (95,869,432 bytes; SHA-256 `415cb680067a999a8423332147e5991a9cd61ce4f9f4fd327e029645fad39d84`). The managed `llama-server` was run with the launch the adapter now builds for an LFM2 24B MoE model and its adapter (`--device none`, `--lora-scaled <path>:0.00`); the model loaded and the server listened. The official b13132 Vulkan archive was checked against the same model and launch arguments without `--device none`: it offloaded all 41 layers to Vulkan0 at the app's 16K context, with a 320 MiB Vulkan0 KV buffer and a 213.76 MiB compute buffer, and reached `/health`. The guard now trusts b13132 and newer while b12237–b13131 stay on the CPU; the installed b13107 was not changed by this check. The live scale call the slider makes (`POST /lora-adapters` with `[{"id":0,"scale":…}]`) changed the adapter from 0.00 to 1.40 without restarting the engine, and the same prompt with temperature 0 and a fixed seed returned different replies at the two scales (220 and 287 tokens, both finished with `stop`). The drawer and the slider control itself were not exercised.
 
 - `npm run appimage:docker` — release build and AppImage bundling completed:
   - Artifact: `release/MikroTitan_0.2.4_amd64.AppImage`

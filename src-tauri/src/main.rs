@@ -517,11 +517,90 @@ async fn list_model_quants(
 }
 
 #[tauri::command]
+async fn get_model_card(
+    store: State<'_, Arc<SettingsStore>>,
+    repo: String,
+) -> AppResult<huggingface::HfModelCard> {
+    huggingface::model_card(repo, &store.get().hf_token).await
+}
+
+/// Model-card images return as `data:` URLs, which the app's image policy
+/// already allows. The webview never contacts the Hub itself.
+#[tauri::command]
+async fn get_model_card_image(
+    store: State<'_, Arc<SettingsStore>>,
+    repo: String,
+    url: String,
+) -> AppResult<String> {
+    huggingface::model_card_image(repo, url, &store.get().hf_token).await
+}
+
+#[tauri::command]
 async fn inspect_repo_bundles(
     store: State<'_, Arc<SettingsStore>>,
     repo: String,
 ) -> AppResult<huggingface::HfRepoBundles> {
-    huggingface::inspect_repo_bundles(repo, &store.get().hf_token).await
+    let store = store.inner().clone();
+    let mut bundles = huggingface::inspect_repo_bundles(repo, &store.get().hf_token).await?;
+    // A base-only repository has no adapter to pair, so it needs no Library
+    // scan. The header reads are real disk work and run on the blocking pool.
+    if !bundles.available_loras.is_empty() {
+        let snapshot = {
+            let store = store.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::system::library_models_snapshot(&store)
+            })
+            .await
+            .unwrap_or_default()
+        };
+        bundles.matching_local_bases = huggingface::matching_local_bases(
+            bundles.base_model_hint.as_deref(),
+            &bundles.repo,
+            &snapshot,
+        );
+    }
+    Ok(bundles)
+}
+
+#[tauri::command]
+async fn update_live_lora_scales(
+    supervisor: State<'_, Arc<EngineSupervisor>>,
+    store: State<'_, Arc<SettingsStore>>,
+    loras: Vec<companions::LoraAttachment>,
+) -> AppResult<engines::llama::LoraApplyResult> {
+    use engines::llama::LoraApplyResult;
+
+    let active = supervisor.active_info().await;
+    let Some(active) = active.filter(|info| info.kind == EngineKind::Llama) else {
+        return Err(AppError::message(
+            "Live LoRA scales are available only while llama.cpp is the active engine.",
+        ));
+    };
+    if supervisor.snapshot().await.status != EngineStatus::Ready {
+        return Ok(LoraApplyResult::RestartRequired);
+    }
+
+    let current = store.get();
+    let api_key = current.api_key.trim();
+    let Some(loaded) = capabilities::fetch_live_lora_adapters(
+        &active.host,
+        active.port,
+        api_key,
+    )
+    .await
+    else {
+        return Ok(LoraApplyResult::RestartRequired);
+    };
+    let requested = settings::normalize_llama_loras(&loras);
+    let body = match engines::llama::plan_live_lora_update(&loaded, &requested) {
+        Ok(body) => body,
+        Err(result) => return Ok(result),
+    };
+    capabilities::post_live_lora_adapters(&active.host, active.port, api_key, &body)
+        .await
+        .map_err(AppError::message)?;
+    companions::persist_live_lora_scales(store.inner(), &active.model, &requested)?;
+    Ok(LoraApplyResult::AppliedLive)
 }
 
 #[tauri::command]
@@ -711,6 +790,7 @@ fn main() {
             switch_engine,
             get_active_engine,
             capabilities::get_backend_capabilities,
+            update_live_lora_scales,
             stream_chat,
             cancel_chat,
             chat_tool_approval,
@@ -748,6 +828,8 @@ fn main() {
             cancel_conversion,
             search_models,
             list_model_quants,
+            get_model_card,
+            get_model_card_image,
             inspect_repo_bundles,
             start_download,
             cancel_download,

@@ -84,6 +84,10 @@ pub struct AppSettings {
     /// llama.cpp only: `--spec-draft-model`, a smaller same-family GGUF used
     /// for speculative decoding.
     pub llama_draft_path: String,
+    /// llama.cpp only: GGUF LoRA adapters applied to the main model, each with
+    /// its own scale. janas-server never reads this setting.
+    #[serde(default)]
+    pub llama_loras: Vec<crate::companions::LoraAttachment>,
     /// `--spec-draft-n-max`: how many tokens the draft model proposes per step.
     /// Older builds that still accept `--draft-max` get that spelling instead.
     pub llama_draft_max: u32,
@@ -214,6 +218,7 @@ impl Default for AppSettings {
             llama_mtp_mode: "auto".into(),
             llama_mtp_path: String::new(),
             llama_draft_path: String::new(),
+            llama_loras: Vec::new(),
             llama_draft_max: 8,
             llama_draft_min: 0,
             llama_draft_p_min: 0.75,
@@ -295,6 +300,7 @@ impl AppSettings {
         self.draft_path = self.draft_path.trim().to_string();
         self.llama_mtp_path = self.llama_mtp_path.trim().to_string();
         self.llama_draft_path = self.llama_draft_path.trim().to_string();
+        self.llama_loras = normalize_llama_loras(&self.llama_loras);
         self.llama_draft_max = self.llama_draft_max.clamp(1, 64);
         self.llama_draft_min = self.llama_draft_min.min(self.llama_draft_max);
         if !self.llama_draft_p_min.is_finite() {
@@ -468,6 +474,36 @@ pub fn normalize_draft_placement(value: &str) -> String {
     }
 }
 
+/// Trim, de-duplicate and clamp LoRA attachments. Empty paths disappear and a
+/// non-finite scale becomes the 1.0 default, so an edited settings.json cannot
+/// make the launch adapter emit `--lora-scaled path NaN`.
+pub fn normalize_llama_loras(
+    loras: &[crate::companions::LoraAttachment],
+) -> Vec<crate::companions::LoraAttachment> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for attachment in loras {
+        let path = attachment.path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        let canonical = expand_home(path).to_string_lossy().to_string();
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let mut scale = attachment.scale;
+        if !scale.is_finite() {
+            scale = 1.0;
+        }
+        out.push(crate::companions::LoraAttachment {
+            path: path.to_string(),
+            scale: scale.clamp(0.0, 2.0),
+        });
+    }
+    out
+}
+
 pub fn normalize_kv_cache(value: &str) -> String {
     let lower = value.trim().to_ascii_lowercase();
     if KV_CACHE_TYPES.contains(&lower.as_str()) {
@@ -578,13 +614,20 @@ impl AppSettings {
         ] {
             remap_path(value, legacy_data_dir, data_dir);
         }
+        for lora in &mut self.llama_loras {
+            remap_path(&mut lora.path, legacy_data_dir, data_dir);
+        }
         for bundle in &mut self.model_bundles {
             for value in [
                 &mut bundle.main_model_path,
                 &mut bundle.mmproj_path,
                 &mut bundle.draft_model_path,
+                &mut bundle.mtp_path,
             ] {
                 remap_path(value, legacy_data_dir, data_dir);
+            }
+            for lora in &mut bundle.loras {
+                remap_path(&mut lora.path, legacy_data_dir, data_dir);
             }
         }
     }

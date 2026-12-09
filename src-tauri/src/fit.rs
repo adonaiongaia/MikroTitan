@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::{
+    companions::LoraAttachment,
     error::{AppError, AppResult},
     provision,
     settings::{expand_home, AppSettings, SettingsStore},
@@ -167,6 +168,19 @@ pub struct AutoTuneResult {
 // ---------------------------------------------------------------------------
 // Estimation
 // ---------------------------------------------------------------------------
+
+/// Weights of every attached LoRA adapter, counted once per file. llama.cpp
+/// keeps the adapters resident beside the base weights, so they belong in the
+/// footprint instead of being invisible.
+pub fn lora_footprint_bytes(loras: &[LoraAttachment]) -> u64 {
+    loras
+        .iter()
+        .map(|lora| expand_home(lora.path.trim()))
+        .filter(|path| path.is_file())
+        .filter_map(|path| fs::metadata(&path).ok())
+        .map(|meta| meta.len())
+        .sum()
+}
 
 fn kv_cache_bytes(context_size: u32, block_count: u32) -> u64 {
     (context_size as u64)
@@ -529,9 +543,16 @@ pub async fn auto_tune_for_model(
         .extension()
         .map(|extension| extension.eq_ignore_ascii_case("gguf"))
         .unwrap_or(false);
-    let size_bytes = fs::metadata(&path)
+    let base_size_bytes = fs::metadata(&path)
         .map_err(|err| AppError::message(format!("Could not read that model: {err}")))?
         .len();
+    // The attached LoRA adapters stay resident next to the base weights, so
+    // they count as part of the footprint. A .jns model has no LoRA support.
+    let size_bytes = if is_gguf {
+        base_size_bytes.saturating_add(lora_footprint_bytes(&settings.llama_loras))
+    } else {
+        base_size_bytes
+    };
 
     let display = path.to_string_lossy().to_string();
     let (layer_count, trained_context) = if is_gguf {

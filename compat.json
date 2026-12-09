@@ -8,6 +8,8 @@
 
   "vulkan_broken_above_build": 12236,
 
+  "vulkan_fixed_in_build": 13132,
+
   "notes": "Default baseline compatibility rules for MikroTitan"
 
 }

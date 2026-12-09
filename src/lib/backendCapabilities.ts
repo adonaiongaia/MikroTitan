@@ -21,19 +21,29 @@ export const FALLBACK_BACKEND_CAPABILITIES: BackendCapabilities = {
   min_p: false,
   repeat_penalty: true,
   max_tokens: true,
+  supports_live_lora: false,
 };
+
+/** True only when the running llama.cpp answered `/lora-adapters`. */
+export function supportsLiveLora(capabilities: BackendCapabilities): boolean {
+  return capabilities.supports_live_lora === true;
+}
 
 function normalizeCapabilities(raw: unknown): BackendCapabilities {
   if (!raw || typeof raw !== "object") {
     return { ...FALLBACK_BACKEND_CAPABILITIES };
   }
   const source = raw as Record<string, unknown>;
-  return Object.fromEntries(
+  const capabilities = Object.fromEntries(
     SAMPLING_PARAMETERS.map(({ key }) => [
       key,
       typeof source[key] === "boolean" ? source[key] : false,
     ]),
   ) as BackendCapabilities;
+  // Keep the live-adapter flag beside the sampling keys; it is a capability,
+  // not a sampling parameter, so it is not part of the dropdown pass.
+  capabilities.supports_live_lora = source.supports_live_lora === true;
+  return capabilities;
 }
 
 /** Call the Rust probe. A failed IPC call must never leave the UI without a

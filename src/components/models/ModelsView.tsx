@@ -8,6 +8,8 @@ import { errorMessage } from "../../lib/format";
 import type {
   DownloadProgress,
   DownloadRequest,
+  HfFilterMode,
+  HfLoraFile,
   HfMmprojFile,
   HfModel,
   HfMtpFile,
@@ -17,6 +19,7 @@ import type {
 import { Button } from "../ui/Button";
 import { DownloadDialog } from "./DownloadDialog";
 import { ModelCard } from "./ModelCard";
+import { ModelDetailsDrawer } from "./ModelDetailsDrawer";
 
 interface ModelsViewProps {
   downloads: Record<string, DownloadProgress>;
@@ -36,11 +39,13 @@ export function ModelsView({
   const { settings } = useSettings();
   const [query, setQuery] = useState("");
   const [ggufOnly, setGgufOnly] = useState(true);
+  const [filterMode, setFilterMode] = useState<HfFilterMode>("all");
   const [results, setResults] = useState<HfModel[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [selected, setSelected] = useState<HfModel | null>(null);
+  const [details, setDetails] = useState<HfModel | null>(null);
   const [hardware, setHardware] = useState<HardwareProfile | null>(null);
 
   useEffect(() => {
@@ -63,7 +68,12 @@ export function ModelsView({
 
     const timer = window.setTimeout(() => {
       api
-        .searchModels({ query, gguf_only: ggufOnly, limit: 24 })
+        .searchModels({
+          query,
+          gguf_only: ggufOnly,
+          limit: 24,
+          filter_mode: filterMode,
+        })
         .then((models) => {
           if (!cancelled) setResults(models);
         })
@@ -84,7 +94,7 @@ export function ModelsView({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query, ggufOnly, refreshKey]);
+  }, [query, ggufOnly, filterMode, refreshKey]);
 
   const activeDownload = useCallback(
     (repo: string) => {
@@ -109,6 +119,7 @@ export function ModelsView({
       mmproj?: HfMmprojFile,
       mtp?: HfMtpFile,
       autoCompile = false,
+      loras: HfLoraFile[] = [],
     ) => {
       const files = quant.files.map((file) => ({
         path: file.path,
@@ -116,6 +127,9 @@ export function ModelsView({
       }));
       if (mmproj) files.push({ path: mmproj.path, size: mmproj.size });
       if (mtp) files.push({ path: mtp.path, size: mtp.size });
+      for (const lora of loras) {
+        files.push({ path: lora.path, size: lora.size });
+      }
       return onStart({
         repo: model.id,
         files,
@@ -139,6 +153,33 @@ export function ModelsView({
               autoComplete="off"
               spellCheck={false}
             />
+          </div>
+
+          <div
+            role="group"
+            aria-label="Repository type filter"
+            className="inline-flex h-10 items-center gap-0.5 rounded-xl border border-white/10 bg-white/5 p-0.5"
+          >
+            {([
+              ["all", "All GGUFs"],
+              ["base", "Base Models"],
+              ["lora", "LoRAs"],
+            ] as const).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setFilterMode(value)}
+                aria-pressed={filterMode === value}
+                className={cn(
+                  "h-9 rounded-lg px-2.5 text-[10.5px] font-medium transition",
+                  filterMode === value
+                    ? "bg-acid-400/15 text-acid-200"
+                    : "text-slate-500 hover:text-slate-200",
+                )}
+              >
+                {label}
+              </button>
+            ))}
           </div>
 
           <button
@@ -209,6 +250,7 @@ export function ModelsView({
                 model={model}
                 download={activeDownload(model.id)}
                 onOpen={setSelected}
+                onDetails={setDetails}
                 onCancel={(id) => void onCancel(id)}
               />
             ))}
@@ -228,6 +270,17 @@ export function ModelsView({
         )}
       </div>
 
+      {details ? (
+        <ModelDetailsDrawer
+          model={details}
+          onClose={() => setDetails(null)}
+          onDownload={(model) => {
+            setDetails(null);
+            setSelected(model);
+          }}
+        />
+      ) : null}
+
       {selected ? (
         <DownloadDialog
           model={selected}
@@ -236,8 +289,8 @@ export function ModelsView({
           hardware={hardware}
           contextSize={settings?.llama_ctx_size ?? null}
           onClose={() => setSelected(null)}
-          onDownload={(quant, mmproj, mtp, autoCompile) =>
-            downloadQuant(selected, quant, mmproj, mtp, autoCompile)
+          onDownload={(quant, mmproj, mtp, autoCompile, loras) =>
+            downloadQuant(selected, quant, mmproj, mtp, autoCompile, loras)
           }
           onPause={(id) => void onPause(id)}
           onResume={(id) => void onResume(id)}

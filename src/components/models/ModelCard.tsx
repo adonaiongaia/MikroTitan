@@ -1,4 +1,4 @@
-import { Download, Heart, TriangleAlert, X } from "lucide-react";
+import { Download, Heart, Info, TriangleAlert, X } from "lucide-react";
 
 import { cn } from "../../lib/cn";
 import {
@@ -18,6 +18,7 @@ interface ModelCardProps {
   model: HfModel;
   download?: DownloadProgress;
   onOpen: (model: HfModel) => void;
+  onDetails: (model: HfModel) => void;
   onCancel: (id: string) => void;
 }
 
@@ -25,6 +26,7 @@ export function ModelCard({
   model,
   download,
   onOpen,
+  onDetails,
   onCancel,
 }: ModelCardProps) {
   const primary = model.quants[0];
@@ -52,6 +54,15 @@ export function ModelCard({
             {model.name}
           </h3>
           <div className="mt-2 flex flex-wrap gap-1.5">
+            {model.repo_kind === "lora" ? (
+              <span className="rounded-md border border-violet-400/30 bg-violet-400/10 px-1.5 py-0.5 text-[9px] font-medium text-violet-200">
+                LoRA
+              </span>
+            ) : model.repo_kind === "mixed" ? (
+              <span className="rounded-md border border-amber-400/25 bg-amber-400/10 px-1.5 py-0.5 text-[9px] font-medium text-amber-200">
+                Base + LoRA
+              </span>
+            ) : null}
             <span className="rounded-md border border-acid-400/20 bg-acid-400/10 px-1.5 py-0.5 font-mono text-[9px] font-medium text-acid-300">
               {primary?.format === "jns" ? "JNS" : (primary?.quant ?? "GGUF")}
             </span>
@@ -66,9 +77,23 @@ export function ModelCard({
                 {formatParameters(model.parameters)}
               </span>
             ) : null}
+            {model.license ? (
+              <span
+                title="Licence"
+                className="truncate rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[9px] text-slate-400"
+              >
+                {model.license}
+              </span>
+            ) : null}
           </div>
         </div>
       </div>
+
+      {model.base_model_hint ? (
+        <p className="mt-2 truncate text-[9.5px] text-slate-600" title={model.base_model_hint}>
+          Base: <span className="text-slate-500">{model.base_model_hint}</span>
+        </p>
+      ) : null}
 
       <div className="mt-4 flex items-center gap-4 text-[10px] text-slate-500">
         <span className="inline-flex items-center gap-1">
@@ -88,7 +113,9 @@ export function ModelCard({
             ? `${primary.files.length} file${primary.files.length === 1 ? "" : "s"} · ${formatBytes(
                 primary.size_bytes,
               )}`
-            : "No GGUF or .jns model files"}
+            : model.repo_kind === "lora"
+              ? "LoRA adapter builds · open to choose files"
+              : "No GGUF or .jns model files"}
         </span>
         <span className="shrink-0 font-mono text-[10px] text-slate-400">
           {primary?.format === "jns" ? "Janas" : (primary?.quant ?? "—")}
@@ -116,39 +143,43 @@ export function ModelCard({
           </button>
         </div>
       ) : failed && download ? (
-        <div className="mt-3 space-y-2">
-          <p className="flex items-start gap-1.5 rounded-lg border border-rose-400/20 bg-rose-500/5 px-2.5 py-2 text-[10px] leading-4 text-rose-300">
-            <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" />
-            {download.message}
-          </p>
-          <Button
-            size="sm"
-            variant="secondary"
-            className="w-full justify-center"
-            onClick={() => onOpen(model)}
-          >
-            Try again
-          </Button>
-        </div>
-      ) : (
-        <div className="mt-3 space-y-1.5">
+        <p className="mt-3 flex items-start gap-1.5 rounded-lg border border-rose-400/20 bg-rose-500/5 px-2.5 py-2 text-[10px] leading-4 text-rose-300">
+          <TriangleAlert className="mt-0.5 h-3 w-3 shrink-0" />
+          {download.message}
+        </p>
+      ) : null}
+
+      <div className="mt-3 flex items-center gap-2">
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => onDetails(model)}
+          icon={<Info className="h-3.5 w-3.5" />}
+        >
+          Details
+        </Button>
+        {running ? null : (
           <Button
             size="sm"
             variant={complete ? "secondary" : "primary"}
-            className="w-full justify-center"
-            disabled={!primary}
+            className="flex-1 justify-center"
+            disabled={!primary && model.repo_kind !== "lora"}
             onClick={() => onOpen(model)}
             icon={<Download className="h-3.5 w-3.5" />}
           >
-            {complete ? "Downloaded · download again" : "Download"}
+            {failed
+              ? "Try again"
+              : complete
+                ? "Download again"
+                : "Download"}
           </Button>
-          {complete ? (
-            <p className="truncate text-center text-[9px] text-emerald-400/80">
-              Saved to {download.saved_path ?? "your models folder"}
-            </p>
-          ) : null}
-        </div>
-      )}
+        )}
+      </div>
+      {complete && !running ? (
+        <p className="mt-1.5 truncate text-center text-[9px] text-emerald-400/80">
+          Saved to {download.saved_path ?? "your models folder"}
+        </p>
+      ) : null}
     </article>
   );
 }

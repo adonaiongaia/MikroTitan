@@ -106,6 +106,7 @@ interface ChatViewProps {
   onOpenKnowledge: () => void;
   /** Opens Settings so the mic can install Whisper. */
   onOpenSettings: () => void;
+  onOpenModelLibrary: () => void;
 }
 
 const SUGGESTIONS = [
@@ -133,8 +134,10 @@ export function ChatView({
   onFocusSearchHandled,
   onOpenKnowledge,
   onOpenSettings,
+  onOpenModelLibrary,
 }: ChatViewProps) {
-  const { settings, save, adoptSettings } = useSettings();
+  const { settings, save, refresh: refreshSettings, adoptSettings } =
+    useSettings();
   const [whisperStatus, setWhisperStatus] = useState<WhisperStatus | null>(null);
   const refreshWhisper = useCallback(async () => {
     try {
@@ -1918,8 +1921,10 @@ export function ChatView({
         adapterWarning={engine.adapterWarning}
         onDismissAdapterWarning={engine.clearAdapterWarning}
         onOpenEngineSetup={onOpenSettings}
+        onOpenModelLibrary={onOpenModelLibrary}
         onSwitchEngine={switchEngine}
         onApplyEngineSettings={applyEngineSettings}
+        onRefreshSettings={refreshSettings}
         onRestartEngine={restartEngine}
         onReset={resetEnginePanel}
         agentPreferences={agent.preferences}

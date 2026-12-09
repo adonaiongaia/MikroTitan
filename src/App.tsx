@@ -71,6 +71,11 @@ export default function App() {
   const downloads = useDownloads();
   const benchmark = useBenchmark();
   const [view, setView] = useState<ViewId>("chat");
+  // Set by the download tray after a LoRA download. The Library opens the Pair
+  // drawer for this base model once its companion scan finishes.
+  const [libraryPairTarget, setLibraryPairTarget] = useState<string | null>(
+    null,
+  );
   const [toast, setToast] = useState<string | null>(null);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   // Mod+K from another view has to switch to chat and then hand focus down to
@@ -315,6 +320,7 @@ export default function App() {
               onFocusSearchHandled={consumeSearchFocus}
               onOpenKnowledge={() => setView("knowledge")}
               onOpenSettings={() => setView("settings")}
+              onOpenModelLibrary={() => setView("library")}
             />
           ) : null}
           {view === "models" ? (
@@ -330,6 +336,9 @@ export default function App() {
             <ModelLibraryView
               onUseModel={useModel}
               onStartDownload={downloads.start}
+              pairTarget={libraryPairTarget}
+              onPairTargetHandled={() => setLibraryPairTarget(null)}
+              onNotify={setToast}
             />
           ) : null}
           {view === "compiler" ? (
@@ -350,6 +359,10 @@ export default function App() {
         onPause={(id) => void downloads.pause(id)}
         onResume={(id) => void downloads.resume(id)}
         onClearFinished={downloads.clearFinished}
+        onPairBase={(path) => {
+          setLibraryPairTarget(path);
+          setView("library");
+        }}
       />
 
       <ShortcutsModal

@@ -352,6 +352,8 @@ export interface AppSettings {
   janas_kv_cache: "auto" | "8" | "16" | string;
   llama_model_path: string;
   llama_mmproj_path: string;
+  /** llama.cpp only: GGUF LoRA adapters applied to the main model. */
+  llama_loras: LoraAttachment[];
   /** llama.cpp: --spec-type draft-mtp / none, or auto to keep the build's default. */
   llama_mtp_mode: "auto" | "off" | "mtp" | string;
   /** llama.cpp: optional MTP head GGUF, used as the speculative draft model. */
@@ -837,14 +839,32 @@ export interface HfDraftHint {
   reason: string;
 }
 
-/** A repository split into main builds, projectors, MTP heads and a draft hint. */
+/** A LoRA adapter build in a repository. It never runs on its own. */
+export interface HfLoraFile {
+  path: string;
+  size: number;
+  quant: string;
+  recommended: boolean;
+}
+
+/** `base` weights only, `lora` adapters only, or both in one repository. */
+export type HfRepoKind = "base" | "lora" | "mixed";
+
+/** A repository split into main builds, projectors, MTP heads and adapters. */
 export interface HfRepoBundles {
   repo: string;
+  repo_kind: HfRepoKind;
   quants: HfQuant[];
   available_mmproj: HfMmprojFile[];
   recommended_mmproj: string | null;
   available_mtp: HfMtpFile[];
   recommended_mtp: string | null;
+  /** LoRA adapter GGUFs, kept out of the base quantization list. */
+  available_loras: HfLoraFile[];
+  /** The base model named by `cardData.base_model` or a `base_model:*` tag. */
+  base_model_hint: string | null;
+  /** Local Library models that look compatible with the hint. */
+  matching_local_bases: string[];
   draft_hint: HfDraftHint | null;
 }
 
@@ -859,12 +879,33 @@ export interface HfModel {
   parameters: number | null;
   last_modified: string | null;
   quants: HfQuant[];
+  repo_kind: HfRepoKind;
+  /** `cardData.base_model` or a `base_model:*` tag. */
+  base_model_hint: string | null;
+  /** `cardData.license`, or the `license:*` tag. */
+  license: string | null;
+  /** `cardData.language`, or the `language:*` tags. */
+  languages: string[];
+  /** `cardData.datasets`. */
+  datasets: string[];
 }
+
+/** The readable part of a repository's model card, fetched on demand. */
+export interface HfModelCard {
+  repo: string;
+  readme: string;
+  /** The README was larger than the cap and is cut. */
+  truncated: boolean;
+}
+
+export type HfFilterMode = "all" | "base" | "lora";
 
 export interface SearchRequest {
   query: string;
   gguf_only: boolean;
   limit: number;
+  /** `all`, `base` or `lora`. */
+  filter_mode: HfFilterMode;
 }
 
 export interface DownloadFile {
@@ -903,6 +944,8 @@ export interface DownloadProgress {
   status: DownloadStatus;
   message: string;
   saved_path: string | null;
+  /** A local base model that can use a downloaded LoRA adapter. */
+  matching_base: string | null;
 }
 
 export interface ConvertRequest {
@@ -1091,9 +1134,28 @@ export interface LibraryModel {
   same_repo_count: number;
   /** VRAM/RAM verdict for this file on this machine. */
   fit: ModelFitEstimate;
+  /** A LoRA adapter GGUF: badged, and never launchable as a base model. */
+  lora: boolean;
 }
 
-export type ModelRole = "main_llm" | "vision_main" | "mmproj" | "draft_candidate";
+export type ModelRole =
+  | "main_llm"
+  | "vision_main"
+  | "mmproj"
+  | "draft_candidate"
+  | "lora_adapter";
+
+/**
+ * One GGUF LoRA adapter attached to a llama.cpp base model. The scale is the
+ * `--lora-scaled` value: 0.0 to 2.0, default 1.0.
+ */
+export interface LoraAttachment {
+  path: string;
+  scale: number;
+}
+
+/** `AppliedLive` keeps the session; `RestartRequired` needs a new launch. */
+export type LoraApplyResult = "AppliedLive" | "RestartRequired";
 
 /** Header-only facts about one GGUF file. No tensor data is read. */
 export interface GgufCompanionInfo {
@@ -1118,6 +1180,10 @@ export interface GgufCompanionInfo {
   nextn_layers: number;
   /** A detached `mtp-*.gguf` beside this file that the launch pairs automatically. */
   mtp_head: string | null;
+  /** `general.type`: `model` for weights, `adapter` for a LoRA. */
+  general_type: string | null;
+  /** `adapter.lora.alpha`, when the adapter declares one. */
+  adapter_alpha: number | null;
 }
 
 export interface CompanionCandidate {
@@ -1157,11 +1223,20 @@ export interface MtpPairing {
   message: string;
 }
 
+export interface LoraPairing {
+  /** Adapters bound in settings for this main model, with their scale. */
+  bound: LoraAttachment[];
+  candidates: CompanionCandidate[];
+  message: string;
+  combined_bytes: number;
+}
+
 export interface CompanionPairing {
   main: GgufCompanionInfo;
   vision: VisionPairing;
   draft: DraftPairing;
   mtp: MtpPairing;
+  lora: LoraPairing;
   combined_size_bytes: number;
   estimated_runtime_bytes: number;
   estimated_ram_bytes: number;
@@ -1184,6 +1259,8 @@ export interface ModelBundle {
   draft_model_path: string;
   /** A detached mtp-*.gguf; shares the speculative slot with the draft. */
   mtp_path: string;
+  /** GGUF LoRA adapters applied to the main model, with their scales. */
+  loras: LoraAttachment[];
   draft_max_tokens: number;
   draft_min_tokens: number;
   draft_p_min: number;
@@ -1199,6 +1276,7 @@ export interface BundleCheck {
   mmproj: GgufCompanionInfo | null;
   draft: GgufCompanionInfo | null;
   mtp: GgufCompanionInfo | null;
+  loras: GgufCompanionInfo[];
   combined_size_bytes: number;
   estimated_runtime_bytes: number;
 }

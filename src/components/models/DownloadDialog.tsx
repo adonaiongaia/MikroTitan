@@ -5,6 +5,7 @@ import {
   Eye,
   FolderTree,
   HardDrive,
+  Layers,
   Pause,
   Play,
   Sparkles,
@@ -17,10 +18,12 @@ import { errorMessage, formatBytes } from "../../lib/format";
 import type {
   DownloadProgress,
   HfDraftHint,
+  HfLoraFile,
   HfMmprojFile,
   HfModel,
   HfMtpFile,
   HfQuant,
+  HfRepoKind,
   HardwareProfile,
   ModelFitEstimate,
 } from "../../types";
@@ -42,6 +45,7 @@ interface DownloadDialogProps {
     mmproj?: HfMmprojFile,
     mtp?: HfMtpFile,
     autoCompile?: boolean,
+    loras?: HfLoraFile[],
   ) => Promise<string>;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
@@ -78,6 +82,15 @@ export function DownloadDialog({
   const [freeBytes, setFreeBytes] = useState<number | null>(null);
   const [fits, setFits] = useState<Record<string, ModelFitEstimate>>({});
   const [autoCompile, setAutoCompile] = useState(false);
+  const [repoKind, setRepoKind] = useState<HfRepoKind>(
+    model.repo_kind ?? "base",
+  );
+  const [loras, setLoras] = useState<HfLoraFile[]>([]);
+  const [selectedLoras, setSelectedLoras] = useState<string[]>([]);
+  const [baseHint, setBaseHint] = useState<string | null>(
+    model.base_model_hint ?? null,
+  );
+  const [localBases, setLocalBases] = useState<string[]>([]);
 
   useEffect(() => {
     let cancelled = false;
@@ -114,6 +127,21 @@ export function DownloadDialog({
         setMtpHeads(bundles.available_mtp);
         setSelectedMtp(recommendedMtp);
         setIncludeMtp(Boolean(recommendedMtp));
+        setRepoKind(bundles.repo_kind);
+        setLoras(bundles.available_loras);
+        // A pure adapter repository preselects one build; the list stays
+        // multi-select so an f16 and a q8_0 copy can be fetched together. In
+        // a mixed repository the adapters are optional and start unchecked.
+        setSelectedLoras(
+          bundles.repo_kind === "lora" && bundles.available_loras.length
+            ? [
+                (bundles.available_loras.find((lora) => lora.recommended) ??
+                  bundles.available_loras[0]).path,
+              ]
+            : [],
+        );
+        setBaseHint(bundles.base_model_hint);
+        setLocalBases(bundles.matching_local_bases);
       })
       .catch((err) => {
         if (!cancelled) setError(errorMessage(err));
@@ -188,11 +216,25 @@ export function DownloadDialog({
   );
   const chosenMmproj = includeMmproj ? mmproj : undefined;
   const chosenMtp = includeMtp ? mtp : undefined;
+  const chosenLoras = loras.filter((lora) =>
+    selectedLoras.includes(lora.path),
+  );
+  const loraBytes = chosenLoras.reduce((sum, lora) => sum + lora.size, 0);
   const combinedBytes =
     (active?.size_bytes ?? 0) +
     (chosenMmproj?.size ?? 0) +
-    (chosenMtp?.size ?? 0);
-  const activeFit = active ? fits[active.quant] ?? null : null;
+    (chosenMtp?.size ?? 0) +
+    loraBytes;
+  // A LoRA repository has no runnable base, so a hardware fit verdict would
+  // be misleading: the badge says what the files need instead.
+  const loraOnly = repoKind === "lora";
+  const activeFit = active && !loraOnly ? fits[active.quant] ?? null : null;
+  const toggleLora = (path: string) =>
+    setSelectedLoras((current) =>
+      current.includes(path)
+        ? current.filter((entry) => entry !== path)
+        : [...current, path],
+    );
   // Both streaming tiers above the RAM budget need a .jns before anything can
   // stream; the slow one is the same situation with a drive warning attached.
   const exceedsRam =
@@ -205,19 +247,21 @@ export function DownloadDialog({
   const finished = job?.status === "complete";
 
   const destination = `${modelsDir.replace(/\/+$/, "")}/${model.id}`;
+  const hasSelection = active != null || chosenLoras.length > 0;
   const insufficient =
-    active != null && freeBytes != null && combinedBytes > freeBytes;
+    hasSelection && freeBytes != null && combinedBytes > freeBytes;
 
   const start = async () => {
-    if (!active) return;
+    if (!hasSelection) return;
     setStarting(true);
     setError(null);
     try {
       const id = await onDownload(
-        active,
+        active ?? { quant: "LoRA", files: [], size_bytes: 0, format: "gguf" },
         chosenMmproj,
         chosenMtp,
-        autoCompile && exceedsRam && active.format !== "jns",
+        Boolean(active) && autoCompile && exceedsRam && active?.format !== "jns",
+        chosenLoras,
       );
       setDownloadId(id);
     } catch (err) {
@@ -246,6 +290,20 @@ export function DownloadDialog({
             <h2 className="mt-1 truncate text-base font-semibold text-white">
               {model.name}
             </h2>
+            {loraOnly ? (
+              <span className="mt-1.5 inline-flex items-center gap-1 rounded border border-violet-400/30 bg-violet-400/10 px-1.5 py-0.5 text-[9px] font-medium text-violet-200">
+                <Layers className="h-2.5 w-2.5" /> LoRA adapter · needs a base model
+              </span>
+            ) : repoKind === "mixed" ? (
+              <span className="mt-1.5 inline-flex items-center gap-1 rounded border border-amber-400/25 bg-amber-400/10 px-1.5 py-0.5 text-[9px] font-medium text-amber-200">
+                Base + LoRA repository
+              </span>
+            ) : null}
+            {baseHint ? (
+              <p className="mt-1 truncate text-[9.5px] text-slate-500" title={baseHint}>
+                Base: <span className="text-slate-400">{baseHint}</span>
+              </p>
+            ) : null}
           </div>
           <button
             type="button"
@@ -343,14 +401,18 @@ export function DownloadDialog({
           {!job ? (
             <>
               <div className="flex items-center justify-between">
-                <span className="label">Quantization</span>
+                <span className="label">
+                  {loraOnly ? "Adapter build" : "Quantization"}
+                </span>
                 {loading ? (
                   <span className="text-[10px] text-slate-500">
                     inspecting the repository tree…
                   </span>
                 ) : (
                   <span className="text-[10px] text-slate-500">
-                    {quants.length} main build{quants.length === 1 ? "" : "s"}
+                    {loraOnly
+                      ? `${loras.length} adapter build${loras.length === 1 ? "" : "s"}`
+                      : `${quants.length} main build${quants.length === 1 ? "" : "s"}`}
                   </span>
                 )}
               </div>
@@ -360,6 +422,16 @@ export function DownloadDialog({
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                   <span>{error}</span>
                 </div>
+              ) : null}
+
+              {loraOnly && loras.length ? (
+                <LoraChecklist
+                  loras={loras}
+                  selected={selectedLoras}
+                  onToggle={toggleLora}
+                  title="LoRA adapter files"
+                  note="These files change a base model's weights. They cannot run on their own, and they are not counted as a base-model memory fit."
+                />
               ) : null}
 
               <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
@@ -405,7 +477,9 @@ export function DownloadDialog({
                   <p className="rounded-xl border border-white/5 bg-white/[0.02] px-3 py-6 text-center text-[11px] text-slate-500">
                     {loading
                       ? "Looking for GGUF and .jns files…"
-                      : "This repository has no GGUF or .jns model files."}
+                      : loraOnly
+                        ? "This repository holds LoRA adapters only. Choose an adapter build above."
+                        : "This repository has no GGUF or .jns model files."}
                   </p>
                 )}
               </div>
@@ -529,6 +603,16 @@ export function DownloadDialog({
                 ) : null}
               </div>
 
+              {!loraOnly && loras.length ? (
+                <LoraChecklist
+                  loras={loras}
+                  selected={selectedLoras}
+                  onToggle={toggleLora}
+                  title="Bundled LoRA Adapters (optional)"
+                  note="Queue adapters from this repository with the base model. They stay separate files and are paired in Library."
+                />
+              ) : null}
+
               {exceedsRam && active?.format !== "jns" ? (
                 <label className="flex items-start gap-2 rounded-xl border border-amber-400/25 bg-amber-400/5 px-3 py-2.5">
                   <input
@@ -552,7 +636,7 @@ export function DownloadDialog({
                 </label>
               ) : null}
 
-              {active ? (
+              {hasSelection ? (
                 <>
                   <div className="rounded-xl border border-white/5 bg-ink-950/50 px-3 py-2.5">
                     <div className="flex items-center gap-2 text-[10px] text-slate-500">
@@ -560,7 +644,7 @@ export function DownloadDialog({
                       <span className="truncate">{destination}</span>
                     </div>
                     <div className="mt-2 max-h-20 overflow-y-auto font-mono text-[9px] leading-4 text-slate-600">
-                      {active.files.map((file) => (
+                      {(active?.files ?? []).map((file) => (
                         <p key={file.path} className="truncate">
                           {file.path}{" "}
                           <span className="text-slate-700">
@@ -584,6 +668,14 @@ export function DownloadDialog({
                           </span>
                         </p>
                       ) : null}
+                      {chosenLoras.map((lora) => (
+                        <p key={lora.path} className="truncate text-violet-300/60">
+                          {lora.path}{" "}
+                          <span className="text-slate-700">
+                            ({formatBytes(lora.size)})
+                          </span>
+                        </p>
+                      ))}
                     </div>
                   </div>
 
@@ -602,6 +694,33 @@ export function DownloadDialog({
                     </p>
                   ) : null}
 
+                  {loraOnly ? (
+                    localBases.length ? (
+                      <div className="flex items-start gap-2 rounded-xl border border-emerald-400/20 bg-emerald-400/5 px-3 py-2 text-[10px] leading-4 text-emerald-200/90">
+                        <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          Compatible local base found:{" "}
+                          <span className="font-medium">
+                            {localBases.join(", ")}
+                          </span>
+                          . Download the adapter, then pair it in Library.
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="flex items-start gap-2 rounded-xl border border-sky-400/20 bg-sky-400/5 px-3 py-2 text-[10px] leading-4 text-sky-200/80">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          No matching local base model detected in Library — you
+                          will need a compatible{" "}
+                          <span className="font-medium">
+                            {baseHint ?? "base model"}
+                          </span>{" "}
+                          GGUF to run this adapter.
+                        </span>
+                      </div>
+                    )
+                  ) : null}
+
                   <div className="rounded-xl border border-white/5 bg-white/[0.02] px-3 py-2.5">
                     <div className="flex items-center justify-between">
                       <p className="label">Memory estimate</p>
@@ -609,7 +728,18 @@ export function DownloadDialog({
                         {formatBytes(combinedBytes)} on disk
                       </span>
                     </div>
-                    {activeFit ? (
+                    {loraOnly ? (
+                      <div className="mt-2 flex items-start gap-2">
+                        <span className="shrink-0 rounded border border-violet-400/30 bg-violet-400/10 px-1.5 py-0.5 text-[9px] font-medium text-violet-200">
+                          LoRA Adapter · Requires Base Model
+                        </span>
+                        <p className="text-[9.5px] leading-4 text-slate-500">
+                          The adapter stays resident beside its base model. No
+                          RAM or VRAM verdict applies to a file that cannot run
+                          alone.
+                        </p>
+                      </div>
+                    ) : activeFit ? (
                       <div className="mt-2 flex items-start gap-2">
                         <FitBadge fit={activeFit} format={active?.format} />
                         <p className="text-[9.5px] leading-4 text-slate-500">
@@ -631,7 +761,7 @@ export function DownloadDialog({
                           : ""}
                       </p>
                     ) : null}
-                    {activeFit ? null : (
+                    {activeFit || loraOnly ? null : (
                       <>
                         <div className="mt-2 grid grid-cols-2 gap-2">
                           <MemoryStat
@@ -679,17 +809,79 @@ export function DownloadDialog({
                 size="sm"
                 variant="primary"
                 busy={starting}
-                disabled={!active || insufficient}
+                disabled={!hasSelection || insufficient}
                 onClick={() => void start()}
                 icon={<Download className="h-3.5 w-3.5" />}
               >
-                {active
-                  ? `Download ${formatBytes(combinedBytes)}`
+                {hasSelection
+                  ? loraOnly && !active
+                    ? `Download LoRA ${formatBytes(combinedBytes)}`
+                    : `Download ${formatBytes(combinedBytes)}`
                   : "Download"}
               </Button>
             ) : null}
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function LoraChecklist({
+  loras,
+  selected,
+  onToggle,
+  title,
+  note,
+}: {
+  loras: HfLoraFile[];
+  selected: string[];
+  onToggle: (path: string) => void;
+  title: string;
+  note: string;
+}) {
+  const total = loras
+    .filter((lora) => selected.includes(lora.path))
+    .reduce((sum, lora) => sum + lora.size, 0);
+  return (
+    <div className="space-y-1.5 rounded-xl border border-violet-400/15 bg-violet-400/[0.03] p-3">
+      <div className="flex items-center justify-between gap-2">
+        <p className="flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
+          <Layers className="h-3 w-3 text-violet-300" /> {title}
+        </p>
+        <span className="font-mono text-[9.5px] text-slate-500">
+          {selected.length ? `+${formatBytes(total)}` : "none selected"}
+        </span>
+      </div>
+      <p className="text-[9px] leading-4 text-slate-600">{note}</p>
+      <div className="max-h-36 space-y-1 overflow-y-auto pr-1">
+        {loras.map((lora) => (
+          <label
+            key={lora.path}
+            className="flex items-center justify-between gap-2 rounded-lg border border-white/5 bg-ink-950/50 px-2 py-1.5"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <input
+                type="checkbox"
+                checked={selected.includes(lora.path)}
+                onChange={() => onToggle(lora.path)}
+                className="h-3 w-3 shrink-0 accent-current text-violet-300"
+              />
+              <span className="min-w-0">
+                <span className="block truncate font-mono text-[10px] text-slate-300">
+                  {lora.path}
+                </span>
+                <span className="text-[8.5px] text-slate-600">
+                  {lora.quant}
+                  {lora.recommended ? " · recommended" : ""}
+                </span>
+              </span>
+            </span>
+            <span className="shrink-0 font-mono text-[9.5px] text-slate-500">
+              {formatBytes(lora.size)}
+            </span>
+          </label>
+        ))}
       </div>
     </div>
   );

@@ -4,15 +4,25 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-09
 
 ### Added
 
+- **Runtime LoRA hot-swap.** GGUF LoRA adapters can be attached to a compatible base model, given a scale from 0.00 to 2.00 and saved in the model bundle. Engine Settings gains an **On/Off** switch and a debounced scale slider with a **Live** badge; when the running llama.cpp build exposes `/lora-adapters`, the change applies to the live server and is written back to `settings.json` and the matching bundle without a restart. A new or removed adapter, an unsupported build, or another pending launch change falls back to **Apply & Restart**, and Janas hides the LoRA controls.
+- **Hugging Face LoRA discovery.** The Models view adds **All GGUFs / Base Models / LoRAs** filters, marks adapter repositories and reads the base model from `cardData` or the `base_model:*` tags. The pairing drawer lists compatible local adapters and can download one, and the library tray offers **Pair with Base Model**.
+- **Model details before download.** A **Details** button on every Hugging Face result opens the repository's model card beside the facts the search already has: description, licence, languages, datasets, base model, tags, downloads, likes, last update and the best build. The README is fetched only on demand with the saved token, cached for 10 minutes, capped and stripped of its YAML header; raw HTML is off and only http(s) links open. The drawer links to the full Hub page and carries its own Download button.
 - **A failed resume retries in the same chat.** A resumed chat whose run stops with **Error**, **Stopped**, **Budget reached**, **Stopped: no progress**, the step limit or a failed verification keeps `.MikroTitan/handoff.md` and now shows **Retry from handoff** above the composer. The button re-sends the resume prompt as an agent run in that chat even while the composer's Agent toggle is off, so the workspace, system prompt, collections and MCP scope stay as they are; a later **Completed** retry archives the file exactly like a first successful resume, and **Dismiss / Archive** still moves it to `handoff.bak.md` without retrying. Once any run in the chat has completed, the retry is not offered again because that run already archived the handoff.
 
 ### Fixed
 
+- **b13132 restores GPU KV offload for hybrid models.** The scheduler abort that forced LFM2, Qwen3.8 and other sliding-window or hybrid models onto the CPU is gone in b13132: the official Vulkan archive loaded an LFM2 24B MoE model at a 16K context with all 41 layers on Vulkan0, a 320 MiB Vulkan0 KV buffer and a 213.76 MiB compute buffer, and answered `/health`. The launch guard now trusts builds from b13132, keeps b12237–b13131 on the CPU, and reads both bounds from `compat.json` (`vulkan_broken_above_build` and `vulkan_fixed_in_build`).
+- **Hybrid models start, and LoRA adapters attach on current llama.cpp.** Two launch bugs stopped an LFM2 24B MoE model with its adapter. Current llama.cpp builds take `--lora-scaled FNAME:SCALE` as one comma-separated argument, but the app sent the older `<path> <scale>` pair, so the server exited at argument parsing before it loaded the model; the adapter now reads the spelling from the probed help text and sends the colon form when the build asks for it. The Vulkan KV-cache guard also recognised only sliding-window and recurrent models, so a model that mixes attention with short convolutions aborted in `ggml_backend_sched` before `/health`; the GGUF reader now treats `*.shortconv.*` metadata as a convolution hybrid and pins that launch to the CPU with `--device none`, where it loads.
+- **Model-card images load in the details drawer.** A card's screenshots and badges showed as empty gaps because the app's image policy blocks remote pictures. The backend now fetches each picture with the saved token, inside a 5 MiB cap and a 10-minute cache, and returns it to the drawer as inline data; the image policy stays closed, the token is sent only to Hugging Face hosts, links to local or private addresses are refused, and a picture that fails leaves a short placeholder instead of a broken icon.
 - **The library only names SSD streaming for `.jns` files.** A GGUF larger than RAM was labelled **SSD Stream (.jns)** — and, on a slow drive, **Exceeds RAM (Slow Disk)** with a streaming warning — even though llama.cpp cannot stream a GGUF. Its badge now reads **Exceeds RAM** in both streaming tiers and its tooltip names the compile step, while those streaming labels stay on Janas models that can actually stream from the SSD. The Hub download rows, the dialog's memory-estimate paragraph, the Auto-Tune notice and the library tooltips share the same format-aware copy.
+
+### Documentation
+
+- **The README documents LoRA adapters and model cards.** The highlights, model explorer, quickstart and IPC table now cover local and Hub adapter pairing, the live scale path with its restart fallback, and the on-demand model details drawer and `get_model_card`.
 
 ## [0.2.9] - 2026-12-07
 

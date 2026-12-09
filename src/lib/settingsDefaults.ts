@@ -28,6 +28,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   janas_kv_cache: "auto",
   llama_model_path: "",
   llama_mmproj_path: "",
+  llama_loras: [],
   llama_mtp_mode: "auto",
   llama_mtp_path: "",
   llama_draft_path: "",

@@ -82,6 +82,15 @@ pub fn vulkan_kv_offload_limit() -> u64 {
     VULKAN_KV_OFFLOAD_LIMIT.load(Ordering::Relaxed)
 }
 
+/// Set from `compat.json`'s `vulkan_fixed_in_build` and read by the llama
+/// adapter, so a build that fixes the scheduler abort can use Vulkan again.
+static VULKAN_KV_FIXED_IN_BUILD: AtomicU64 =
+    AtomicU64::new(crate::engines::llama::VULKAN_KV_FIXED_IN_BUILD);
+
+pub fn vulkan_kv_fixed_in_build() -> u64 {
+    VULKAN_KV_FIXED_IN_BUILD.load(Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupStatus {
@@ -1616,6 +1625,10 @@ pub struct CompatManifest {
     /// Highest build whose Vulkan KV offload is still trusted.
     #[serde(default)]
     pub vulkan_broken_above_build: Option<u64>,
+    /// First build after the broken range whose Vulkan KV offload is trusted
+    /// again. Absent or 0 keeps the built-in default.
+    #[serde(default)]
+    pub vulkan_fixed_in_build: Option<u64>,
 }
 
 /// Normalized, validated view of [CompatManifest].
@@ -1626,6 +1639,7 @@ pub struct CompatRules {
     pub recommended_tag: Option<String>,
     pub blocked_tags: Vec<String>,
     pub vulkan_limit: Option<u64>,
+    pub vulkan_fixed: Option<u64>,
 }
 
 /// Pure normalization so tests can exercise the manifest contract without a
@@ -1647,6 +1661,7 @@ fn compat_rules_from(manifest: &CompatManifest) -> CompatRules {
             .filter(|tag| !tag.is_empty()),
         blocked_tags,
         vulkan_limit: manifest.vulkan_broken_above_build.filter(|value| *value > 0),
+        vulkan_fixed: manifest.vulkan_fixed_in_build.filter(|value| *value > 0),
     }
 }
 
@@ -1660,6 +1675,9 @@ fn is_blocked_tag(rules: &CompatRules, tag: &str) -> bool {
 fn apply_compat_rules(rules: &CompatRules) {
     if let Some(limit) = rules.vulkan_limit {
         VULKAN_KV_OFFLOAD_LIMIT.store(limit, Ordering::Relaxed);
+    }
+    if let Some(fixed) = rules.vulkan_fixed {
+        VULKAN_KV_FIXED_IN_BUILD.store(fixed, Ordering::Relaxed);
     }
 }
 
@@ -2208,17 +2226,21 @@ mod tests {
             recommended_llama_tag: Some("  b12900 ".into()),
             blocked_llama_tags: vec![" b13000 ".into(), String::new(), "b13000".into()],
             vulkan_broken_above_build: Some(12_500),
+            vulkan_fixed_in_build: Some(13_132),
         });
         assert_eq!(rules.recommended_tag.as_deref(), Some("b12900"));
         assert_eq!(rules.blocked_tags, vec!["b13000".to_string()]);
         assert_eq!(rules.vulkan_limit, Some(12_500));
+        assert_eq!(rules.vulkan_fixed, Some(13_132));
 
         // A zero would disable the Vulkan KV guard entirely, so it is ignored.
         let zero = compat_rules_from(&CompatManifest {
             vulkan_broken_above_build: Some(0),
+            vulkan_fixed_in_build: Some(0),
             ..CompatManifest::default()
         });
         assert_eq!(zero.vulkan_limit, None);
+        assert_eq!(zero.vulkan_fixed, None);
     }
 
     #[test]

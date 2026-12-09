@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Boxes,
   Brain,
@@ -7,6 +7,7 @@ import {
   FolderInput,
   HardDrive,
   Link2,
+  Layers,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -37,11 +38,19 @@ import { ModelImportDialog } from "./ModelImportDialog";
 interface ModelLibraryViewProps {
   onUseModel: (path: string) => Promise<void>;
   onStartDownload: (request: DownloadRequest) => Promise<string>;
+  /** A base model path the download tray asked to pair, e.g. after a LoRA. */
+  pairTarget?: string | null;
+  onPairTargetHandled?: () => void;
+  /** Show a short message in the app-level toast area. */
+  onNotify?: (message: string) => void;
 }
 
 export function ModelLibraryView({
   onUseModel,
   onStartDownload,
+  pairTarget = null,
+  onPairTargetHandled,
+  onNotify,
 }: ModelLibraryViewProps) {
   const [models, setModels] = useState<LibraryModel[]>([]);
   const [loading, setLoading] = useState(true);
@@ -83,6 +92,39 @@ export function ModelLibraryView({
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // The download tray can ask for one base model's Pair drawer. Wait for the
+  // companion scan, then open the drawer instead of making the user hunt for
+  // the row.
+  const handledPairTarget = useRef<string | null>(null);
+  useEffect(() => {
+    if (!pairTarget || !companions) return;
+    if (handledPairTarget.current === pairTarget) return;
+    handledPairTarget.current = pairTarget;
+    const known = companions.pairings.find(
+      (entry) => entry.main.path === pairTarget,
+    );
+    if (known) {
+      setPairing(known);
+      onPairTargetHandled?.();
+      return;
+    }
+    let cancelled = false;
+    void api
+      .inspectModelCompanions(pairTarget)
+      .then((result) => {
+        if (!cancelled) setPairing(result);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err));
+      })
+      .finally(() => {
+        if (!cancelled) onPairTargetHandled?.();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pairTarget, companions, onPairTargetHandled]);
 
   const verify = async (model: LibraryModel) => {
     setVerifying(model.path);
@@ -160,6 +202,7 @@ export function ModelLibraryView({
         draft,
         8,
         mtp,
+        item.lora.bound,
       );
       await onUseModel(item.main.path);
     } catch (err) {
@@ -425,25 +468,38 @@ export function ModelLibraryView({
                         Pair
                       </button>
                     ) : null}
-                    <button
-                      type="button"
-                      title={
-                        model.format === "GGUF"
-                          ? "Load this GGUF with llama.cpp"
-                          : "Load this model with Janas"
-                      }
-                      onClick={async () => {
-                        setUsing(model.path);
-                        try {
-                          await onUseModel(model.path);
-                        } finally {
-                          setUsing(null);
-                        }
-                      }}
-                      className="rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[9px] text-slate-300 transition hover:bg-white/10"
-                    >
-                      {using === model.path ? "…" : "Use"}
-                    </button>
+                    {(() => {
+                      // A LoRA adapter cannot be launched; it only changes a
+                      // compatible base model.
+                      const loraOnly =
+                        model.lora ||
+                        companionByPath.get(model.path)?.role === "lora_adapter";
+                      return (
+                        <button
+                          type="button"
+                          disabled={loraOnly}
+                          title={
+                            loraOnly
+                              ? "Attach to a compatible base model via Pair"
+                              : model.format === "GGUF"
+                                ? "Load this GGUF with llama.cpp"
+                                : "Load this model with Janas"
+                          }
+                          onClick={async () => {
+                            if (loraOnly) return;
+                            setUsing(model.path);
+                            try {
+                              await onUseModel(model.path);
+                            } finally {
+                              setUsing(null);
+                            }
+                          }}
+                          className="rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[9px] text-slate-300 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          {using === model.path ? "…" : "Use"}
+                        </button>
+                      );
+                    })()}
                   </div>
                 </div>
               ))}
@@ -485,6 +541,7 @@ export function ModelLibraryView({
           onUse={onUseModel}
           onChanged={() => void refresh()}
           onStartDownload={onStartDownload}
+          onNotify={onNotify}
         />
       ) : null}
     </div>
@@ -507,6 +564,25 @@ function CompanionRowBadges({
   onQuickPair: () => void;
   onOpenPairing: () => void;
 }) {
+  if (info?.role === "lora_adapter" || model.lora) {
+    return (
+      <div className="mt-1 flex flex-wrap items-center gap-1">
+        <span
+          title="A LoRA adapter changes a base model's weights. It cannot run on its own."
+          className="inline-flex items-center gap-1 rounded border border-acid-400/20 bg-acid-400/5 px-1.5 py-0.5 text-[8px] text-acid-300/80"
+        >
+          <Layers className="h-2.5 w-2.5" /> LoRA
+        </span>
+        {info ? (
+          <span className="rounded border border-white/10 bg-white/5 px-1 py-0.5 font-mono text-[8px] text-slate-500">
+            {info.architecture ?? "architecture unknown"}
+            {info.adapter_alpha != null ? ` · alpha ${info.adapter_alpha}` : ""}
+          </span>
+        ) : null}
+      </div>
+    );
+  }
+
   if (!info) return null;
 
   if (info.role === "mmproj") {
@@ -539,9 +615,18 @@ function CompanionRowBadges({
 
   const visionReady = Boolean(pairing.vision.bound_path);
   const draftPaired = Boolean(pairing.draft.bound_path);
+  const loraCount = pairing.lora.bound.length;
 
   return (
     <div className="mt-1 flex flex-wrap items-center gap-1">
+      {loraCount > 0 ? (
+        <span
+          title={pairing.lora.message}
+          className="inline-flex items-center gap-1 rounded border border-acid-400/25 bg-acid-400/10 px-1.5 py-0.5 text-[8px] text-acid-200"
+        >
+          <Layers className="h-2.5 w-2.5" /> LoRA ×{loraCount}
+        </span>
+      ) : null}
       {info.role === "vision_main" ? (
         visionReady ? (
           <span className="inline-flex items-center gap-1 rounded border border-emerald-400/25 bg-emerald-400/10 px-1.5 py-0.5 text-[8px] text-emerald-300">

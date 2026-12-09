@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   Cpu,
   FolderOpen,
   HardDrive,
+  Layers,
   Loader2,
   MemoryStick,
   Pencil,
@@ -36,7 +37,10 @@ import {
 } from "../../lib/llamaHardening";
 import { shortcutLabel } from "../../lib/shortcuts";
 import { useBackendCapabilities } from "../../hooks/useBackendCapabilities";
-import { SAMPLING_PARAMETERS } from "../../lib/backendCapabilities";
+import {
+  SAMPLING_PARAMETERS,
+  supportsLiveLora,
+} from "../../lib/backendCapabilities";
 import type {
   AdapterWarningEvent,
   AgentPreferences,
@@ -46,6 +50,7 @@ import type {
   EnginePreferences,
   EngineStatus,
   EngineTelemetry,
+  LoraAttachment,
   Persona,
 } from "../../types";
 import { Slider } from "../ui/Slider";
@@ -72,8 +77,12 @@ interface EnginePanelProps {
   adapterWarning: AdapterWarningEvent | null;
   onDismissAdapterWarning: () => void;
   onOpenEngineSetup: () => void;
+  /** Open the Model Library so a bundle's LoRA adapters can be paired. */
+  onOpenModelLibrary: () => void;
   onSwitchEngine: (engine: EngineKind) => Promise<void>;
   onApplyEngineSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  /** Re-read settings.json after a command wrote it outside the UI queue. */
+  onRefreshSettings: () => Promise<void>;
   onRestartEngine: () => Promise<void>;
   onReset: (runtime: Partial<AppSettings>) => Promise<void>;
   agentPreferences: AgentPreferences;
@@ -129,6 +138,7 @@ interface EngineForm {
   llama_gpu_layers: number;
   llama_ctx_size: number;
   llama_mmproj_path: string;
+  llama_loras: LoraAttachment[];
   llama_mtp_mode: string;
   llama_mtp_path: string;
   llama_draft_path: string;
@@ -164,6 +174,7 @@ function formFrom(settings: AppSettings | null): EngineForm {
     llama_gpu_layers: settings?.llama_gpu_layers ?? -1,
     llama_ctx_size: settings?.llama_ctx_size ?? 16384,
     llama_mmproj_path: settings?.llama_mmproj_path ?? "",
+    llama_loras: settings?.llama_loras ?? [],
     llama_mtp_mode: settings?.llama_mtp_mode ?? "auto",
     llama_mtp_path: settings?.llama_mtp_path ?? "",
     llama_draft_path: settings?.llama_draft_path ?? "",
@@ -196,8 +207,10 @@ export function EnginePanel({
   adapterWarning,
   onDismissAdapterWarning,
   onOpenEngineSetup,
+  onOpenModelLibrary,
   onSwitchEngine,
   onApplyEngineSettings,
+  onRefreshSettings,
   onRestartEngine,
   onReset,
   agentPreferences,
@@ -674,8 +687,13 @@ export function EnginePanel({
             tuning={tuning}
             tuneNotice={tuneNotice}
             tuneSwitch={tuneSwitch}
+            supportsLiveLora={supportsLiveLora(capabilities)}
+            onLiveLoras={(loras) => onApplyEngineSettings({ llama_loras: loras })}
+            onRefreshSettings={onRefreshSettings}
+            onRestartEngine={onRestartEngine}
             onAutoTune={() => void autoTune()}
             onSwitchEngine={onSwitchEngine}
+            onOpenModelLibrary={onOpenModelLibrary}
           />
         ) : (
           <JanasEngineSection
@@ -1100,6 +1118,237 @@ const DEVICE_OPTIONS = [
   ["npu+gpu", "NPU + GPU"],
 ];
 
+/// Per-adapter scale rows. A build that answers `/lora-adapters` applies a
+/// slider change in place; an older build, a stopped engine or a rejected
+/// request offers one explicit Apply & Restart instead of interrupting the
+/// session on its own.
+function LoraLiveControls({
+  loras,
+  onChange,
+  supportsLive,
+  onLiveLoras,
+  onRefreshSettings,
+  onRestartEngine,
+}: {
+  loras: LoraAttachment[];
+  onChange: (loras: LoraAttachment[]) => void;
+  supportsLive: boolean;
+  onLiveLoras: (loras: LoraAttachment[]) => Promise<void>;
+  onRefreshSettings: () => Promise<void>;
+  onRestartEngine: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [restartNeeded, setRestartNeeded] = useState(false);
+  const timer = useRef<number | null>(null);
+  // The shared settings copy is re-read after the user stops moving a slider,
+  // not between requests, so a drag is never reset under the thumb.
+  const refreshTimer = useRef<number | null>(null);
+  // The newest scale list waits here while a POST is in flight, so a slow
+  // answer for an older scale can never land after a newer one.
+  const queued = useRef<LoraAttachment[] | null>(null);
+  const inFlight = useRef(false);
+  // A toggle-off keeps the user's tuned scale so toggling back on restores it
+  // instead of jumping to 1.0.
+  const lastEnabled = useRef(new Map<string, number>());
+
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      if (refreshTimer.current !== null) {
+        window.clearTimeout(refreshTimer.current);
+      }
+    },
+    [],
+  );
+
+  const scheduleRefresh = () => {
+    if (refreshTimer.current !== null) {
+      window.clearTimeout(refreshTimer.current);
+    }
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = null;
+      void onRefreshSettings();
+    }, 300);
+  };
+
+  const stopRefresh = () => {
+    if (refreshTimer.current !== null) {
+      window.clearTimeout(refreshTimer.current);
+      refreshTimer.current = null;
+    }
+  };
+
+  const send = async (next: LoraAttachment[]) => {
+    queued.current = next;
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setNotice(null);
+    try {
+      while (queued.current) {
+        const target = queued.current;
+        queued.current = null;
+        const result = await api.updateLiveLoraScales(target);
+        // A newer list arrived while this POST ran: skip its notice and let
+        // the loop send the newest state instead.
+        if (queued.current) continue;
+        if (result === "AppliedLive") {
+          setRestartNeeded(false);
+          setNotice("Updated LoRA scales live");
+          // The command wrote settings.json outside the UI save queue, so
+          // re-read the shared copy instead of saving a stale document. The
+          // delay keeps this refresh from resetting an active drag.
+          scheduleRefresh();
+        } else {
+          setRestartNeeded(true);
+          setNotice("Restart llama.cpp to apply these adapter changes.");
+        }
+      }
+    } catch (err) {
+      queued.current = null;
+      setRestartNeeded(true);
+      setNotice(errorMessage(err));
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  };
+
+  const setScale = (path: string, scale: number) => {
+    stopRefresh();
+    const next = loras.map((lora) =>
+      lora.path === path ? { ...lora, scale } : lora,
+    );
+    onChange(next);
+    if (scale > 0) lastEnabled.current.set(path, scale);
+    if (!supportsLive) {
+      setRestartNeeded(true);
+      return;
+    }
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => {
+      timer.current = null;
+      void send(next);
+    }, 150);
+  };
+
+  const toggle = (path: string) => {
+    const current = loras.find((lora) => lora.path === path);
+    if (!current) return;
+    stopRefresh();
+    // A pending slider send from before the toggle would put the old scale
+    // back, so it is dropped; the toggle sends the full new list instead.
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+    const enabled = current.scale > 0;
+    if (enabled) lastEnabled.current.set(path, current.scale);
+    const restored = lastEnabled.current.get(path) ?? 1;
+    const next = loras.map((lora) =>
+      lora.path === path ? { ...lora, scale: enabled ? 0 : restored } : lora,
+    );
+    onChange(next);
+    if (supportsLive) void send(next);
+    else setRestartNeeded(true);
+  };
+
+  const applyAndRestart = async () => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await onLiveLoras(loras);
+      await onRestartEngine();
+      setRestartNeeded(false);
+      // Restart errors surface through the engine status and chat error area,
+      // so this message only claims the save it performed.
+      setNotice("Adapter scales saved.");
+    } catch (err) {
+      setNotice(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-2">
+      <ul className="space-y-2">
+        {loras.map((lora) => {
+          const enabled = lora.scale > 0;
+          return (
+            <li key={lora.path} className="space-y-1">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={enabled}
+                  aria-label={`Enable ${basename(lora.path)}`}
+                  onClick={() => toggle(lora.path)}
+                  className={cn(
+                    "shrink-0 rounded border px-1 py-0.5 text-[8.5px] font-medium uppercase tracking-wider transition",
+                    enabled
+                      ? "border-acid-400/30 bg-acid-400/10 text-acid-200"
+                      : "border-white/10 bg-white/[0.03] text-slate-500",
+                  )}
+                >
+                  {enabled ? "On" : "Off"}
+                </button>
+                <span
+                  className="min-w-0 flex-1 truncate font-mono text-[9px] text-slate-400"
+                  title={lora.path}
+                >
+                  {basename(lora.path)}
+                </span>
+                <span className="shrink-0 font-mono text-[9px] text-acid-300/80">
+                  {lora.scale.toFixed(2)}
+                </span>
+              </div>
+              <input
+                type="range"
+                className="range-acid"
+                min={0}
+                max={2}
+                step={0.05}
+                value={lora.scale}
+                onChange={(event) =>
+                  setScale(lora.path, Number(event.target.value))
+                }
+                aria-label={`${basename(lora.path)} scale`}
+                title="0.00 mutes the adapter; 2.00 is the strongest scale"
+              />
+            </li>
+          );
+        })}
+      </ul>
+
+      {notice ? (
+        <p className="text-[9px] leading-4 text-slate-500">{notice}</p>
+      ) : null}
+
+      {restartNeeded ? (
+        <button
+          type="button"
+          onClick={() => void applyAndRestart()}
+          disabled={busy}
+          className="inline-flex items-center gap-1 rounded-lg border border-amber-400/30 bg-amber-400/10 px-2 py-1 text-[9.5px] font-medium text-amber-200 transition hover:bg-amber-400/20 disabled:opacity-40"
+        >
+          {busy ? (
+            <Loader2 className="h-3 w-3 animate-spin" />
+          ) : (
+            <Play className="h-3 w-3" />
+          )}
+          Apply &amp; Restart
+        </button>
+      ) : busy && supportsLive ? (
+        <p className="flex items-center gap-1 text-[9px] text-slate-500">
+          <Loader2 className="h-3 w-3 animate-spin" /> applying live
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function LlamaEngineSection({
   form,
   update,
@@ -1109,8 +1358,13 @@ function LlamaEngineSection({
   tuning,
   tuneNotice,
   tuneSwitch,
+  supportsLiveLora,
+  onLiveLoras,
+  onRefreshSettings,
+  onRestartEngine,
   onAutoTune,
   onSwitchEngine,
+  onOpenModelLibrary,
 }: {
   form: EngineForm;
   update: <K extends keyof EngineForm>(key: K, value: EngineForm[K]) => void;
@@ -1120,8 +1374,14 @@ function LlamaEngineSection({
   tuning: boolean;
   tuneNotice: string | null;
   tuneSwitch: boolean;
+  /** The running build answered `GET /lora-adapters`. */
+  supportsLiveLora: boolean;
+  onLiveLoras: (loras: LoraAttachment[]) => Promise<void>;
+  onRefreshSettings: () => Promise<void>;
+  onRestartEngine: () => Promise<void>;
   onAutoTune: () => void;
   onSwitchEngine: (engine: EngineKind) => Promise<void>;
+  onOpenModelLibrary: () => void;
 }) {
   const draftPath = form.llama_draft_path.trim();
   const projectorPath = form.llama_mmproj_path.trim();
@@ -1206,8 +1466,10 @@ function LlamaEngineSection({
     !mtpFallback &&
     Boolean(modelMtp?.mtp_head) &&
     !form.llama_mtp_path.trim();
+  const activeLoras = form.llama_loras.filter((lora) => lora.path.trim());
   const launchPreview = [
     projectorPath ? "--mmproj" : null,
+    activeLoras.length ? `--lora-scaled ×${activeLoras.length}` : null,
     activeSpec
       ? `--spec-type ${activeSpec}`
       : mtpFallback
@@ -1510,6 +1772,46 @@ function LlamaEngineSection({
           from another family is refused at launch; pair the matching one in
           Models → Library.
         </p>
+
+        {activeLoras.length ? (
+          <section className="space-y-1.5 rounded-lg border border-acid-400/20 bg-acid-400/[0.04] px-2.5 py-2">
+            <div className="flex items-center justify-between gap-2">
+              <p className="flex items-center gap-1.5 text-[10px] font-medium text-acid-200">
+                <Layers className="h-3 w-3" /> LoRA adapters ×{activeLoras.length}
+              </p>
+              <div className="flex items-center gap-1">
+                {supportsLiveLora ? (
+                  <span
+                    className="rounded border border-emerald-400/30 bg-emerald-400/10 px-1 py-0.5 text-[8.5px] font-medium uppercase tracking-wider text-emerald-300"
+                    title="This llama.cpp build changes loaded adapter scales through POST /lora-adapters"
+                  >
+                    Live
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={onOpenModelLibrary}
+                  title="Open the Model Library to swap adapters or change their scale"
+                  className="rounded-md border border-acid-400/25 bg-acid-400/10 px-1.5 py-0.5 text-[9px] text-acid-200 transition hover:bg-acid-400/20"
+                >
+                  Pair
+                </button>
+              </div>
+            </div>
+            <LoraLiveControls
+              loras={activeLoras}
+              onChange={(next) => update("llama_loras", next)}
+              supportsLive={supportsLiveLora}
+              onLiveLoras={onLiveLoras}
+              onRefreshSettings={onRefreshSettings}
+              onRestartEngine={onRestartEngine}
+            />
+            <p className="text-[9px] leading-4 text-slate-600">
+              Applied only to llama.cpp. A loaded adapter changes scale at
+              once; a new or removed adapter restarts the engine.
+            </p>
+          </section>
+        ) : null}
 
         <SectionTitle>Extra arguments</SectionTitle>
         <input

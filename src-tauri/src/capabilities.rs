@@ -16,7 +16,8 @@ use serde_json::Value;
 use tauri::State;
 
 use crate::{
-    engines::EngineSupervisor,
+    engine::EngineStatus,
+    engines::{EngineKind, EngineSupervisor},
     error::AppResult,
     settings::SettingsStore,
 };
@@ -41,13 +42,124 @@ const ENDPOINTS: [(&str, bool); 5] = [
     ("/v1/models", true),
 ];
 
+/// One adapter llama-server pre-loaded from its command line. The `id` comes
+/// from the server, so the studio never has to guess it from list order.
+#[derive(Debug, Clone)]
+pub struct LiveLoraAdapter {
+    pub id: u32,
+    pub path: String,
+}
+
 /// The conservative map used when the engine is stopped, unreachable, or does
 /// not advertise its sampling surface yet.
 pub fn fallback_capabilities() -> BTreeMap<String, bool> {
-    SAMPLING_PARAMETERS
+    let mut capabilities: BTreeMap<String, bool> = SAMPLING_PARAMETERS
         .iter()
         .map(|key| ((*key).to_string(), *key != "min_p"))
+        .collect();
+    capabilities.insert("supports_live_lora".into(), false);
+    capabilities
+}
+
+/// A comparison key that survives `~`, relative segments and symlinks, so the
+/// CLI path and the path the server reports always meet in the same place.
+pub fn lora_path_key(path: &str) -> String {
+    let expanded = crate::settings::expand_home(path.trim());
+    expanded
+        .canonicalize()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|_| expanded.to_string_lossy().to_string())
+}
+
+/// A `None` probe means 404, 405, a timeout or an unparsable body. An empty
+/// list means the endpoint exists but this launch passed no adapters. Neither
+/// case may advertise live control.
+pub fn has_live_lora_support(adapters: Option<&[LiveLoraAdapter]>) -> bool {
+    adapters.map(|list| !list.is_empty()).unwrap_or(false)
+}
+
+/// The server-assigned `path -> id` map. IDs are only ever taken from here.
+pub fn live_lora_id_map(adapters: &[LiveLoraAdapter]) -> BTreeMap<String, u32> {
+    adapters
+        .iter()
+        .map(|adapter| (lora_path_key(&adapter.path), adapter.id))
         .collect()
+}
+
+/// Decode `GET /lora-adapters`. A malformed document is not usable: a wrong id
+/// would change the wrong adapter, so one bad entry rejects the whole list.
+pub fn parse_live_lora_adapters(value: &Value) -> Option<Vec<LiveLoraAdapter>> {
+    let items = value.as_array()?;
+    let mut adapters = Vec::with_capacity(items.len());
+    for item in items {
+        let object = item.as_object()?;
+        let id = object.get("id")?.as_u64()?;
+        let path = object.get("path")?.as_str()?.trim();
+        if path.is_empty() {
+            return None;
+        }
+        adapters.push(LiveLoraAdapter {
+            id: u32::try_from(id).ok()?,
+            path: path.to_string(),
+        });
+    }
+    Some(adapters)
+}
+
+fn live_lora_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(450))
+        .timeout(Duration::from_millis(900))
+        .no_proxy()
+        .build()
+        .ok()
+}
+
+/// `GET /lora-adapters`. A 404, 405, timeout or malformed body all mean the
+/// same thing: this build has no live adapter API, so the caller falls back to
+/// a restart. Nothing is logged because a missing endpoint is not an error.
+pub async fn fetch_live_lora_adapters(
+    host: &str,
+    port: u16,
+    api_key: &str,
+) -> Option<Vec<LiveLoraAdapter>> {
+    let client = live_lora_client()?;
+    let url = format!("http://{}:{}/lora-adapters", host.trim(), port);
+    let mut request = client.get(url);
+    if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key.trim());
+    }
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    parse_live_lora_adapters(&response.json::<Value>().await.ok()?)
+}
+
+/// `POST /lora-adapters` with the full `[{id, scale}]` list.
+pub async fn post_live_lora_adapters(
+    host: &str,
+    port: u16,
+    api_key: &str,
+    body: &[Value],
+) -> Result<(), String> {
+    let client = live_lora_client().ok_or_else(|| "Could not build the HTTP client.".to_string())?;
+    let url = format!("http://{}:{}/lora-adapters", host.trim(), port);
+    let mut request = client.post(url).json(body);
+    if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key.trim());
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|err| format!("Could not reach llama.cpp to update LoRA scales: {err}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "llama.cpp refused the LoRA scale update (HTTP {}).",
+            response.status().as_u16()
+        ));
+    }
+    Ok(())
 }
 
 /// Query the active engine without blocking the UI thread. Every request has a
@@ -66,11 +178,30 @@ pub async fn get_backend_capabilities(
         .unwrap_or_else(|| settings.connect_host().to_string());
     let port = active.as_ref().map(|info| info.port).unwrap_or(settings.port);
 
-    Ok(detect_capabilities(&host, port, settings.api_key.trim())
+    // Only llama.cpp has the endpoint, only a ready child can answer it, and
+    // only a launch that passed adapters can report any. Janas is left alone.
+    let llama_ready = active
+        .as_ref()
+        .map(|info| info.kind == EngineKind::Llama)
+        .unwrap_or(false)
+        && supervisor.snapshot().await.status == EngineStatus::Ready
+        && (!settings.llama_loras.is_empty()
+            || settings.llama_extra_args.contains("--lora"));
+    let mut capabilities = detect_capabilities(&host, port, settings.api_key.trim())
         .await
-        .unwrap_or_else(fallback_capabilities))
+        .unwrap_or_else(fallback_capabilities);
+    if llama_ready {
+        let adapters = fetch_live_lora_adapters(&host, port, settings.api_key.trim()).await;
+        let supported = has_live_lora_support(adapters.as_deref());
+        capabilities.insert("supports_live_lora".into(), supported);
+    } else {
+        capabilities.insert("supports_live_lora".into(), false);
+    }
+
+    Ok(capabilities)
 }
 
+/// The sampling map, or `None` when no endpoint answered with sampling keys.
 async fn detect_capabilities(host: &str, port: u16, api_key: &str) -> Option<BTreeMap<String, bool>> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(450))
@@ -247,6 +378,101 @@ mod tests {
         assert_eq!(capabilities["temperature"], true);
         assert_eq!(capabilities["min_p"], false);
         assert_eq!(capabilities["top_k"], true);
+        assert_eq!(capabilities["supports_live_lora"], false);
+    }
+
+    #[test]
+    fn parses_the_server_adapter_list_into_a_path_id_map() {
+        let value = json!([
+            { "id": 0, "path": "/models/style.gguf", "scale": 1.0 },
+            { "id": 1, "path": "/models/tone.gguf", "scale": 0.5 }
+        ]);
+        let adapters = parse_live_lora_adapters(&value).expect("adapter list");
+        assert_eq!(adapters.len(), 2);
+        assert_eq!(adapters[1].id, 1);
+        let ids = live_lora_id_map(&adapters);
+        assert_eq!(ids.get(&lora_path_key("/models/style.gguf")), Some(&0));
+        assert_eq!(ids.get(&lora_path_key("/models/tone.gguf")), Some(&1));
+    }
+
+    #[test]
+    fn an_unsupported_probe_never_advertises_live_control() {
+        let one = parse_live_lora_adapters(&json!([
+            { "id": 0, "path": "/models/a.gguf", "scale": 1.0 }
+        ]))
+        .expect("adapter list");
+        assert!(has_live_lora_support(Some(&one)));
+        // A 404 or parse failure arrives as None; no adapters at launch is empty.
+        assert!(!has_live_lora_support(None));
+        assert!(!has_live_lora_support(Some(&[])));
+    }
+
+    #[test]
+    fn a_malformed_adapter_entry_rejects_the_whole_list() {
+        assert!(parse_live_lora_adapters(&json!({ "error": "not a list" })).is_none());
+        assert!(parse_live_lora_adapters(&json!([{ "path": "/a.gguf" }])).is_none());
+        assert!(
+            parse_live_lora_adapters(&json!([{ "id": 0, "path": "  " }])).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_lora_endpoint_reports_no_live_support() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake engine");
+        let port = listener.local_addr().expect("fake engine address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept lora probe");
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let body = r#"{"error":"not found"}"#;
+            let response = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        assert!(fetch_live_lora_adapters("127.0.0.1", port, "")
+            .await
+            .is_none());
+        server.join().expect("fake engine finished");
+    }
+
+    #[tokio::test]
+    async fn a_supported_endpoint_returns_the_loaded_adapters() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake engine");
+        let port = listener.local_addr().expect("fake engine address").port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept lora probe");
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request);
+            let request = String::from_utf8_lossy(&request);
+            assert!(request.starts_with("GET /lora-adapters "));
+            let body = r#"[{"id":7,"path":"/models/voice.gguf","scale":0.8}]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        let adapters = fetch_live_lora_adapters("127.0.0.1", port, "")
+            .await
+            .expect("adapter list");
+        assert_eq!(adapters.len(), 1);
+        assert_eq!(adapters[0].id, 7);
+        assert_eq!(adapters[0].path, "/models/voice.gguf");
+        server.join().expect("fake engine finished");
     }
 
     #[test]

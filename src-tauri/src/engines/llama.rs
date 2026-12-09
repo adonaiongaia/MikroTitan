@@ -11,6 +11,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::process::Command;
 
@@ -38,6 +39,18 @@ pub enum FlashSyntax {
     Choice,
 }
 
+/// How a build spells `--lora-scaled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoraScaledSyntax {
+    /// The build does not advertise `--lora-scaled`.
+    #[default]
+    None,
+    /// `--lora-scaled FNAME SCALE`: one adapter per flag, two arguments.
+    Separate,
+    /// `--lora-scaled FNAME:SCALE,...`: one flag, comma-separated pairs.
+    Joined,
+}
+
 /// Everything the adapter can learn from one `--help` snapshot.
 ///
 /// This is deliberately a pure value: parsing help text is the part of the
@@ -57,6 +70,10 @@ pub struct HelpCapabilities {
     pub top_k: bool,
     pub alias: bool,
     pub mmproj_flag: Option<&'static str>,
+    /// `--lora`: attach an adapter with the build's default scale of 1.0.
+    pub lora_flag: Option<&'static str>,
+    /// How this build spells `--lora-scaled`, if it has the flag.
+    pub lora_scaled: LoraScaledSyntax,
     pub moe_cache: bool,
     pub spec_type: bool,
     pub draft_model_flag: Option<&'static str>,
@@ -154,6 +171,27 @@ fn spec_type_lists(help: &str, choice: &str) -> bool {
     spec_type_tokens(help).iter().any(|token| token == choice)
 }
 
+/// Read the `--lora-scaled` spelling from its own help block. Current builds
+/// (b13107 among them) take `FNAME:SCALE` pairs separated by commas; older
+/// ones take `FNAME SCALE` as two arguments. Sending the wrong one makes the
+/// server exit at argument parsing, before it loads the model.
+fn lora_scaled_syntax(help: &str) -> LoraScaledSyntax {
+    if !advertises_option(help, "--lora-scaled") {
+        return LoraScaledSyntax::None;
+    }
+    let compact: String = option_block(help, "--lora-scaled")
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if compact.contains(":SCALE") {
+        LoraScaledSyntax::Joined
+    } else {
+        LoraScaledSyntax::Separate
+    }
+}
+
 /// The help text that belongs to one flag: from its first mention up to the
 /// next top-level option line. Wrapped descriptions (llama.cpp keeps them well
 /// under 80 columns) stay intact, while a later option's "auto" cannot leak in.
@@ -239,6 +277,8 @@ pub fn help_capabilities(help: &str, build: Option<u64>) -> HelpCapabilities {
         top_k: advertises(help, "--top-k"),
         alias: advertises(help, "--alias"),
         mmproj_flag: first_flag(help, &["--mmproj", "-mm"]),
+        lora_flag: first_live_flag(help, &["--lora"]),
+        lora_scaled: lora_scaled_syntax(help),
         moe_cache: advertises(help, "--moe-cache-mib")
             && advertises(help, "--moe-cache-cpu-share"),
         spec_type: advertises(help, "--spec-type"),
@@ -285,6 +325,10 @@ pub struct LlamaLayout {
     /// The flag this build uses for a multimodal projector, if it advertises
     /// vision support.
     pub mmproj_flag: Option<&'static str>,
+    /// `--lora`, the fallback syntax that always applies a scale of 1.0.
+    pub lora_flag: Option<&'static str>,
+    /// How this build takes a per-adapter scale on `--lora-scaled`.
+    pub lora_scaled: LoraScaledSyntax,
     /// This build advertises the PR #30966 MoE cache pipeline: host experts,
     /// a device-side cache, and CPU execution for the cache misses.
     pub moe_cache_cpu_share: bool,
@@ -733,22 +777,29 @@ fn guard_cpu_only_target(
 /// before the server can answer `/health`; upstream issue #29082 tracks it.
 pub const LAST_GOOD_VULKAN_KV_OFFLOAD_BUILD: u64 = 12_236;
 
-/// llama.cpp's Vulkan backend cannot schedule the KV cache of a
-/// sliding-window or recurrent-hybrid model when that cache lives in GPU
-/// memory:
+/// First llama.cpp build that schedules the same hybrid KV cache on Vulkan
+/// again. b13132 loaded an LFM2 24B MoE model with 20 of 41 layers on Vulkan0,
+/// a Vulkan0 KV buffer and a Vulkan0 compute buffer, then answered `/health`;
+/// b13107 aborted in `ggml_backend_sched` before the server bound its port.
+pub const VULKAN_KV_FIXED_IN_BUILD: u64 = 13_132;
+
+/// llama.cpp's Vulkan backend could not schedule the KV cache of a
+/// sliding-window, recurrent or convolution-hybrid model when that cache lived
+/// in GPU memory:
 ///
 /// `pre-allocated tensor (cache_k_l1 (view)) in a buffer (Vulkan0) that cannot
 /// run the operation (SET_ROWS)`
 ///
-/// The scheduler calls `GGML_ABORT`, so the server dies with SIGABRT before it
-/// binds the port and the app only sees an immediate exit. Qwen3.8 is one such
-/// hybrid model: its GGUF has recurrent layers and a full-attention interval
-/// instead of a sliding-window size. No KV flag avoids the abort, and `-nkvo`
-/// is not a free workaround: it leaves attention on the CPU while the weights
-/// stay on the GPU. On the Vulkan-only hosts this affects, running the whole
-/// model on the CPU measured roughly twice the throughput of that split
-/// (`--device none`), so the adapter drops GPU offload instead. Returns the
-/// warning that describes the substitution.
+/// The scheduler calls `GGML_ABORT`, so the server died with SIGABRT before it
+/// bound the port. The bug appeared in builds after b12236 and was fixed in
+/// b13132. Qwen3.8 is one such hybrid model: its GGUF has recurrent layers and
+/// a full-attention interval instead of a sliding-window size. On the affected
+/// builds no KV flag avoids the abort, and `-nkvo` is not a free workaround: it
+/// leaves attention on the CPU while the weights stay on the GPU. On the
+/// Vulkan-only hosts this affects, running the whole model on the CPU measured
+/// roughly twice the throughput of that split (`--device none`), so the adapter
+/// drops GPU offload instead. Returns the warning that describes the
+/// substitution.
 fn guard_vulkan_swa_kv_cache(
     args: &mut Vec<String>,
     settings: &AppSettings,
@@ -764,10 +815,15 @@ fn guard_vulkan_swa_kv_cache(
     if settings.llama_gpu_layers == 0 {
         return None;
     }
-    // The limit comes from `compat.json` when it is reachable, so a build that
+    // The bounds come from `compat.json` when it is reachable, so a build that
     // upstream fixes does not need an app release to become usable again.
     let limit = crate::provision::vulkan_kv_offload_limit();
-    if output.build.map(|build| build <= limit).unwrap_or(false) {
+    let fixed = crate::provision::vulkan_kv_fixed_in_build();
+    if output
+        .build
+        .map(|build| build <= limit || (fixed > 0 && build >= fixed))
+        .unwrap_or(false)
+    {
         return None;
     }
     // The user's own KV-cache or device flags always win over this fallback.
@@ -785,7 +841,8 @@ fn guard_vulkan_swa_kv_cache(
         return None;
     }
     let model = settings::expand_home(settings.llama_model_path.trim());
-    if !crate::gguf::has_vulkan_kv_cache_risk(&model.to_string_lossy()) {
+    let risk = crate::gguf::vulkan_kv_cache_risk(&model.to_string_lossy());
+    if risk == crate::gguf::VulkanKvRisk::None {
         return None;
     }
 
@@ -797,14 +854,18 @@ fn guard_vulkan_swa_kv_cache(
     } else {
         args.push("-nkvo".into());
     }
-    Some(match used_cpu {
-        true => format!(
-            "llama.cpp's Vulkan backend aborts while reserving the KV cache of sliding-window or recurrent-hybrid models when that cache is offloaded to the GPU (upstream issue #29082; b{limit} is the last known-good build). This launch runs the model on the CPU with `--device none`. Add `-nkvo` to Extra llama arguments to keep the weights on the GPU with a host KV cache. Do not add `-kvo`: forcing GPU KV offload reproduces this abort for this model."
-        ),
-        false => format!(
-            "llama.cpp's Vulkan backend aborts while reserving the KV cache of sliding-window or recurrent-hybrid models when that cache is offloaded to the GPU (upstream issue #29082; b{limit} is the last known-good build). This launch keeps the KV cache in system RAM with `-nkvo`. Do not add `-kvo`: forcing GPU KV offload reproduces this abort for this model."
-        ),
-    })
+    let action = match (used_cpu, risk) {
+        (true, crate::gguf::VulkanKvRisk::ConvHybrid) => {
+            "This launch runs the model on the CPU with `--device none`: for this model family a host KV cache does not help, and partial offload with or without `-nkvo` stops the same way."
+        }
+        (true, _) => {
+            "This launch runs the model on the CPU with `--device none`. Add `-nkvo` to Extra llama arguments to keep the weights on the GPU with a host KV cache."
+        }
+        (false, _) => "This launch keeps the KV cache in system RAM with `-nkvo`.",
+    };
+    Some(format!(
+        "llama.cpp's Vulkan backend aborts while reserving the KV cache of sliding-window or hybrid models when that cache is offloaded to the GPU (upstream issue #29082; b{limit} is the last known-good build). {action} Do not add `-kvo`: forcing GPU KV offload reproduces this abort for this model."
+    ))
 }
 
 /// Keep the multimodal projector on the CPU on Vulkan, even when the model
@@ -1066,6 +1127,8 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
                 top_k: false,
                 alias: false,
                 mmproj_flag,
+                lora_flag: caps.lora_flag,
+                lora_scaled: caps.lora_scaled,
                 moe_cache_cpu_share: false,
                 spec_type: false,
                 draft_model_flag: None,
@@ -1243,6 +1306,8 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
             top_k,
             alias,
             mmproj_flag,
+            lora_flag: caps.lora_flag,
+            lora_scaled: caps.lora_scaled,
             moe_cache_cpu_share,
             spec_type,
             draft_model_flag,
@@ -1285,6 +1350,20 @@ fn validate_spec_model(raw: &str, label: &str) -> AppResult<PathBuf> {
     Ok(path)
 }
 
+/// One `path:scale` entry for the comma-separated `--lora-scaled` list.
+/// llama.cpp splits that list on commas and each entry on every colon, so a
+/// path that contains either character cannot be expressed. Refuse it here
+/// with a clear message instead of letting the server fail at argument parsing.
+fn lora_scaled_entry(path: &Path, scale: f32) -> AppResult<String> {
+    let path = path.to_string_lossy();
+    if path.contains(',') || path.contains(':') {
+        return Err(AppError::message(format!(
+            "This llama-server build reads `--lora-scaled` as `path:scale` pairs separated by commas, so an adapter path cannot contain `,` or `:`. Move the adapter to a folder whose path has neither character: {path}"
+        )));
+    }
+    Ok(format!("{path}:{scale:.2}"))
+}
+
 fn build_args(
     settings: &AppSettings,
     layout: &LlamaLayout,
@@ -1310,6 +1389,16 @@ fn build_args(
         return Err(AppError::message(
             "llama-server needs a .gguf model. Convert or download a GGUF file first.",
         ));
+    }
+    // A LoRA adapter is weights for a base model, not a model. Refuse it even
+    // when it reaches the launch path from outside the Library UI.
+    if let Ok(info) = crate::companions::inspect_gguf_metadata(&model.to_string_lossy()) {
+        if info.role == crate::companions::ModelRole::LoraAdapter {
+            return Err(AppError::message(format!(
+                "{} is a LoRA adapter, not a base model. Attach it to a compatible model in Models → Library → Pair.",
+                info.file_name
+            )));
+        }
     }
 
     let raw_mmproj = settings.llama_mmproj_path.trim();
@@ -1376,6 +1465,93 @@ fn build_args(
             .iter()
             .any(|argument| argument == flag || argument.starts_with(&format!("{flag}=")))
     };
+
+    // GGUF LoRA adapters. Current llama.cpp builds take one `--lora-scaled`
+    // flag with comma-separated `path:scale` pairs; older builds take
+    // `--lora-scaled <path> <scale>` per adapter; the oldest only know
+    // `--lora <path>`, which always means scale 1.0. The probed help text
+    // decides which spelling is sent. An adapter is never loaded without a
+    // scale the build cannot honour, and a build with neither flag gets a
+    // warning instead of a failed launch.
+    let lora_attachments = settings::normalize_llama_loras(&settings.llama_loras);
+    let extra_sets_lora = extra_has("--lora") || extra_has("--lora-scaled");
+    if !lora_attachments.is_empty() {
+        let mut resolved: Vec<(PathBuf, f32)> = Vec::new();
+        for attachment in &lora_attachments {
+            let path = settings::expand_home(&attachment.path);
+            if !path.is_file() {
+                return Err(AppError::message(format!(
+                    "The attached LoRA adapter does not exist: {}. Attach it in Models → Library → Pair, or remove it from the bundle.",
+                    path.display()
+                )));
+            }
+            if !path
+                .extension()
+                .map(|extension| extension.eq_ignore_ascii_case("gguf"))
+                .unwrap_or(false)
+            {
+                return Err(AppError::message(format!(
+                    "The attached LoRA adapter must be a .gguf file: {}",
+                    path.display()
+                )));
+            }
+            if let Some(problem) = crate::companions::lora_pair_problem(
+                &model.to_string_lossy(),
+                &path.to_string_lossy(),
+            ) {
+                return Err(AppError::message(format!(
+                    "The LoRA adapter {} cannot be loaded with this model: {problem}. Attach an adapter for the same architecture in Library, or remove it.",
+                    path.display()
+                )));
+            }
+            let scale = if attachment.scale.is_finite() {
+                attachment.scale.clamp(0.0, 2.0)
+            } else {
+                1.0
+            };
+            resolved.push((path, scale));
+        }
+        if !extra_sets_lora {
+            match layout.lora_scaled {
+                LoraScaledSyntax::Joined => {
+                    let entries = resolved
+                        .iter()
+                        .map(|(path, scale)| lora_scaled_entry(path, *scale))
+                        .collect::<AppResult<Vec<_>>>()?;
+                    args.push("--lora-scaled".into());
+                    args.push(entries.join(","));
+                }
+                LoraScaledSyntax::Separate => {
+                    for (path, scale) in &resolved {
+                        args.push("--lora-scaled".into());
+                        args.push(path.to_string_lossy().to_string());
+                        args.push(format!("{scale:.2}"));
+                    }
+                }
+                LoraScaledSyntax::None => {
+                    if layout.lora_flag.is_some() {
+                        for (path, scale) in &resolved {
+                            args.push("--lora".into());
+                            args.push(path.to_string_lossy().to_string());
+                            if (*scale - 1.0).abs() > f32::EPSILON {
+                                warnings.push(format!(
+                                    "This llama-server build does not advertise `--lora-scaled`, so the requested scale {scale:.2} cannot be applied. {} was attached with the build's fixed scale of 1.0. Update llama.cpp in Settings → llama.cpp to use per-adapter scales.",
+                                    path.file_name()
+                                        .map(|name| name.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| "The LoRA adapter".into())
+                                ));
+                            }
+                        }
+                    } else {
+                        warnings.push(format!(
+                            "This llama-server build advertises neither `--lora` nor `--lora-scaled`, so {} attached LoRA adapter(s) will not be loaded. Update llama.cpp in Settings → llama.cpp.",
+                            resolved.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(flag) = layout.ctx_flag {
         let ctx = settings.llama_ctx_size.clamp(512, 1_048_576);
@@ -1818,6 +1994,59 @@ fn round4(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
 
+/// What happened to a runtime adapter change. The webview gets the exact
+/// variant name, so a live update never has to be inferred from a string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LoraApplyResult {
+    /// The server accepted the new scales and the session kept its context.
+    AppliedLive,
+    /// The change needs a supervised restart: a new or removed adapter.
+    RestartRequired,
+}
+
+/// Build the `POST /lora-adapters` body from the adapters the server reported.
+///
+/// IDs always come from `loaded`, never from list order. `Err(RestartRequired)`
+/// means the requested set differs from the loaded set in either direction, so
+/// the server cannot apply it without a new launch with the new `--lora` flags.
+/// A loaded adapter missing from the request is never muted silently: removing
+/// a CLI flag is a restart, not a scale update.
+pub fn plan_live_lora_update(
+    loaded: &[crate::capabilities::LiveLoraAdapter],
+    requested: &[crate::companions::LoraAttachment],
+) -> Result<Vec<serde_json::Value>, LoraApplyResult> {
+    if requested.is_empty() || loaded.is_empty() {
+        return Err(LoraApplyResult::RestartRequired);
+    }
+    let loaded_ids = crate::capabilities::live_lora_id_map(loaded);
+    let mut wanted = std::collections::BTreeMap::new();
+    for attachment in requested {
+        let key = crate::capabilities::lora_path_key(&attachment.path);
+        if !loaded_ids.contains_key(&key) {
+            return Err(LoraApplyResult::RestartRequired);
+        }
+        let scale = if attachment.scale.is_finite() {
+            attachment.scale.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        wanted.insert(key, scale);
+    }
+    if wanted.len() != loaded.len() {
+        return Err(LoraApplyResult::RestartRequired);
+    }
+    Ok(loaded
+        .iter()
+        .map(|adapter| {
+            let scale = wanted
+                .get(&crate::capabilities::lora_path_key(&adapter.path))
+                .copied()
+                .unwrap_or(0.0);
+            serde_json::json!({ "id": adapter.id, "scale": scale })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1850,6 +2079,25 @@ mod tests {
         bytes.extend(4u64.to_le_bytes());
         bytes.extend([1u8, 1, 1, 0]);
         std::fs::write(path, bytes).expect("write hybrid gguf");
+    }
+
+    /// The metadata shape of an LFM2 MoE model: attention blocks mixed with
+    /// short convolutions, and no sliding window.
+    fn write_shortconv_gguf(path: &Path) {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(2u64.to_le_bytes());
+        for (key, value) in [
+            ("lfm2moe.block_count", 40u32),
+            ("lfm2moe.shortconv.l_cache", 3u32),
+        ] {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.as_bytes());
+            bytes.extend(4u32.to_le_bytes()); // uint32
+            bytes.extend(value.to_le_bytes());
+        }
+        std::fs::write(path, bytes).expect("write shortconv gguf");
     }
 
     fn vulkan_probe(build: u64) -> ProbeOutput {
@@ -1904,6 +2152,48 @@ mod tests {
             vec!["--device".to_string(), "none".to_string()]
         );
         assert!(warning.expect("warning").contains("#29082"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn vulkan_short_convolution_models_run_on_the_cpu_until_b13132() {
+        let path = std::env::temp_dir().join(format!(
+            "janas-llama-lfm2-{}.gguf",
+            std::process::id()
+        ));
+        write_shortconv_gguf(&path);
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = path.to_string_lossy().to_string();
+        settings.llama_gpu_layers = -1;
+
+        let mut args = vec![
+            "--model".to_string(),
+            "model.gguf".to_string(),
+            "--n-gpu-layers".to_string(),
+            "auto".to_string(),
+        ];
+        let warning = guard_vulkan_swa_kv_cache(&mut args, &settings, &vulkan_probe(13_107))
+            .expect("warning");
+
+        assert_eq!(
+            args[args.len() - 2..].to_vec(),
+            vec!["--device".to_string(), "none".to_string()]
+        );
+        assert!(warning.contains("--device none"));
+        assert!(
+            warning.contains("does not help") && warning.contains("`-nkvo`"),
+            "the hint must warn that a host KV cache does not help: {warning}"
+        );
+
+        // b13132 schedules the same cache on Vulkan again, so it is untouched.
+        let mut fixed_args = vec!["--model".to_string(), "model.gguf".to_string()];
+        assert!(
+            guard_vulkan_swa_kv_cache(&mut fixed_args, &settings, &vulkan_probe(13_132)).is_none()
+        );
+        assert_eq!(
+            fixed_args,
+            vec!["--model".to_string(), "model.gguf".to_string()]
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -1980,9 +2270,11 @@ mod tests {
         assert!(guard_vulkan_swa_kv_cache(&mut args, &settings, &vulkan_probe(12_387)).is_none());
         assert_eq!(args, vec!["--model".to_string()]);
 
-        // Neither does the last known-good build.
+        // Neither does the last known-good build, nor the build that fixed
+        // the scheduler abort.
         write_gguf(&path, Some(512));
         assert!(guard_vulkan_swa_kv_cache(&mut args, &settings, &vulkan_probe(12_236)).is_none());
+        assert!(guard_vulkan_swa_kv_cache(&mut args, &settings, &vulkan_probe(13_132)).is_none());
 
         // An explicit llama.cpp flag wins over the adapter default.
         for override_args in ["-kvo", "-nkvo", "--device Vulkan0"] {
@@ -2015,6 +2307,8 @@ mod tests {
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
+            lora_flag: None,
+            lora_scaled: LoraScaledSyntax::None,
             moe_cache_cpu_share: false,
             spec_type: false,
             draft_model_flag: None,
@@ -2467,6 +2761,8 @@ mod tests {
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
+            lora_flag: None,
+            lora_scaled: LoraScaledSyntax::None,
             moe_cache_cpu_share: false,
             spec_type: false,
             draft_model_flag: None,
@@ -2512,6 +2808,8 @@ mod tests {
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
+            lora_flag: None,
+            lora_scaled: LoraScaledSyntax::None,
             moe_cache_cpu_share: false,
             spec_type: false,
             draft_model_flag: None,
@@ -2563,6 +2861,8 @@ mod tests {
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
+            lora_flag: None,
+            lora_scaled: LoraScaledSyntax::None,
             moe_cache_cpu_share: false,
             spec_type: false,
             draft_model_flag: None,
@@ -2684,6 +2984,8 @@ mod tests {
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
+            lora_flag: None,
+            lora_scaled: LoraScaledSyntax::None,
             moe_cache_cpu_share: false,
             spec_type: true,
             draft_model_flag: Some("--spec-draft-model"),
@@ -2890,6 +3192,8 @@ mod tests {
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
+            lora_flag: None,
+            lora_scaled: LoraScaledSyntax::None,
             moe_cache_cpu_share: true,
             spec_type: false,
             draft_model_flag: None,
@@ -2938,6 +3242,8 @@ mod tests {
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
+            lora_flag: None,
+            lora_scaled: LoraScaledSyntax::None,
             moe_cache_cpu_share: true,
             spec_type: false,
             draft_model_flag: None,
@@ -2986,6 +3292,8 @@ mod tests {
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
+            lora_flag: None,
+            lora_scaled: LoraScaledSyntax::None,
             moe_cache_cpu_share: false,
             spec_type: false,
             draft_model_flag: None,
@@ -3137,5 +3445,373 @@ mod tests {
         let warning = guard_mmproj_cpu(&mut gpu, &settings, &output).expect("warning");
         assert_eq!(gpu.last().map(String::as_str), Some("--no-mmproj-offload"));
         assert!(warning.contains("Remove `--no-mmproj-offload`"));
+    }
+
+    fn write_lora_gguf(path: &Path, architecture: &str) {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        for (key, value) in [
+            ("general.type", "adapter"),
+            ("adapter.type", "lora"),
+            ("general.architecture", architecture),
+        ] {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.as_bytes());
+            bytes.extend(8u32.to_le_bytes()); // string
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.as_bytes());
+        }
+        std::fs::write(path, bytes).expect("write lora gguf");
+    }
+
+    fn write_base_gguf(path: &Path, architecture: &str) {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        for (key, value) in [
+            ("general.type", "model"),
+            ("general.architecture", architecture),
+            ("tokenizer.ggml.model", "llama"),
+        ] {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.as_bytes());
+            bytes.extend(8u32.to_le_bytes());
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.as_bytes());
+        }
+        // One tensor so the header declares a real weight set.
+        let name = "token_embd.weight";
+        bytes.extend((name.len() as u64).to_le_bytes());
+        bytes.extend(name.as_bytes());
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(8u64.to_le_bytes());
+        bytes.extend(2u64.to_le_bytes());
+        bytes.extend(12u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        std::fs::write(path, bytes).expect("write base gguf");
+    }
+
+    fn lora_layout(help: &str) -> LlamaLayout {
+        let output = ProbeOutput {
+            help_text: help.into(),
+            build: Some(12_800),
+            ..ProbeOutput::default()
+        };
+        layout_for(&output, &AppSettings::default()).0
+    }
+
+    #[test]
+    fn lora_scaled_syntax_follows_the_help_block() {
+        // b6047: two arguments, repeatable.
+        let old = "--model FNAME\n--lora-scaled FNAME SCALE\n                                        path to LoRA adapter with user defined scaling (can be repeated to use multiple adapters)\n--lora FNAME\n";
+        assert_eq!(lora_scaled_syntax(old), LoraScaledSyntax::Separate);
+
+        // b12853 and later: one comma-separated `FNAME:SCALE` list, wrapped
+        // over two lines in the real help text.
+        let current = "--model FNAME\n--lora-scaled FNAME:SCALE,...           path to LoRA adapter with user defined scaling (format:\n                                        FNAME:SCALE,...)\n                                        note: use comma-separated values\n--lora FNAME\n";
+        assert_eq!(lora_scaled_syntax(current), LoraScaledSyntax::Joined);
+
+        // A build without the flag, and a removal notice.
+        assert_eq!(
+            lora_scaled_syntax("--model FNAME\n--lora FNAME\n"),
+            LoraScaledSyntax::None
+        );
+        assert_eq!(
+            lora_scaled_syntax(
+                "--lora-scaled FNAME SCALE\n                                        the argument has been removed. use --lora\n"
+            ),
+            LoraScaledSyntax::None
+        );
+    }
+
+    #[test]
+    fn a_joined_lora_entry_refuses_separators_in_the_path() {
+        assert_eq!(
+            lora_scaled_entry(Path::new("/models/style.gguf"), 0.5).expect("entry"),
+            "/models/style.gguf:0.50"
+        );
+        for path in ["/models/a,b.gguf", "/models/a:b.gguf"] {
+            let error = lora_scaled_entry(Path::new(path), 0.5)
+                .expect_err("a separator in the path must be refused");
+            assert!(
+                error.to_string().contains("cannot contain"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn lora_attachments_use_lora_scaled_when_the_build_advertises_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-llama-lora-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let main = dir.join("main.gguf");
+        let first = dir.join("first-style.lora.gguf");
+        let second = dir.join("second-style.lora.gguf");
+        write_base_gguf(&main, "llama");
+        write_lora_gguf(&first, "llama");
+        write_lora_gguf(&second, "llama");
+
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = main.to_string_lossy().to_string();
+        settings.llama_loras = vec![
+            crate::companions::LoraAttachment {
+                path: first.to_string_lossy().to_string(),
+                scale: 0.5,
+            },
+            crate::companions::LoraAttachment {
+                path: second.to_string_lossy().to_string(),
+                scale: 1.2,
+            },
+        ];
+
+        let layout = lora_layout(
+            "--model FNAME\n--lora-scaled FNAME SCALE\n--lora FNAME\n--ctx-size N\n",
+        );
+        let (args, warnings) = build_args(&settings, &layout).expect("args");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            args.iter().filter(|argument| *argument == "--lora-scaled").count(),
+            2
+        );
+        assert!(!args.iter().any(|argument| *argument == "--lora"));
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(&format!("--lora-scaled {} 0.50", first.display())),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(&format!("--lora-scaled {} 1.20", second.display())),
+            "{joined}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lora_attachments_use_the_colon_spelling_on_current_builds() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-llama-lora-colon-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let main = dir.join("main.gguf");
+        let first = dir.join("first-style.lora.gguf");
+        let second = dir.join("second-style.lora.gguf");
+        write_base_gguf(&main, "llama");
+        write_lora_gguf(&first, "llama");
+        write_lora_gguf(&second, "llama");
+
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = main.to_string_lossy().to_string();
+        settings.llama_loras = vec![
+            crate::companions::LoraAttachment {
+                path: first.to_string_lossy().to_string(),
+                scale: 0.5,
+            },
+            crate::companions::LoraAttachment {
+                path: second.to_string_lossy().to_string(),
+                scale: 1.2,
+            },
+        ];
+
+        // The b13107 help block: one flag, comma-separated `FNAME:SCALE`
+        // pairs. The old three-argument form exits at argument parsing.
+        let layout = lora_layout(
+            "--model FNAME\n--lora-scaled FNAME:SCALE,...           path to LoRA adapter with user defined scaling (format:\n                                        FNAME:SCALE,...)\n                                        note: use comma-separated values\n--lora FNAME\n--ctx-size N\n",
+        );
+        let (args, warnings) = build_args(&settings, &layout).expect("args");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            args.iter().filter(|argument| *argument == "--lora-scaled").count(),
+            1
+        );
+        let index = args
+            .iter()
+            .position(|argument| argument == "--lora-scaled")
+            .expect("flag");
+        assert_eq!(
+            args[index + 1],
+            format!("{}:0.50,{}:1.20", first.display(), second.display())
+        );
+        assert!(!args.iter().any(|argument| *argument == "--lora"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_build_without_lora_scaled_falls_back_to_lora_and_warns() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-llama-lora-fallback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let main = dir.join("main.gguf");
+        let adapter = dir.join("style.lora.gguf");
+        write_base_gguf(&main, "llama");
+        write_lora_gguf(&adapter, "llama");
+
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = main.to_string_lossy().to_string();
+        settings.llama_loras = vec![crate::companions::LoraAttachment {
+            path: adapter.to_string_lossy().to_string(),
+            scale: 0.5,
+        }];
+
+        // Only `--lora` is advertised: the adapter loads at the fixed 1.0 and
+        // the launch explains why the scale could not be applied.
+        let layout = lora_layout("--model FNAME\n--lora FNAME\n");
+        let (args, warnings) = build_args(&settings, &layout).expect("args");
+        assert_eq!(args.iter().filter(|argument| *argument == "--lora").count(), 1);
+        assert!(!args.iter().any(|argument| *argument == "--lora-scaled"));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("does not advertise `--lora-scaled`")),
+            "{warnings:?}"
+        );
+
+        // A 1.0 scale needs no warning.
+        settings.llama_loras[0].scale = 1.0;
+        let (args, warnings) = build_args(&settings, &layout).expect("args");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(args.iter().filter(|argument| *argument == "--lora").count(), 1);
+
+        // Neither flag: skip the adapters and say so.
+        let layout = lora_layout("--model FNAME\n");
+        let (args, warnings) = build_args(&settings, &layout).expect("args");
+        assert!(!args
+            .iter()
+            .any(|argument| *argument == "--lora" || *argument == "--lora-scaled"));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("neither `--lora` nor `--lora-scaled`")),
+            "{warnings:?}"
+        );
+
+        // An explicit adapter in Extra llama arguments is respected and is
+        // never duplicated by the adapter-generated flags.
+        settings.llama_extra_args = format!("--lora {}", adapter.display());
+        let layout = lora_layout(
+            "--model FNAME\n--lora-scaled FNAME SCALE\n--lora FNAME\n",
+        );
+        let (args, _) = build_args(&settings, &layout).expect("args");
+        assert_eq!(args.iter().filter(|argument| *argument == "--lora").count(), 1);
+        assert!(!args.iter().any(|argument| *argument == "--lora-scaled"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lora_for_another_architecture_refuses_to_launch() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-llama-lora-mismatch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let main = dir.join("main.gguf");
+        let adapter = dir.join("qwen-style.lora.gguf");
+        write_base_gguf(&main, "llama");
+        write_lora_gguf(&adapter, "qwen2");
+
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = main.to_string_lossy().to_string();
+        settings.llama_loras = vec![crate::companions::LoraAttachment {
+            path: adapter.to_string_lossy().to_string(),
+            scale: 1.0,
+        }];
+
+        let layout = lora_layout("--model FNAME\n--lora-scaled FNAME SCALE\n");
+        let error = build_args(&settings, &layout).expect_err("mismatch must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("Architecture mismatch: qwen2 vs llama"),
+            "{message}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_a_scale_body_with_the_server_ids_and_a_muted_adapter() {
+        let first = std::env::temp_dir().join("janas-live-style.gguf");
+        let second = std::env::temp_dir().join("janas-live-tone.gguf");
+        let loaded = vec![
+            crate::capabilities::LiveLoraAdapter {
+                id: 4,
+                path: first.to_string_lossy().to_string(),
+            },
+            crate::capabilities::LiveLoraAdapter {
+                id: 9,
+                path: second.to_string_lossy().to_string(),
+            },
+        ];
+        let requested = vec![
+            crate::companions::LoraAttachment {
+                path: first.to_string_lossy().to_string(),
+                scale: 0.75,
+            },
+            crate::companions::LoraAttachment {
+                path: second.to_string_lossy().to_string(),
+                scale: 0.0,
+            },
+        ];
+
+        let body = plan_live_lora_update(&loaded, &requested).expect("live body");
+        assert_eq!(
+            body,
+            vec![
+                serde_json::json!({ "id": 4, "scale": 0.75 }),
+                serde_json::json!({ "id": 9, "scale": 0.0 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_or_removed_adapter_requires_a_restart() {
+        let first = std::env::temp_dir().join("janas-live-known.gguf");
+        let fresh = std::env::temp_dir().join("janas-live-new.gguf");
+        let loaded = vec![crate::capabilities::LiveLoraAdapter {
+            id: 0,
+            path: first.to_string_lossy().to_string(),
+        }];
+
+        // A path that was not loaded at launch cannot be hot-swapped in.
+        assert_eq!(
+            plan_live_lora_update(
+                &loaded,
+                &[crate::companions::LoraAttachment {
+                    path: fresh.to_string_lossy().to_string(),
+                    scale: 1.0,
+                }],
+            ),
+            Err(LoraApplyResult::RestartRequired)
+        );
+
+        // Removing a loaded adapter is a launch change, not a mute.
+        let second = std::env::temp_dir().join("janas-live-second.gguf");
+        let two = vec![
+            loaded[0].clone(),
+            crate::capabilities::LiveLoraAdapter {
+                id: 1,
+                path: second.to_string_lossy().to_string(),
+            },
+        ];
+        assert_eq!(
+            plan_live_lora_update(
+                &two,
+                &[crate::companions::LoraAttachment {
+                    path: first.to_string_lossy().to_string(),
+                    scale: 1.0,
+                }],
+            ),
+            Err(LoraApplyResult::RestartRequired)
+        );
     }
 }

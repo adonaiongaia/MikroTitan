@@ -8,6 +8,7 @@
 use std::{
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
+    path::PathBuf,
 };
 
 use serde::Serialize;
@@ -72,10 +73,24 @@ struct Metadata {
     chat_template: Option<String>,
     sliding_window: bool,
     hybrid_attention: bool,
+    short_conv: bool,
 }
 
 /// Read only the metadata header of a GGUF model.
 pub fn inspect(path: &str) -> AppResult<GgufModelInfo> {
+    let (expanded, metadata) = inspect_metadata(path)?;
+    Ok(GgufModelInfo {
+        path: expanded.to_string_lossy().to_string(),
+        architecture: metadata.architecture,
+        layer_count: metadata.layer_count,
+        sliding_window: metadata.sliding_window,
+        hybrid_attention: metadata.hybrid_attention,
+    })
+}
+
+/// Open the file and decode its metadata header. The launch guard needs the
+/// short-convolution flag, which is not part of the public model info.
+fn inspect_metadata(path: &str) -> AppResult<(PathBuf, Metadata)> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(AppError::message(
@@ -103,14 +118,7 @@ pub fn inspect(path: &str) -> AppResult<GgufModelInfo> {
             expanded.display()
         ))
     })?;
-
-    Ok(GgufModelInfo {
-        path: expanded.to_string_lossy().to_string(),
-        architecture: metadata.architecture,
-        layer_count: metadata.layer_count,
-        sliding_window: metadata.sliding_window,
-        hybrid_attention: metadata.hybrid_attention,
-    })
+    Ok((expanded, metadata))
 }
 
 /// Best-effort helper used when settings are loaded or saved. A malformed or
@@ -119,15 +127,29 @@ pub fn layer_count(path: &str) -> Option<u32> {
     inspect(path).ok().and_then(|info| info.layer_count)
 }
 
-/// True when the model's KV cache cannot be scheduled in a Vulkan buffer by
-/// the llama.cpp backend. Sliding-window models declare
-/// `<architecture>.attention.sliding_window`; hybrid models such as Qwen3.8
-/// declare recurrent layers and a full-attention interval instead. Both need
-/// the launch adapter to keep the KV cache on the host.
-pub fn has_vulkan_kv_cache_risk(path: &str) -> bool {
-    inspect(path)
-        .map(|info| info.sliding_window || info.hybrid_attention)
-        .unwrap_or(false)
+/// Why a model's KV cache cannot be scheduled in a Vulkan buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VulkanKvRisk {
+    /// Every attention layer has a plain, uniform KV cache.
+    None,
+    /// `<architecture>.attention.sliding_window` bounds the cache.
+    SlidingWindow,
+    /// Recurrent blocks or a full-attention interval sit between the attention
+    /// layers (Qwen3.8). A host KV cache can still be worth trying.
+    Hybrid,
+    /// Short convolutions sit between the attention layers (LFM2). A host KV
+    /// cache does not help: `-nkvo` and partial offload stop the same way.
+    ConvHybrid,
+}
+
+/// Classify the model's KV cache for the Vulkan launch guard.
+pub fn vulkan_kv_cache_risk(path: &str) -> VulkanKvRisk {
+    match inspect_metadata(path) {
+        Ok((_, metadata)) if metadata.short_conv => VulkanKvRisk::ConvHybrid,
+        Ok((_, metadata)) if metadata.sliding_window => VulkanKvRisk::SlidingWindow,
+        Ok((_, metadata)) if metadata.hybrid_attention => VulkanKvRisk::Hybrid,
+        _ => VulkanKvRisk::None,
+    }
 }
 
 /// Read the small pieces of GGUF metadata the model-library badges need. A
@@ -217,6 +239,17 @@ fn read_metadata<R: Read + Seek>(reader: &mut R) -> Result<Metadata, String> {
                         metadata.sliding_window = true;
                     }
                 }
+            }
+            continue;
+        }
+
+        // LFM2 and its MoE variant keep a KV cache only for their attention
+        // blocks and turn the other blocks into short convolutions. The
+        // Vulkan scheduler refuses that mixed layout the same way it refuses
+        // a sliding window.
+        if key.contains("shortconv.") {
+            if read_unsigned_value(reader, value_type)?.unwrap_or(0) > 0 {
+                metadata.short_conv = true;
             }
             continue;
         }
@@ -535,6 +568,7 @@ mod tests {
         let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
         assert!(!metadata.sliding_window);
         assert!(!metadata.hybrid_attention);
+        assert!(!metadata.short_conv);
     }
 
     #[test]
@@ -551,6 +585,22 @@ mod tests {
 
         let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
         assert!(metadata.hybrid_attention);
+        assert!(!metadata.sliding_window);
+    }
+
+    #[test]
+    fn detects_hybrid_attention_from_short_convolution_layers() {
+        let mut bytes = header(2);
+        push_key(&mut bytes, "lfm2moe.block_count");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(40u32.to_le_bytes());
+        push_key(&mut bytes, "lfm2moe.shortconv.l_cache");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(3u32.to_le_bytes());
+
+        let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
+        assert!(metadata.short_conv);
+        assert!(!metadata.hybrid_attention);
         assert!(!metadata.sliding_window);
     }
 

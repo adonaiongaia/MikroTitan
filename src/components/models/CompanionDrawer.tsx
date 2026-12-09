@@ -4,6 +4,7 @@ import {
   Check,
   Download,
   Eye,
+  Layers,
   Link2,
   Loader2,
   Sparkles,
@@ -22,6 +23,7 @@ import type {
   DownloadRequest,
   GgufCompanionInfo,
   HfRepoBundles,
+  LoraAttachment,
   ModelBundle,
 } from "../../types";
 import { Button } from "../ui/Button";
@@ -33,6 +35,8 @@ interface CompanionDrawerProps {
   onUse: (mainPath: string) => Promise<void>;
   onChanged: () => void;
   onStartDownload: (request: DownloadRequest) => Promise<string>;
+  /** Page-level toast, used when a scale change stays live. */
+  onNotify?: (message: string) => void;
 }
 
 export function CompanionDrawer({
@@ -42,6 +46,7 @@ export function CompanionDrawer({
   onUse,
   onChanged,
   onStartDownload,
+  onNotify,
 }: CompanionDrawerProps) {
   const [mmproj, setMmproj] = useState(
     pairing.vision.bound_path ?? pairing.vision.recommended?.path ?? "",
@@ -52,7 +57,11 @@ export function CompanionDrawer({
   const [mtp, setMtp] = useState(
     pairing.mtp.bound_path ?? pairing.mtp.recommended?.path ?? "",
   );
+  const [loras, setLoras] = useState<LoraAttachment[]>(
+    pairing.lora.bound.map((lora) => ({ ...lora })),
+  );
   const [draftMax, setDraftMax] = useState(8);
+  const [initialDraftMax] = useState(draftMax);
   const [name, setName] = useState(
     pairing.main.file_name.replace(/\.gguf$/i, ""),
   );
@@ -136,14 +145,60 @@ export function CompanionDrawer({
       }));
   }, [models, pairing.draft.candidates]);
 
+  const loraCandidates = useMemo(() => {
+    const map = new Map<string, CompanionCandidate>();
+    for (const candidate of pairing.lora.candidates) {
+      map.set(candidate.path, candidate);
+    }
+    return models
+      .filter((model) => model.role === "lora_adapter")
+      .map((model) => ({
+        info: model,
+        compatibility: map.get(model.path) ?? null,
+      }))
+      .sort(
+        (a, b) =>
+          Number(Boolean(b.compatibility?.compatible)) -
+          Number(Boolean(a.compatibility?.compatible)),
+      );
+  }, [models, pairing.lora.candidates]);
+
   const mmprojInfo = models.find((model) => model.path === mmproj) ?? null;
   const draftInfo = models.find((model) => model.path === draft) ?? null;
   const mtpInfo = models.find((model) => model.path === mtp) ?? null;
+  const loraBytes = loras.reduce(
+    (sum, attachment) =>
+      sum +
+      (models.find((model) => model.path === attachment.path)?.byte_size ?? 0),
+    0,
+  );
   const combined =
     pairing.main.byte_size +
     (mmprojInfo?.byte_size ?? 0) +
     (draftInfo?.byte_size ?? 0) +
-    (mtpInfo?.byte_size ?? 0);
+    (mtpInfo?.byte_size ?? 0) +
+    loraBytes;
+
+  const toggleLora = (path: string, enabled: boolean) => {
+    setLoras((current) =>
+      enabled
+        ? current.some((attachment) => attachment.path === path)
+          ? current
+          : [...current, { path, scale: 1 }]
+        : current.filter((attachment) => attachment.path !== path),
+    );
+  };
+
+  const setLoraScale = (path: string, scale: number) => {
+    const clamped = Number.isFinite(scale) ? Math.min(2, Math.max(0, scale)) : 1;
+    setLoras((current) =>
+      current.map((attachment) =>
+        attachment.path === path
+          ? { ...attachment, scale: Math.round(clamped * 20) / 20 }
+          : attachment,
+      ),
+    );
+  };
 
   const draftHint = remote?.draft_hint ?? null;
   // This drawer serves GGUF models, so only a GGUF head can be paired.
@@ -170,6 +225,7 @@ export function CompanionDrawer({
     mmproj_path: mmproj,
     draft_model_path: draft,
     mtp_path: mtp,
+    loras,
     draft_max_tokens: draftMax,
     draft_min_tokens: 0,
     draft_p_min: 0.75,
@@ -263,6 +319,31 @@ export function CompanionDrawer({
     }
   };
 
+  /// True only for a scale-only edit on the model llama.cpp already runs with
+  /// the same adapters. Anything else (a new adapter, a projector, a draft or
+  /// MTP change) still needs the supervised restart below.
+  const canApplyLive = async (): Promise<boolean> => {
+    // No adapters means no scale change to apply live.
+    if (loras.length === 0) return false;
+    if (mmproj !== (pairing.vision.bound_path ?? "")) return false;
+    if (draft !== (pairing.draft.bound_path ?? "")) return false;
+    if (mtp !== (pairing.mtp.bound_path ?? "")) return false;
+    if (draftMax !== initialDraftMax) return false;
+    const bound = pairing.lora.bound;
+    if (bound.length !== loras.length) return false;
+    if (!bound.every((lora) => loras.some((entry) => entry.path === lora.path))) {
+      return false;
+    }
+    const active = await api.getActiveEngine().catch(() => null);
+    if (!active || active.kind !== "llama") return false;
+    if (active.model.trim() !== pairing.main.path.trim()) return false;
+    try {
+      return (await api.updateLiveLoraScales(loras)) === "AppliedLive";
+    } catch {
+      return false;
+    }
+  };
+
   const useBundle = async () => {
     setUsing(true);
     setError(null);
@@ -271,6 +352,13 @@ export function CompanionDrawer({
       setCheck(result);
       if (!result.ok) {
         setError(result.errors.join(" "));
+        return;
+      }
+      if (await canApplyLive()) {
+        await api.saveModelBundle(bundle);
+        onChanged();
+        onNotify?.("Updated LoRA scales live");
+        onClose();
         return;
       }
       await api.saveModelBundle(bundle);
@@ -736,6 +824,121 @@ export function CompanionDrawer({
             </p>
           </section>
 
+          <section className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
+                <Layers className="h-3.5 w-3.5 text-acid-300" /> LoRA adapters
+              </span>
+              <span className="text-[9.5px] text-slate-600">
+                {loraCandidates.length} local LoRA
+              </span>
+            </div>
+            <p
+              className={cn(
+                "rounded-lg border px-2.5 py-2 text-[9.5px] leading-4",
+                loras.length
+                  ? "border-acid-400/20 bg-acid-400/5 text-acid-200/80"
+                  : "border-white/5 bg-white/[0.02] text-slate-500",
+              )}
+            >
+              {pairing.lora.message}
+            </p>
+            {loraCandidates.length ? (
+              <div className="space-y-1.5">
+                {loraCandidates.map(({ info, compatibility }) => {
+                  const attached = loras.find(
+                    (attachment) => attachment.path === info.path,
+                  );
+                  const compatible = Boolean(compatibility?.compatible);
+                  const reason =
+                    compatibility?.reasons[0] ??
+                    "Architecture is not proven, so it cannot be attached.";
+                  return (
+                    <div
+                      key={info.path}
+                      className={cn(
+                        "rounded-lg border px-2.5 py-2 transition",
+                        attached
+                          ? "border-acid-400/25 bg-acid-400/[0.05]"
+                          : "border-white/5 bg-ink-950/50",
+                        !compatible && "opacity-60",
+                      )}
+                    >
+                      <label className="flex items-start justify-between gap-2">
+                        <span className="min-w-0">
+                          <span className="block truncate font-mono text-[10px] text-slate-300">
+                            {info.file_name}
+                          </span>
+                          <span className="mt-0.5 block text-[9px] leading-4 text-slate-600">
+                            {info.architecture ?? "architecture unknown"} ·{" "}
+                            {formatBytes(info.byte_size)}
+                            {info.adapter_alpha != null
+                              ? ` · alpha ${info.adapter_alpha}`
+                              : ""}
+                            {compatibility && !compatibility.compatible
+                              ? ` · ${reason}`
+                              : ""}
+                          </span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(attached)}
+                          disabled={!compatible}
+                          onChange={(event) =>
+                            toggleLora(info.path, event.target.checked)
+                          }
+                          title={
+                            compatible
+                              ? "Attach this adapter to the bundle"
+                              : reason
+                          }
+                          aria-label={`Attach ${info.file_name}`}
+                          className="mt-1 h-3 w-3 shrink-0 accent-acid-400"
+                        />
+                      </label>
+                      {attached ? (
+                        <label className="mt-2 flex items-center gap-2">
+                          <span className="text-[8px] uppercase tracking-wider text-slate-600">
+                            Scale
+                          </span>
+                          <input
+                            type="range"
+                            min={0}
+                            max={2}
+                            step={0.05}
+                            value={attached.scale}
+                            onChange={(event) =>
+                              setLoraScale(
+                                info.path,
+                                Number(event.target.value),
+                              )
+                            }
+                            className="h-1 flex-1 accent-acid-400"
+                            aria-label={`Scale for ${info.file_name}`}
+                          />
+                          <span className="w-9 text-right font-mono text-[10px] text-slate-300">
+                            {attached.scale.toFixed(2)}
+                          </span>
+                        </label>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-[9px] leading-4 text-slate-600">
+                No LoRA GGUF in the library. Download a .lora.gguf file, then
+                rescan the library.
+              </p>
+            )}
+            <p className="text-[9px] leading-4 text-slate-600">
+              A LoRA adapter is offered only for a base model with the same
+              architecture. Scale 1.00 applies it as trained; a lower value
+              softens it. Older llama-server builds apply every adapter at
+              1.00.
+            </p>
+          </section>
+
           {check ? (
             <div
               className={cn(
@@ -786,10 +989,17 @@ export function CompanionDrawer({
                 value={mtpInfo ? formatBytes(mtpInfo.byte_size) : "—"}
                 accent={Boolean(mtpInfo)}
               />
+              <Footprint
+                label={
+                  loras.length ? `LoRA ×${loras.length}` : "LoRA"
+                }
+                value={loraBytes ? formatBytes(loraBytes) : "—"}
+                accent={loraBytes > 0}
+              />
             </div>
             <div className="mt-2 flex items-center justify-between border-t border-white/5 pt-2">
               <span className="text-[10px] text-slate-500">
-                Main + MMPROJ + Draft + MTP
+                Main + MMPROJ + Draft + MTP + LoRA
               </span>
               <span className="font-mono text-[11px] text-slate-200">
                 {formatBytes(combined)}
@@ -806,8 +1016,8 @@ export function CompanionDrawer({
 
         <div className="flex items-center justify-between gap-3 border-t border-white/5 bg-ink-850/60 px-5 py-3.5">
           <p className="text-[9.5px] text-slate-600">
-            Activation sets the llama.cpp model, projector, draft and MTP head,
-            then restarts the engine.
+            Activation sets the llama.cpp model, projector, draft, MTP head and
+            LoRA adapters, then restarts the engine.
           </p>
           <div className="flex items-center gap-2">
             <Button
@@ -918,7 +1128,9 @@ function RoleBadge({ role }: { role: GgufCompanionInfo["role"] }) {
         ? "Projector"
         : role === "draft_candidate"
           ? "Draft-sized"
-          : "Text model";
+          : role === "lora_adapter"
+            ? "LoRA adapter"
+            : "Text model";
   return (
     <span
       className={cn(
@@ -929,7 +1141,9 @@ function RoleBadge({ role }: { role: GgufCompanionInfo["role"] }) {
             ? "border-sky-400/20 bg-sky-400/5 text-sky-300/80"
             : role === "draft_candidate"
               ? "border-violet-400/20 bg-violet-400/5 text-violet-300/80"
-              : "border-white/10 bg-white/5 text-slate-400",
+              : role === "lora_adapter"
+                ? "border-acid-400/20 bg-acid-400/5 text-acid-300/80"
+                : "border-white/10 bg-white/5 text-slate-400",
       )}
     >
       {label}

@@ -35,6 +35,7 @@ import type {
   HardwareProfile,
   ModelFitEstimate,
   HfModel,
+  HfModelCard,
   HfQuant,
   HfRepoBundles,
   GpuDoctorReport,
@@ -47,6 +48,8 @@ import type {
   CompanionPairing,
   GgufCompanionInfo,
   LibraryCompanions,
+  LoraApplyResult,
+  LoraAttachment,
   ModelBundle,
   BundleCheck,
   LibraryModel,
@@ -122,6 +125,8 @@ export const api = {
   getActiveEngine: () => invoke<ActiveEngineInfo | null>("get_active_engine"),
   getBackendCapabilities: () =>
     invoke<BackendCapabilities>("get_backend_capabilities"),
+  updateLiveLoraScales: (loras: LoraAttachment[]) =>
+    invoke<LoraApplyResult>("update_live_lora_scales", { loras }),
   stopEngine: () => invoke<void>("stop_engine"),
   switchEngine: (engine: EngineKind | "none") =>
     invoke<EngineSnapshot>("switch_engine", { engine }),
@@ -228,6 +233,11 @@ export const api = {
     invoke<HfModel[]>("search_models", { request }),
   listModelQuants: (repo: string) =>
     invoke<HfQuant[]>("list_model_quants", { repo }),
+  getModelCard: (repo: string) =>
+    invoke<HfModelCard>("get_model_card", { repo }),
+  /** A Hub image as a `data:` URL; the backend fetches it, not the webview. */
+  getModelCardImage: (repo: string, url: string) =>
+    invoke<string>("get_model_card_image", { repo, url }),
   inspectRepoBundles: (repo: string) =>
     invoke<HfRepoBundles>("inspect_repo_bundles", { repo }),
   startDownload: (request: DownloadRequest) =>
@@ -400,6 +410,7 @@ export const api = {
     draftPath?: string | null,
     draftMaxTokens?: number,
     mtpPath?: string | null,
+    loras?: LoraAttachment[] | null,
   ) =>
     invoke<AppSettings>("pair_model_companions", {
       main_path: mainPath,
@@ -407,6 +418,7 @@ export const api = {
       draft_path: draftPath ?? null,
       draft_max_tokens: draftMaxTokens ?? null,
       mtp_path: mtpPath ?? null,
+      loras: loras ?? null,
     }),
   mcpProbe: (server: McpServerInput) =>
     invoke<McpProbe>("mcp_probe", { server }),

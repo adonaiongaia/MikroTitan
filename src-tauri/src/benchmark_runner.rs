@@ -785,6 +785,7 @@ fn target_launch_settings(
             settings.llama_mmproj_path = String::new();
             settings.llama_draft_path = String::new();
             settings.llama_mtp_path = String::new();
+            settings.llama_loras.clear();
             settings.llama_mtp_mode = "off".into();
             settings.llama_direct_cpu_moe = false;
         }
@@ -2079,6 +2080,7 @@ mod real_suite {
         settings.ssd_cache_dir.clear();
         settings.llama_mmproj_path.clear();
         settings.llama_mtp_path.clear();
+        settings.llama_loras.clear();
         settings.llama_mtp_mode = "off".into();
         settings.llama_draft_path.clear();
         settings.llama_direct_cpu_moe = false;

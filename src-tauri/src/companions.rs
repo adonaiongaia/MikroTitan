@@ -13,6 +13,9 @@
 //! * A vision projector is only auto-selected when it belongs to the same vision
 //!   family, or sits beside the main model and no family can be read. Guessing
 //!   across families is what makes llama-server exit at load time.
+//! * A GGUF LoRA adapter is never a base model. It may only be attached to a
+//!   model whose `general.architecture` matches, because llama.cpp refuses an
+//!   adapter trained for a different graph.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -78,6 +81,9 @@ pub enum ModelRole {
     Mmproj,
     /// A small same-family model that can draft tokens for a larger main model.
     DraftCandidate,
+    /// A GGUF LoRA adapter. It changes a base model's weights and is never
+    /// runnable on its own.
+    LoraAdapter,
 }
 
 impl ModelRole {
@@ -125,6 +131,10 @@ pub struct GgufCompanionInfo {
     /// A detached MTP head (`mtp-*.gguf`) sitting beside this file, when one
     /// exists. The launch adapter pairs it automatically.
     pub mtp_head: Option<String>,
+    /// `general.type`, e.g. `model` or `adapter`.
+    pub general_type: Option<String>,
+    /// `adapter.lora.alpha`, when the adapter declares one.
+    pub adapter_alpha: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,6 +172,40 @@ pub struct MtpPairing {
     pub message: String,
 }
 
+/// One LoRA adapter bound to a base model, with the scale llama.cpp applies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LoraAttachment {
+    pub path: String,
+    #[serde(default = "default_lora_scale")]
+    pub scale: f32,
+}
+
+impl Default for LoraAttachment {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            scale: default_lora_scale(),
+        }
+    }
+}
+
+pub fn default_lora_scale() -> f32 {
+    1.0
+}
+
+/// The LoRA adapters a main model may use, and every local adapter with a
+/// verdict. Adapters for another architecture are listed but marked
+/// incompatible, so the reason is visible before llama-server is started.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct LoraPairing {
+    /// Adapters bound in settings for this main model, with their scale.
+    pub bound: Vec<LoraAttachment>,
+    pub candidates: Vec<CompanionCandidate>,
+    pub message: String,
+    /// Combined bytes of the bound adapters.
+    pub combined_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct DraftPairing {
     pub bound_path: Option<String>,
@@ -181,7 +225,8 @@ pub struct CompanionPairing {
     pub vision: VisionPairing,
     pub draft: DraftPairing,
     pub mtp: MtpPairing,
-    /// Main + recommended projector + recommended draft.
+    pub lora: LoraPairing,
+    /// Main + recommended projector + recommended draft + bound LoRAs.
     pub combined_size_bytes: u64,
     /// The same stack with llama.cpp's runtime and KV-cache headroom.
     pub estimated_runtime_bytes: u64,
@@ -215,6 +260,9 @@ pub struct ModelBundle {
     /// A detached `mtp-*.gguf` head. It shares llama.cpp's single speculative
     /// slot with `draft_model_path`, so only one may be set.
     pub mtp_path: String,
+    /// GGUF LoRA adapters applied to the main model, with their scales.
+    #[serde(default)]
+    pub loras: Vec<LoraAttachment>,
     pub draft_max_tokens: u32,
     pub draft_min_tokens: u32,
     pub draft_p_min: f32,
@@ -231,6 +279,7 @@ impl Default for ModelBundle {
             mmproj_path: String::new(),
             draft_model_path: String::new(),
             mtp_path: String::new(),
+            loras: Vec::new(),
             draft_max_tokens: 8,
             draft_min_tokens: 0,
             draft_p_min: 0.75,
@@ -249,6 +298,7 @@ pub struct BundleCheck {
     pub mmproj: Option<GgufCompanionInfo>,
     pub draft: Option<GgufCompanionInfo>,
     pub mtp: Option<GgufCompanionInfo>,
+    pub loras: Vec<GgufCompanionInfo>,
     pub combined_size_bytes: u64,
     pub estimated_runtime_bytes: u64,
 }
@@ -276,6 +326,12 @@ struct ParsedHeader {
     /// no vision tensors of its own, so this is the only evidence it has.
     modality_tags: Vec<String>,
     clip_architecture: bool,
+    /// `general.type`: `model` for weights, `adapter` for a LoRA.
+    general_type: Option<String>,
+    /// `adapter.type`: typically `lora`.
+    adapter_type: Option<String>,
+    /// `adapter.lora.alpha`, the LoRA scaling constant.
+    adapter_alpha: Option<f32>,
     tensor_count: u32,
     vision_tensor_count: u32,
     parameter_estimate: u64,
@@ -341,6 +397,24 @@ fn read_gguf<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader, String> {
 
         if lower == "general.name" {
             parsed.name = read_string_value(reader, value_type, MAX_KEY_BYTES)?;
+            continue;
+        }
+
+        if lower == "general.type" {
+            parsed.general_type = read_string_value(reader, value_type, MAX_KEY_BYTES)?;
+            continue;
+        }
+
+        if lower == "adapter.type" {
+            parsed.adapter_type = read_string_value(reader, value_type, MAX_KEY_BYTES)?;
+            continue;
+        }
+
+        // `adapter.lora.alpha` is the GGUF LoRA scaling constant. Reading it
+        // gives a second, metadata-only way to recognise an adapter when
+        // `general.type` is absent.
+        if lower == "adapter.lora.alpha" {
+            parsed.adapter_alpha = read_float_value(reader, value_type)?;
             continue;
         }
 
@@ -554,6 +628,25 @@ fn is_image_modality_tag(tag: &str) -> bool {
         tag.trim().to_ascii_lowercase().as_str(),
         "image-text-to-text" | "image-to-text" | "image-text" | "vision" | "multimodal"
     )
+}
+
+/// Read a numeric metadata value as `f32`. Integers are accepted because
+/// converters have written `adapter.lora.alpha` both ways.
+fn read_float_value<R: Read + Seek>(
+    reader: &mut R,
+    value_type: u32,
+) -> Result<Option<f32>, String> {
+    match value_type {
+        TYPE_FLOAT32 => Ok(Some(f32::from_bits(read_u32(reader)?))),
+        TYPE_FLOAT64 => Ok(Some(f64::from_bits(read_u64(reader)?) as f32)),
+        TYPE_UINT8 | TYPE_INT8 | TYPE_UINT16 | TYPE_INT16 | TYPE_UINT32 | TYPE_INT32
+        | TYPE_UINT64 | TYPE_INT64 => Ok(read_unsigned_value(reader, value_type)?
+            .map(|value| value as f32)),
+        other => {
+            skip_value(reader, other, 0)?;
+            Ok(None)
+        }
+    }
 }
 
 fn read_unsigned_value<R: Read + Seek>(
@@ -877,7 +970,58 @@ fn filename_expects_vision(file_name: &str, parameters: Option<u64>) -> Option<S
     Some(family)
 }
 
+/// True when the header describes a LoRA adapter instead of weights.
+///
+/// `general.type = "adapter"` and `adapter.type = "lora"` are authoritative.
+/// Older converters drop both keys; `adapter.lora.alpha` or a `*.lora*.gguf`
+/// name then stands in, but only for a file with no vocabulary and no
+/// projector markers, so a base model or an mmproj is never misclassified.
+fn is_lora_adapter_file(
+    file_name: &str,
+    general_type: Option<&str>,
+    adapter_type: Option<&str>,
+    adapter_alpha: Option<f32>,
+    vocab_size: Option<u32>,
+    clip_architecture: bool,
+    vision_tensor_count: u32,
+) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    if lower.contains("mmproj") || clip_architecture {
+        return false;
+    }
+    let general_says_adapter = general_type
+        .map(|value| value.trim().eq_ignore_ascii_case("adapter"))
+        .unwrap_or(false);
+    if general_says_adapter {
+        return true;
+    }
+    if adapter_type
+        .map(|value| value.trim().eq_ignore_ascii_case("lora"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if adapter_alpha.is_some() {
+        return true;
+    }
+    let general_absent = general_type
+        .map(|value| {
+            let value = value.trim();
+            value.is_empty() || value.eq_ignore_ascii_case("unknown")
+        })
+        .unwrap_or(true);
+    let name_says_lora = lower.contains(".lora")
+        || lower.contains("-lora")
+        || lower.contains("_lora")
+        || lower.contains("lora-")
+        || lower.contains("lora_");
+    // A real adapter has no tokenizer and no vision tensors. The name alone
+    // must never turn a runnable model into an adapter.
+    general_absent && name_says_lora && vocab_size.is_none() && vision_tensor_count == 0
+}
+
 fn classify(
+    lora_adapter: bool,
     file_name: &str,
     architecture: Option<&str>,
     name: Option<&str>,
@@ -888,6 +1032,9 @@ fn classify(
     clip_architecture: bool,
     parameters: Option<u64>,
 ) -> (ModelRole, Option<String>) {
+    if lora_adapter {
+        return (ModelRole::LoraAdapter, None);
+    }
     let lower = file_name.to_ascii_lowercase();
     let haystack = format!(
         "{} {}",
@@ -940,6 +1087,7 @@ fn role_label(role: ModelRole) -> &'static str {
         ModelRole::VisionMain => "vision model",
         ModelRole::Mmproj => "vision projector",
         ModelRole::DraftCandidate => "draft model",
+        ModelRole::LoraAdapter => "LoRA adapter",
     }
 }
 
@@ -1070,7 +1218,17 @@ fn inspect_path(path: &Path, use_cache: bool) -> AppResult<GgufCompanionInfo> {
         .or_else(|| quant_from_name(&file_name))
         .unwrap_or_else(|| "GGUF".into());
 
+    let lora_adapter = is_lora_adapter_file(
+        &file_name,
+        parsed.general_type.as_deref(),
+        parsed.adapter_type.as_deref(),
+        parsed.adapter_alpha,
+        parsed.vocab_size,
+        parsed.clip_architecture,
+        parsed.vision_tensor_count,
+    );
     let (mut role, vision_family) = classify(
+        lora_adapter,
         &file_name,
         parsed.architecture.as_deref(),
         parsed.name.as_deref(),
@@ -1107,6 +1265,8 @@ fn inspect_path(path: &Path, use_cache: bool) -> AppResult<GgufCompanionInfo> {
         vision_family,
         nextn_layers: parsed.nextn_layers,
         mtp_head: sibling_mtp_head(&path.to_string_lossy()),
+        general_type: parsed.general_type,
+        adapter_alpha: parsed.adapter_alpha,
     };
 
     if use_cache {
@@ -1251,7 +1411,10 @@ fn push_configured_companions(paths: &mut Vec<PathBuf>, settings: &AppSettings) 
         &settings.llama_mmproj_path,
         &settings.llama_draft_path,
         &settings.llama_mtp_path,
-    ] {
+    ]
+    .into_iter()
+    .chain(settings.llama_loras.iter().map(|lora| &lora.path))
+    {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -1526,6 +1689,135 @@ fn format_parameters(parameters: u64) -> String {
     }
 }
 
+/// Normalise an architecture the same way the vision families are compared:
+/// case-insensitive, punctuation-insensitive, and with the known aliases
+/// (`qwen2vl` and `qwen2-vl`) collapsed to one name.
+fn normalize_architecture(architecture: &str) -> String {
+    let lower = architecture.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    detect_vision_family(&lower).unwrap_or_else(|| {
+        lower
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .collect()
+    })
+}
+
+/// A LoRA adapter is compatible only when it declares the same architecture
+/// as the base model. llama.cpp refuses an adapter trained on another graph.
+pub fn lora_compatibility(
+    main: &GgufCompanionInfo,
+    candidate: &GgufCompanionInfo,
+) -> Result<Vec<String>, String> {
+    if candidate.role != ModelRole::LoraAdapter {
+        return Err(format!(
+            "{} is a {}",
+            candidate.file_name,
+            role_label(candidate.role)
+        ));
+    }
+    let (Some(main_arch), Some(lora_arch)) =
+        (main.architecture.as_deref(), candidate.architecture.as_deref())
+    else {
+        return Err("architecture is missing from one of the files".into());
+    };
+    if normalize_architecture(main_arch) != normalize_architecture(lora_arch) {
+        return Err(format!(
+            "Architecture mismatch: {lora_arch} vs {main_arch}"
+        ));
+    }
+    let mut reasons = vec![format!("same architecture ({main_arch})")];
+    if let Some(alpha) = candidate.adapter_alpha {
+        reasons.push(format!("LoRA alpha {alpha}"));
+    }
+    if let Some(parameters) = candidate.parameter_estimate {
+        reasons.push(format!("{} parameters", format_parameters(parameters)));
+    }
+    Ok(reasons)
+}
+
+/// Find a local base model that can use this LoRA adapter.
+///
+/// Used after a download so the tray can offer one click that opens the Pair
+/// drawer. Only a runnable `.gguf` with the same normalized architecture
+/// qualifies; a `.jns` model cannot load a GGUF adapter.
+pub fn find_compatible_local_base(lora_path: &str, models_dir: &str) -> Option<String> {
+    let lora = inspect_gguf_metadata(lora_path).ok()?;
+    if lora.role != ModelRole::LoraAdapter {
+        return None;
+    }
+    let root = expand_home(models_dir.trim());
+    if !root.is_dir() {
+        return None;
+    }
+    let mut best: Option<(i32, String)> = None;
+    for path in scan_gguf_files(&root) {
+        let path_text = path.to_string_lossy().to_string();
+        if same_path(&path_text, lora_path) {
+            continue;
+        }
+        let Ok(info) = inspect_path(&path, true) else {
+            continue;
+        };
+        if !info.role.is_main() || lora_compatibility(&info, &lora).is_err() {
+            continue;
+        }
+        let score = token_overlap(&info.file_name, &lora.file_name).min(4) as i32 * 10
+            + if same_directory(&info, &lora) { 10 } else { 0 };
+        if best
+            .as_ref()
+            .map(|(best_score, _)| score > *best_score)
+            .unwrap_or(true)
+        {
+            best = Some((score, path_text));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+/// Launch-time guard for an attached LoRA. A file whose header cannot be read
+/// yields no verdict, so a partially written test file is never blocked.
+pub fn lora_pair_problem(main_path: &str, lora_path: &str) -> Option<String> {
+    let main = inspect_gguf_metadata(main_path).ok()?;
+    let lora = inspect_gguf_metadata(lora_path).ok()?;
+    lora_compatibility(&main, &lora).err()
+}
+
+/// Clamp one attachment to a scale llama.cpp accepts and drop empty paths.
+fn normalize_lora_attachment(mut attachment: LoraAttachment) -> Option<LoraAttachment> {
+    attachment.path = attachment.path.trim().to_string();
+    if attachment.path.is_empty() {
+        return None;
+    }
+    if !attachment.scale.is_finite() {
+        attachment.scale = default_lora_scale();
+    }
+    attachment.scale = attachment.scale.clamp(0.0, 2.0);
+    Some(attachment)
+}
+
+/// Normalise a LoRA list: trim, drop blanks, clamp scales and collapse
+/// duplicate paths so one adapter is never loaded twice.
+fn normalize_loras(loras: &[LoraAttachment]) -> Vec<LoraAttachment> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for attachment in loras {
+        let Some(attachment) = normalize_lora_attachment(attachment.clone()) else {
+            continue;
+        };
+        let key = expand_home(&attachment.path)
+            .to_string_lossy()
+            .to_string();
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(attachment);
+    }
+    out
+}
+
 fn estimate_runtime_bytes(bytes: u64) -> u64 {
     let weights = bytes as f64;
     (weights * 1.15 + 1.5 * GIB).round() as u64
@@ -1547,12 +1839,14 @@ fn pair_with_infos(
     bound_mmproj: &str,
     bound_draft: &str,
     bound_mtp: &str,
+    bound_loras: &[LoraAttachment],
     repo: Option<String>,
     active_bundle_id: Option<String>,
 ) -> CompanionPairing {
     let mut vision = VisionPairing::default();
     let mut draft = DraftPairing::default();
     let mut mtp = MtpPairing::default();
+    let mut lora = LoraPairing::default();
     let mut vision_bound_error: Option<String> = None;
     let mut draft_bound_error: Option<String> = None;
 
@@ -1861,6 +2155,106 @@ fn pair_with_infos(
         mtp.message = "Projectors do not take an MTP head.".into();
     }
 
+    if main.role.is_main() {
+        let mut bound_error: Option<String> = None;
+        for attachment in bound_loras {
+            let Some(attachment) = normalize_lora_attachment(attachment.clone()) else {
+                continue;
+            };
+            let Some(info) = infos
+                .iter()
+                .find(|info| same_path(&info.path, &attachment.path) && info.role == ModelRole::LoraAdapter)
+            else {
+                bound_error = Some(format!(
+                    "The attached LoRA {} could not be read. Re-attach it or remove it from the bundle.",
+                    Path::new(&expand_home(&attachment.path))
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| attachment.path.clone())
+                ));
+                continue;
+            };
+            match lora_compatibility(main, info) {
+                Ok(_) => lora
+                    .bound
+                    .push(LoraAttachment {
+                        path: info.path.clone(),
+                        scale: attachment.scale,
+                    }),
+                Err(reason) => {
+                    bound_error = Some(format!(
+                        "The attached LoRA {} cannot be used: {reason}.",
+                        info.file_name
+                    ));
+                }
+            }
+        }
+
+        let mut lora_candidates: Vec<(i32, bool, Vec<String>, &GgufCompanionInfo)> = infos
+            .iter()
+            .filter(|info| info.role == ModelRole::LoraAdapter && info.path != main.path)
+            .map(|info| match lora_compatibility(main, info) {
+                Ok(reasons) => {
+                    let overlap = token_overlap(&main.file_name, &info.file_name).min(4) as i32;
+                    (overlap * 10, true, reasons, info)
+                }
+                Err(reason) => (0, false, vec![reason], info),
+            })
+            .collect();
+        lora_candidates.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(b.0.cmp(&a.0))
+                .then(a.3.file_name.cmp(&b.3.file_name))
+        });
+        lora.candidates = lora_candidates
+            .into_iter()
+            .map(|(score, compatible, reasons, info)| {
+                candidate_from_info(info, score, compatible, reasons)
+            })
+            .collect();
+        lora.combined_bytes = lora
+            .bound
+            .iter()
+            .filter_map(|attachment| {
+                infos
+                    .iter()
+                    .find(|info| same_path(&info.path, &attachment.path))
+                    .map(|info| info.byte_size)
+            })
+            .sum();
+        let compatible_count = lora.candidates.iter().filter(|c| c.compatible).count();
+        lora.message = if let Some(error) = bound_error {
+            error
+        } else if !lora.bound.is_empty() {
+            format!(
+                "{} LoRA adapter(s) attached: {}.",
+                lora.bound.len(),
+                lora.bound
+                    .iter()
+                    .map(|attachment| format!(
+                        "{} ×{:.2}",
+                        Path::new(&attachment.path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "adapter".into()),
+                        attachment.scale
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else if compatible_count > 0 {
+            format!(
+                "{compatible_count} compatible LoRA adapter(s) available. Attach one to change the model's behaviour."
+            )
+        } else if lora.candidates.is_empty() {
+            "No LoRA adapters in the library. Download a .lora.gguf to apply one.".into()
+        } else {
+            "No LoRA adapter matches this model's architecture.".into()
+        };
+    } else {
+        lora.message = "LoRA adapters attach to a base model, not this file.".into();
+    }
+
     let recommended_mmproj_bytes = vision
         .recommended
         .as_ref()
@@ -1870,7 +2264,8 @@ fn pair_with_infos(
         .byte_size
         .saturating_add(recommended_mmproj_bytes)
         .saturating_add(draft.recommended.as_ref().map(|c| c.size_bytes).unwrap_or(0))
-        .saturating_add(mtp.recommended.as_ref().map(|c| c.size_bytes).unwrap_or(0));
+        .saturating_add(mtp.recommended.as_ref().map(|c| c.size_bytes).unwrap_or(0))
+        .saturating_add(lora.combined_bytes);
 
     let estimated_ram_bytes = estimate_runtime_bytes(combined_size_bytes);
     CompanionPairing {
@@ -1878,6 +2273,7 @@ fn pair_with_infos(
         vision,
         draft,
         mtp,
+        lora,
         combined_size_bytes,
         estimated_runtime_bytes: estimated_ram_bytes,
         estimated_ram_bytes,
@@ -1985,6 +2381,7 @@ pub fn find_compatible_companions(
     bound_mmproj: &str,
     bound_draft: &str,
     bound_mtp: &str,
+    bound_loras: &[LoraAttachment],
 ) -> AppResult<CompanionPairing> {
     let main_expanded = expand_home(main_path.trim());
     let main = inspect_path(&main_expanded, true)?;
@@ -2006,6 +2403,7 @@ pub fn find_compatible_companions(
         bound_mmproj,
         bound_draft,
         bound_mtp,
+        bound_loras,
         repo_for_path(
             main_expanded
                 .parent()
@@ -2021,6 +2419,7 @@ fn normalize_bundle(mut bundle: ModelBundle) -> ModelBundle {
     bundle.mmproj_path = bundle.mmproj_path.trim().to_string();
     bundle.draft_model_path = bundle.draft_model_path.trim().to_string();
     bundle.mtp_path = bundle.mtp_path.trim().to_string();
+    bundle.loras = normalize_loras(&bundle.loras);
     bundle.draft_max_tokens = bundle.draft_max_tokens.clamp(1, 64);
     bundle.draft_min_tokens = bundle.draft_min_tokens.min(bundle.draft_max_tokens);
     if !bundle.draft_p_min.is_finite() {
@@ -2065,6 +2464,12 @@ pub fn validate_bundle(bundle: &ModelBundle) -> BundleCheck {
     if main.role == ModelRole::DraftCandidate {
         check.warnings.push(format!(
             "{} is a small model; pairing a draft for it is unusual.",
+            main.file_name
+        ));
+    }
+    if main.role == ModelRole::LoraAdapter {
+        check.errors.push(format!(
+            "{} is a LoRA adapter, not a chat model. Attach it to a base model.",
             main.file_name
         ));
     }
@@ -2124,6 +2529,23 @@ pub fn validate_bundle(bundle: &ModelBundle) -> BundleCheck {
                 }
                 check.combined_size_bytes = check.combined_size_bytes.saturating_add(draft.byte_size);
                 check.draft = Some(draft);
+            }
+            Err(err) => check.errors.push(err.to_string()),
+        }
+    }
+
+    for attachment in &bundle.loras {
+        match inspect_gguf_metadata(&attachment.path) {
+            Ok(lora) => {
+                match lora_compatibility(&main, &lora) {
+                    Ok(_) => {}
+                    Err(reason) => check.errors.push(format!(
+                        "The LoRA adapter {} cannot be attached: {reason}.",
+                        lora.file_name
+                    )),
+                }
+                check.combined_size_bytes = check.combined_size_bytes.saturating_add(lora.byte_size);
+                check.loras.push(lora);
             }
             Err(err) => check.errors.push(err.to_string()),
         }
@@ -2214,6 +2636,7 @@ fn inspect_model_companions_snapshot(
         &settings.llama_mmproj_path,
         &settings.llama_draft_path,
         &settings.llama_mtp_path,
+        &settings.llama_loras,
     )?;
     pairing.repo = repo_for_path(&root, &pairing.main.path);
     pairing.active_bundle_id = settings
@@ -2256,6 +2679,7 @@ fn library_companions_snapshot(store: &SettingsStore) -> LibraryCompanions {
                 &settings.llama_mmproj_path,
                 &settings.llama_draft_path,
                 &settings.llama_mtp_path,
+                &settings.llama_loras,
                 repo_for_path(&root, &main.path),
                 active_bundle.map(|bundle| bundle.id.clone()),
             )
@@ -2321,6 +2745,21 @@ fn apply_bundle(settings: &mut AppSettings, bundle: &ModelBundle) -> AppResult<(
         }
         path.to_string_lossy().to_string()
     };
+    let mut loras = Vec::new();
+    for attachment in normalize_loras(&bundle.loras) {
+        let path = expand_home(&attachment.path);
+        if !path.is_file() {
+            return Err(AppError::message(format!(
+                "The bundle's LoRA adapter does not exist: {}",
+                path.display()
+            )));
+        }
+        loras.push(LoraAttachment {
+            path: path.to_string_lossy().to_string(),
+            scale: attachment.scale,
+        });
+    }
+    settings.llama_loras = loras;
     // A plain draft model is not an MTP head; a head file is not a draft.
     // They share llama.cpp's single speculative slot.
     if !settings.llama_mtp_path.is_empty() {
@@ -2340,6 +2779,25 @@ fn apply_bundle(settings: &mut AppSettings, bundle: &ModelBundle) -> AppResult<(
         0.75
     };
     Ok(())
+}
+
+/// Persist runtime adapter scales in settings and in the saved bundle of the
+/// base model they belong to. The running child already uses these scales; the
+/// saved values make the next launch start from the same place.
+pub fn persist_live_lora_scales(
+    store: &SettingsStore,
+    main_model_path: &str,
+    loras: &[LoraAttachment],
+) -> AppResult<AppSettings> {
+    let mut settings = store.get();
+    settings.llama_loras = loras.to_vec();
+    for bundle in &mut settings.model_bundles {
+        if same_path(&bundle.main_model_path, main_model_path) {
+            bundle.loras = loras.to_vec();
+            bundle.updated_at_ms = now_ms();
+        }
+    }
+    store.save(settings)
 }
 
 #[tauri::command]
@@ -2460,6 +2918,7 @@ fn clear_llama_companions(settings: &mut AppSettings) {
     settings.llama_mmproj_path.clear();
     settings.llama_draft_path.clear();
     settings.llama_mtp_path.clear();
+    settings.llama_loras.clear();
     settings.llama_mtp_mode = "auto".into();
     settings.active_bundle_id.clear();
 }
@@ -2484,6 +2943,7 @@ pub fn pair_model_companions(
     draft_path: Option<String>,
     draft_max_tokens: Option<u32>,
     mtp_path: Option<String>,
+    loras: Option<Vec<LoraAttachment>>,
 ) -> AppResult<AppSettings> {
     let mut settings = store.get();
     let main = expand_home(main_path.trim());
@@ -2514,6 +2974,12 @@ pub fn pair_model_companions(
         mmproj_path: mmproj_path.unwrap_or_default(),
         draft_model_path: draft_path.unwrap_or_default(),
         mtp_path: mtp_path.unwrap_or_default(),
+        loras: loras.unwrap_or_else(|| {
+            existing
+                .as_ref()
+                .map(|bundle| bundle.loras.clone())
+                .unwrap_or_default()
+        }),
         draft_max_tokens: draft_max_tokens.unwrap_or(settings.llama_draft_max).clamp(1, 64),
         draft_min_tokens: settings.llama_draft_min,
         draft_p_min: settings.llama_draft_p_min,
@@ -2642,6 +3108,8 @@ mod tests {
             vision_family: family.map(str::to_string),
             nextn_layers: 0,
             mtp_head: None,
+            general_type: None,
+            adapter_alpha: None,
         }
     }
 
@@ -2701,6 +3169,7 @@ mod tests {
         assert_eq!(parsed.vocab_size, None);
         assert_eq!(parsed.vision_tensor_count, 3);
         let (role, family) = classify(
+            false,
             "mmproj-model-f16.gguf",
             parsed.architecture.as_deref(),
             parsed.name.as_deref(),
@@ -2718,6 +3187,7 @@ mod tests {
     #[test]
     fn classifies_vision_main_and_plain_main() {
         let vision = classify(
+            false,
             "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
             Some("qwen2vl"),
             Some("Qwen2.5-VL-7B-Instruct"),
@@ -2732,6 +3202,7 @@ mod tests {
         assert_eq!(vision.1.as_deref(), Some("qwen2.5-vl"));
 
         let plain = classify(
+            false,
             "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
             Some("qwen2"),
             Some("Qwen2.5 7B Instruct"),
@@ -2766,6 +3237,7 @@ mod tests {
         assert_eq!(parsed.vision_tensor_count, 0);
         assert_eq!(parsed.modality_tags.len(), 2);
         let (role, family) = classify(
+            false,
             "Qwen3.5-4B-Q4_K_M.gguf",
             parsed.architecture.as_deref(),
             parsed.name.as_deref(),
@@ -2789,6 +3261,7 @@ mod tests {
 
         let parsed = parse(text);
         let (role, family) = classify(
+            false,
             "Qwen3.5-Text-4B-Q4_K_M.gguf",
             parsed.architecture.as_deref(),
             parsed.name.as_deref(),
@@ -2806,6 +3279,7 @@ mod tests {
     #[test]
     fn gemma_3_1b_is_text_but_4b_needs_a_projector() {
         let small = classify(
+            false,
             "gemma-3-1b-it-Q4_K_M.gguf",
             Some("gemma3"),
             Some("gemma-3-1b-it"),
@@ -2819,6 +3293,7 @@ mod tests {
         assert_eq!(small.0, ModelRole::DraftCandidate);
 
         let large = classify(
+            false,
             "gemma-3-4b-it-Q4_K_M.gguf",
             Some("gemma3"),
             Some("gemma-3-4b-it"),
@@ -3024,7 +3499,7 @@ mod tests {
         );
         let infos = vec![main.clone(), matching.clone(), mismatched.clone()];
 
-        let pairing = pair_with_infos(&main, &infos, "", "", "", None, None);
+        let pairing = pair_with_infos(&main, &infos, "", "", "", &[], None, None);
         assert!(pairing.vision.missing);
         assert_eq!(
             pairing
@@ -3043,7 +3518,7 @@ mod tests {
             .unwrap()
             .compatible);
 
-        let bound = pair_with_infos(&main, &infos, &matching.path, "", "", None, None);
+        let bound = pair_with_infos(&main, &infos, &matching.path, "", "", &[], None, None);
         assert!(!bound.vision.missing);
         assert_eq!(bound.vision.bound_path.as_deref(), Some(matching.path.as_str()));
     }
@@ -3232,6 +3707,7 @@ mod tests {
             "",
             "",
             "",
+            &[],
             None,
             None,
         );
@@ -3253,6 +3729,7 @@ mod tests {
             "",
             "",
             &head.path,
+            &[],
             None,
             None,
         );
@@ -3365,6 +3842,8 @@ mod tests {
             vision_family: None,
             nextn_layers: 0,
             mtp_head: None,
+            general_type: None,
+            adapter_alpha: None,
         }
     }
 
@@ -3379,7 +3858,7 @@ mod tests {
 
         // The path is set but never inspected, so the pairing must say why it
         // is unusable instead of pretending the model has no projector.
-        let pairing = pair_with_infos(&main, &[], projector_path, "", "", None, None);
+        let pairing = pair_with_infos(&main, &[], projector_path, "", "", &[], None, None);
         assert!(pairing.vision.bound_path.is_none());
         assert!(pairing.vision.missing);
         assert!(
@@ -3391,7 +3870,7 @@ mod tests {
         // Once the companion scan includes the configured file, the same
         // settings bind it.
         let projector = fake_info(projector_path, ModelRole::Mmproj);
-        let pairing = pair_with_infos(&main, &[projector], projector_path, "", "", None, None);
+        let pairing = pair_with_infos(&main, &[projector], projector_path, "", "", &[], None, None);
         assert_eq!(pairing.vision.bound_path.as_deref(), Some(projector_path));
         assert!(!pairing.vision.missing);
         assert!(pairing.vision.message.starts_with("Vision ready"));
@@ -3464,6 +3943,445 @@ mod tests {
         // The same configured file must not be inspected twice.
         push_configured_companions(&mut paths, &settings);
         assert_eq!(paths.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn header_version(version: u32, tensor_count: u64, metadata_count: u64) -> Vec<u8> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(version.to_le_bytes());
+        bytes.extend(tensor_count.to_le_bytes());
+        bytes.extend(metadata_count.to_le_bytes());
+        bytes
+    }
+
+    fn push_kv_f32(bytes: &mut Vec<u8>, key: &str, value: f32) {
+        push_key(bytes, key);
+        bytes.extend(TYPE_FLOAT32.to_le_bytes());
+        bytes.extend(value.to_bits().to_le_bytes());
+    }
+
+    /// A runnable base GGUF. The tensor dimensions push the parameter
+    /// estimate above the draft limit, so the role is a main model.
+    fn write_base_gguf(path: &Path, architecture: &str) {
+        let mut bytes = header(1, 3);
+        push_kv_string(&mut bytes, "general.type", "model");
+        push_kv_string(&mut bytes, "general.architecture", architecture);
+        push_tokens(&mut bytes, "tokenizer.ggml.tokens", &["a", "b"]);
+        push_tensor(&mut bytes, "token_embd.weight", &[2_000_000_000, 2], 12);
+        fs::write(path, bytes).expect("write base gguf");
+    }
+
+    fn write_lora_gguf(path: &Path, architecture: &str) {
+        let mut bytes = header(0, 3);
+        push_kv_string(&mut bytes, "general.type", "adapter");
+        push_kv_string(&mut bytes, "adapter.type", "lora");
+        push_kv_string(&mut bytes, "general.architecture", architecture);
+        fs::write(path, bytes).expect("write lora gguf");
+    }
+
+    fn lora_info(path: &str, architecture: &str) -> GgufCompanionInfo {
+        let mut info = fake_info(path, ModelRole::LoraAdapter);
+        info.architecture = Some(architecture.into());
+        info.general_type = Some("adapter".into());
+        info.adapter_alpha = Some(16.0);
+        info.parameter_estimate = Some(4_000_000);
+        info.byte_size = 32 * 1024 * 1024;
+        info
+    }
+
+    #[test]
+    fn a_lora_adapter_header_is_a_lora_not_a_base_model_or_projector() {
+        for version in [2u32, 3] {
+            let mut bytes = header_version(version, 0, 5);
+            push_kv_string(&mut bytes, "general.type", "adapter");
+            push_kv_string(&mut bytes, "adapter.type", "lora");
+            push_kv_string(&mut bytes, "general.architecture", "llama");
+            push_kv_string(&mut bytes, "general.name", "my-style-lora");
+            push_kv_f32(&mut bytes, "adapter.lora.alpha", 16.0);
+
+            let parsed = parse(bytes);
+            assert_eq!(parsed.general_type.as_deref(), Some("adapter"));
+            assert_eq!(parsed.adapter_type.as_deref(), Some("lora"));
+            assert_eq!(parsed.adapter_alpha, Some(16.0));
+            assert_eq!(parsed.architecture.as_deref(), Some("llama"));
+
+            let lora = is_lora_adapter_file(
+                "my-style.lora.gguf",
+                parsed.general_type.as_deref(),
+                parsed.adapter_type.as_deref(),
+                parsed.adapter_alpha,
+                parsed.vocab_size,
+                parsed.clip_architecture,
+                parsed.vision_tensor_count,
+            );
+            assert!(lora, "version {version} must classify as a LoRA");
+            let (role, _) = classify(
+                lora,
+                "my-style.lora.gguf",
+                parsed.architecture.as_deref(),
+                parsed.name.as_deref(),
+                parsed.vocab_size,
+                parsed.vision_tensor_count,
+                &parsed.vision_markers,
+                &parsed.modality_tags,
+                parsed.clip_architecture,
+                Some(4_000_000),
+            );
+            assert_eq!(role, ModelRole::LoraAdapter);
+        }
+
+        // A name or an alpha key alone is enough when `general.type` is absent.
+        let mut bytes = header(0, 2);
+        push_kv_string(&mut bytes, "general.architecture", "llama");
+        push_kv_f32(&mut bytes, "adapter.lora.alpha", 32.0);
+        let parsed = parse(bytes);
+        assert!(is_lora_adapter_file(
+            "style-weights.gguf",
+            parsed.general_type.as_deref(),
+            parsed.adapter_type.as_deref(),
+            parsed.adapter_alpha,
+            parsed.vocab_size,
+            parsed.clip_architecture,
+            parsed.vision_tensor_count,
+        ));
+
+        // A base model with a tokenizer stays a base model even when its name
+        // mentions LoRA, and a projector never becomes an adapter.
+        let mut base = header(1, 3);
+        push_kv_string(&mut base, "general.type", "model");
+        push_kv_string(&mut base, "general.architecture", "llama");
+        push_tokens(&mut base, "tokenizer.ggml.tokens", &["a", "b"]);
+        push_tensor(&mut base, "token_embd.weight", &[8, 2], 12);
+        let parsed = parse(base);
+        assert!(!is_lora_adapter_file(
+            "llama-3-lora-merge-Q4_K_M.gguf",
+            parsed.general_type.as_deref(),
+            parsed.adapter_type.as_deref(),
+            parsed.adapter_alpha,
+            parsed.vocab_size,
+            parsed.clip_architecture,
+            parsed.vision_tensor_count,
+        ));
+        assert!(!is_lora_adapter_file(
+            "mmproj-lora.gguf",
+            None,
+            Some("lora"),
+            None,
+            None,
+            false,
+            0,
+        ));
+    }
+
+    #[test]
+    fn a_lora_must_match_the_base_model_architecture() {
+        let main = info(
+            "/models/llama-3-8b-Q4_K_M.gguf",
+            ModelRole::MainLlm,
+            Some("llama"),
+            Some(128_256),
+            8_000_000_000,
+            4_900_000_000,
+            None,
+        );
+        let good = lora_info("/models/llama-3-style.lora.gguf", "llama");
+        let bad = lora_info("/models/qwen2-style.lora.gguf", "qwen2");
+
+        let reasons = lora_compatibility(&main, &good).expect("same architecture");
+        assert!(reasons.iter().any(|reason| reason.contains("llama")), "{reasons:?}");
+        let error = lora_compatibility(&main, &bad).unwrap_err();
+        assert!(
+            error.contains("Architecture mismatch: qwen2 vs llama"),
+            "{error}"
+        );
+
+        // The pairing lists both, compatible first, and only the matching one
+        // can be attached.
+        let pairing = pair_with_infos(
+            &main,
+            &[main.clone(), good.clone(), bad.clone()],
+            "",
+            "",
+            "",
+            &[LoraAttachment {
+                path: good.path.clone(),
+                scale: 0.8,
+            }],
+            None,
+            None,
+        );
+        assert_eq!(pairing.lora.bound.len(), 1);
+        assert_eq!(pairing.lora.bound[0].scale, 0.8);
+        assert!(pairing.lora.combined_bytes >= good.byte_size);
+        assert!(pairing.lora.candidates[0].compatible);
+        assert!(pairing
+            .lora
+            .candidates
+            .iter()
+            .any(|candidate| candidate.path == bad.path && !candidate.compatible));
+
+        // The same rule holds at bundle-validation time, before a launch.
+        let root = std::env::temp_dir().join(format!(
+            "janas-lora-bundle-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).expect("create test root");
+        let main_path = root.join("base.gguf");
+        let good_path = root.join("base-style.lora.gguf");
+        let bad_path = root.join("qwen-style.lora.gguf");
+
+        let mut base = header(1, 3);
+        push_kv_string(&mut base, "general.type", "model");
+        push_kv_string(&mut base, "general.architecture", "llama");
+        push_tokens(&mut base, "tokenizer.ggml.tokens", &["a", "b"]);
+        push_tensor(&mut base, "token_embd.weight", &[8, 2], 12);
+        fs::write(&main_path, base).expect("write base model");
+
+        let mut good_lora = header(0, 3);
+        push_kv_string(&mut good_lora, "general.type", "adapter");
+        push_kv_string(&mut good_lora, "adapter.type", "lora");
+        push_kv_string(&mut good_lora, "general.architecture", "llama");
+        fs::write(&good_path, good_lora).expect("write llama lora");
+
+        let mut bad_lora = header(0, 3);
+        push_kv_string(&mut bad_lora, "general.type", "adapter");
+        push_kv_string(&mut bad_lora, "adapter.type", "lora");
+        push_kv_string(&mut bad_lora, "general.architecture", "qwen2");
+        fs::write(&bad_path, bad_lora).expect("write qwen lora");
+
+        let bundle = ModelBundle {
+            main_model_path: main_path.to_string_lossy().to_string(),
+            loras: vec![LoraAttachment {
+                path: bad_path.to_string_lossy().to_string(),
+                scale: 1.0,
+            }],
+            ..ModelBundle::default()
+        };
+        let check = validate_bundle(&bundle);
+        assert!(!check.ok);
+        assert!(
+            check
+                .errors
+                .iter()
+                .any(|error| error.contains("Architecture mismatch: qwen2 vs llama")),
+            "{:?}",
+            check.errors
+        );
+
+        let clean = ModelBundle {
+            loras: vec![LoraAttachment {
+                path: good_path.to_string_lossy().to_string(),
+                scale: 0.5,
+            }],
+            ..bundle
+        };
+        let check = validate_bundle(&clean);
+        assert!(check.ok, "{:?}", check.errors);
+        assert_eq!(check.loras.len(), 1);
+        assert!(check.combined_size_bytes > fs::metadata(&main_path).unwrap().len());
+
+        // A base model that is itself a LoRA adapter cannot be launched.
+        let lora_as_main = ModelBundle {
+            main_model_path: good_path.to_string_lossy().to_string(),
+            ..ModelBundle::default()
+        };
+        let check = validate_bundle(&lora_as_main);
+        assert!(!check.ok);
+        assert!(check
+            .errors
+            .iter()
+            .any(|error| error.contains("is a LoRA adapter")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn selecting_a_model_without_a_bundle_drops_the_previous_loras() {
+        let dir = std::env::temp_dir().join(format!(
+            "janas-select-lora-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create test directory");
+        let first = dir.join("first.gguf");
+        let second = dir.join("second.gguf");
+        fs::write(&first, b"GGUF-first").expect("write first model");
+        fs::write(&second, b"GGUF-second").expect("write second model");
+
+        let mut settings = AppSettings::default();
+        settings.llama_loras = vec![LoraAttachment {
+            path: "/models/old-style.lora.gguf".into(),
+            scale: 0.9,
+        }];
+        select_llama_model(&mut settings, &first.to_string_lossy()).expect("select first");
+        assert!(
+            settings.llama_loras.is_empty(),
+            "a model switch must drop the previous model's adapters"
+        );
+
+        // Re-selecting the loaded model keeps what the user attached to it.
+        settings.llama_loras = vec![LoraAttachment {
+            path: "/models/first-style.lora.gguf".into(),
+            scale: 1.2,
+        }];
+        select_llama_model(&mut settings, &first.to_string_lossy()).expect("reselect first");
+        assert_eq!(settings.llama_loras.len(), 1);
+
+        select_llama_model(&mut settings, &second.to_string_lossy()).expect("select second");
+        assert!(settings.llama_loras.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_a_compatible_local_base_and_rejects_others() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-lora-base-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let models = root.join("models");
+        let adapters = root.join("adapters");
+        fs::create_dir_all(&models).expect("create models directory");
+        fs::create_dir_all(&adapters).expect("create adapter directory");
+
+        let llama_base = models.join("Llama-3.1-8B-Instruct-Q4_K_M.gguf");
+        let qwen_base = models.join("Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+        write_base_gguf(&llama_base, "llama");
+        write_base_gguf(&qwen_base, "qwen2");
+
+        let llama_lora = adapters.join("style.lora.gguf");
+        write_lora_gguf(&llama_lora, "llama");
+        assert_eq!(
+            find_compatible_local_base(
+                &llama_lora.to_string_lossy(),
+                &models.to_string_lossy(),
+            )
+            .as_deref(),
+            Some(llama_base.to_string_lossy().as_ref())
+        );
+
+        // Two runnable bases in one folder: the name picks the matching one.
+        let qwen_lora = adapters.join("Qwen2.5-7B-Instruct-style.lora.gguf");
+        write_lora_gguf(&qwen_lora, "qwen2");
+        assert_eq!(
+            find_compatible_local_base(
+                &qwen_lora.to_string_lossy(),
+                &models.to_string_lossy(),
+            )
+            .as_deref(),
+            Some(qwen_base.to_string_lossy().as_ref())
+        );
+        // Same name tokens and size, different architecture: no match.
+        let qwen2_only = root.join("qwen2-only");
+        fs::create_dir_all(&qwen2_only).expect("create second models directory");
+        write_base_gguf(&qwen2_only.join("Qwen2.5-7B-Instruct-Q4_K_M.gguf"), "qwen2");
+        let mismatch = root.join("Qwen2.5-7B-Instruct-chat.lora.gguf");
+        write_lora_gguf(&mismatch, "llama");
+        assert!(find_compatible_local_base(
+            &mismatch.to_string_lossy(),
+            &qwen2_only.to_string_lossy()
+        )
+        .is_none());
+
+        // A models folder that does not exist yields no match instead of an
+        // error or a panic.
+        let missing = root.join("missing-models-folder");
+        assert!(find_compatible_local_base(
+            &llama_lora.to_string_lossy(),
+            &missing.to_string_lossy()
+        )
+        .is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_scale_persistence_updates_settings_and_only_the_matching_bundle() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-live-lora-persist-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let config = root.join("config");
+        let models = root.join("models");
+        fs::create_dir_all(&models).expect("create models directory");
+        fs::create_dir_all(root.join("data")).expect("create data directory");
+        let active_model = models.join("Llama-3.1-8B-Instruct-Q4_K_M.gguf");
+        let other_model = models.join("Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+        fs::write(&active_model, b"base").expect("write active model placeholder");
+        fs::write(&other_model, b"other").expect("write other model placeholder");
+
+        let store = SettingsStore::load(config.clone(), root.join("data"), None)
+            .expect("load settings");
+        let seeded = LoraAttachment {
+            path: "/models/style.gguf".into(),
+            scale: 1.0,
+        };
+        let mut seed = AppSettings::default();
+        seed.models_dir = models.to_string_lossy().to_string();
+        seed.llama_loras = vec![seeded.clone()];
+        let bundle = |id: &str, main: &Path| ModelBundle {
+            id: id.into(),
+            name: id.into(),
+            main_model_path: main.to_string_lossy().to_string(),
+            loras: vec![seeded.clone()],
+            updated_at_ms: 1,
+            ..ModelBundle::default()
+        };
+        seed.model_bundles = vec![
+            bundle("active", &active_model),
+            bundle("other", &other_model),
+        ];
+        store.save(seed).expect("save seed settings");
+
+        let tuned = vec![
+            LoraAttachment {
+                path: "/models/style.gguf".into(),
+                scale: 0.75,
+            },
+            LoraAttachment {
+                path: "/models/voice.gguf".into(),
+                scale: 0.0,
+            },
+        ];
+        persist_live_lora_scales(
+            &store,
+            &active_model.to_string_lossy(),
+            &tuned,
+        )
+        .expect("persist live scales");
+
+        let saved = store.get();
+        assert_eq!(saved.llama_loras, tuned);
+        let active = saved
+            .model_bundles
+            .iter()
+            .find(|entry| entry.id == "active")
+            .expect("active bundle");
+        assert_eq!(active.loras, tuned);
+        assert!(
+            active.updated_at_ms > 1,
+            "the matching bundle should carry a new timestamp"
+        );
+        let other = saved
+            .model_bundles
+            .iter()
+            .find(|entry| entry.id == "other")
+            .expect("other bundle");
+        assert_eq!(other.loras, vec![seeded]);
+        assert_eq!(other.updated_at_ms, 1);
+
+        // A second load proves the tuned scales reached settings.json and did
+        // not live only in the in-memory copy.
+        let reloaded = SettingsStore::load(config, root.join("data"), None)
+            .expect("reload settings");
+        let disk = reloaded.get();
+        assert_eq!(disk.llama_loras, tuned);
+        let disk_active = disk
+            .model_bundles
+            .iter()
+            .find(|entry| entry.id == "active")
+            .expect("active bundle on disk");
+        assert_eq!(disk_active.loras, tuned);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1646,6 +1646,9 @@ pub struct LibraryModel {
     pub same_repo_count: usize,
     /// Whether this file fits in VRAM, needs a RAM/GPU split, or must stream.
     pub fit: crate::fit::ModelFitEstimate,
+    /// A LoRA adapter GGUF. It cannot be launched as a base model; the UI
+    /// disables Use and points at the Pair drawer instead.
+    pub lora: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1991,13 +1994,16 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
             // copied in by hand therefore used to show "—" even though its
             // header names the dominant tensor type. Prefer, in order: the
             // recorded download, the file/repository name, then the header.
-            let header_quant = if format == "GGUF" {
-                crate::companions::inspect_gguf_metadata(path.to_string_lossy().as_ref())
-                    .ok()
-                    .map(|info| info.quant)
+            let header_info = if format == "GGUF" {
+                crate::companions::inspect_gguf_metadata(path.to_string_lossy().as_ref()).ok()
             } else {
                 None
             };
+            let header_quant = header_info.as_ref().map(|info| info.quant.clone());
+            let lora = header_info
+                .as_ref()
+                .map(|info| info.role == crate::companions::ModelRole::LoraAdapter)
+                .unwrap_or(false);
             let inferred = infer_quant(&format!(
                 "{} {} {}",
                 name,
@@ -2039,6 +2045,7 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
                 duplicate: false,
                 same_repo_count: 1,
                 fit,
+                lora,
             }
         })
         .collect();
@@ -2184,14 +2191,15 @@ pub fn delete_local_model(
 ) -> AppResult<u64> {
     let settings = store.get();
     let target = validate_model_file(&settings, &path)?;
-    let active_paths = [
-        settings.model_path.as_str(),
-        settings.llama_model_path.as_str(),
-        settings.llama_draft_path.as_str(),
-        settings.llama_mtp_path.as_str(),
-        settings.llama_mmproj_path.as_str(),
-        settings.draft_path.as_str(),
+    let mut active_paths = vec![
+        settings.model_path.clone(),
+        settings.llama_model_path.clone(),
+        settings.llama_draft_path.clone(),
+        settings.llama_mtp_path.clone(),
+        settings.llama_mmproj_path.clone(),
+        settings.draft_path.clone(),
     ];
+    active_paths.extend(settings.llama_loras.iter().map(|lora| lora.path.clone()));
     let active_main = |main: &str| {
         !main.trim().is_empty()
             && expand_home(main).canonicalize().ok().as_deref() == Some(target.as_path())
@@ -2222,13 +2230,15 @@ pub fn delete_local_model(
                 bundle.mtp_path.as_str(),
             ]
                 .iter()
+                .map(|value| value.to_string())
+                .chain(bundle.loras.iter().map(|lora| lora.path.clone()))
                 .filter(|value| !value.trim().is_empty())
-                .filter_map(|value| expand_home(value).canonicalize().ok())
+                .filter_map(|value| expand_home(&value).canonicalize().ok())
                 .any(|bound| bound == target)
     });
     if bound_to_active_bundle {
         return Err(AppError::message(
-            "That file is bound to the active model bundle. Unpair the projector, draft model or MTP head in the Library before deleting it.",
+            "That file is bound to the active model bundle. Unpair the projector, draft model, MTP head or LoRA adapter in the Library before deleting it.",
         ));
     }
     let bytes = fs::metadata(&target)?.len();
