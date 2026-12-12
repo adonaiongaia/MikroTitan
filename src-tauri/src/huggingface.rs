@@ -252,7 +252,10 @@ static RATE_LIMITED_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 
 fn rate_limit_remaining() -> Option<u64> {
-    let guard = RATE_LIMITED_UNTIL.get_or_init(Default::default).lock().ok()?;
+    let guard = RATE_LIMITED_UNTIL
+        .get_or_init(Default::default)
+        .lock()
+        .ok()?;
     let until = (*guard)?;
     let now = Instant::now();
     if until > now {
@@ -378,8 +381,7 @@ pub async fn search(request: SearchRequest, token: &str) -> AppResult<Vec<HfMode
                 .unwrap_or_default();
             let quants = build_quants(entries.clone());
             let repo_kind = classify_repo_kind(&model.tags, &entries);
-            let base_model_hint =
-                extract_base_model_hint(&model.tags, model.card_data.as_ref());
+            let base_model_hint = extract_base_model_hint(&model.tags, model.card_data.as_ref());
             let license = extract_license(&model.tags, model.card_data.as_ref());
             let languages = extract_languages(&model.tags, model.card_data.as_ref());
             let datasets = extract_datasets(model.card_data.as_ref());
@@ -446,6 +448,26 @@ pub async fn list_quants(repo: String, token: &str) -> AppResult<Vec<HfQuant>> {
     fetch_quants(&client, &repo, token)
         .await
         .map_err(|err| AppError::message(format!("Could not list this model's files: {err}")))
+}
+
+/// A `janas-get` catalog id resolved to its repository, with the files the
+/// download dialog needs. A pre-converted entry lists `.jns` files only; those
+/// never go through `gguf2jns`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogListing {
+    pub repo: String,
+    pub quants: Vec<HfQuant>,
+}
+
+pub async fn catalog_quants(id: String, token: &str) -> AppResult<CatalogListing> {
+    let entry = *crate::janas_catalog::resolve(&id)
+        .ok_or_else(|| AppError::message(format!("`{id}` is not in the model catalog.")))?;
+    let repo = entry.repo.to_string();
+    let client = metadata_client();
+    let quants = fetch_quants(&client, &repo, token)
+        .await
+        .map_err(|err| AppError::message(format!("Could not list this model's files: {err}")))?;
+    Ok(CatalogListing { repo, quants })
 }
 
 /// The readable part of a repository's model card, fetched only when the user
@@ -558,7 +580,11 @@ fn strip_frontmatter(text: &str) -> &str {
         let marker = line.trim_end_matches(&['\r', '\n'][..]);
         if marker == "---" || marker == "..." {
             // Two horizontal rules in a plain README are not frontmatter.
-            return if looks_like_yaml { &text[offset..] } else { text };
+            return if looks_like_yaml {
+                &text[offset..]
+            } else {
+                text
+            };
         }
         let trimmed = line.trim();
         if !trimmed.is_empty() && trimmed.contains(':') {
@@ -630,8 +656,8 @@ pub async fn model_card_image(repo: String, url: String, token: &str) -> AppResu
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(|err| AppError::message(format!("Could not read this image: {err}")))?;
+        let chunk =
+            chunk.map_err(|err| AppError::message(format!("Could not read this image: {err}")))?;
         if body.len() as u64 + chunk.len() as u64 > HF_MAX_CARD_IMAGE_BYTES {
             return Err(image_too_large());
         }
@@ -815,7 +841,9 @@ pub async fn inspect_repo_bundles(repo: String, token: &str) -> AppResult<HfRepo
         .unwrap_or_default();
     let base_model_hint = extract_base_model_hint(
         &tags,
-        api_model.as_ref().and_then(|model| model.card_data.as_ref()),
+        api_model
+            .as_ref()
+            .and_then(|model| model.card_data.as_ref()),
     );
     let repo_kind = classify_repo_kind(&tags, &entries);
     let quants = build_quants(entries.clone());
@@ -928,10 +956,7 @@ pub fn matching_local_bases(
             let haystack = format!("{} {}", model.name, model.architecture);
             let tokens = descriptor_tokens(&haystack);
             let shared = target.iter().filter(|token| tokens.contains(token)).count();
-            let sizes: Vec<&String> = tokens
-                .iter()
-                .filter(|token| is_size_token(token))
-                .collect();
+            let sizes: Vec<&String> = tokens.iter().filter(|token| is_size_token(token)).collect();
             if !target_sizes.is_empty()
                 && !sizes.is_empty()
                 && !sizes.iter().any(|size| target_sizes.contains(size))
@@ -946,16 +971,51 @@ pub fn matching_local_bases(
         })
         .collect();
     matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    matches
-        .into_iter()
-        .map(|(_, name)| name)
-        .take(5)
+    matches.into_iter().map(|(_, name)| name).take(5).collect()
+}
+
+fn tree_entry_size(entry: &TreeEntry) -> u64 {
+    entry
+        .lfs
+        .as_ref()
+        .and_then(|lfs| lfs.size)
+        .or(entry.size)
+        .unwrap_or(0)
+}
+
+fn siblings_from_entries(
+    entries: &[TreeEntry],
+    extension: &str,
+) -> Vec<crate::mtp_head::JnsSibling> {
+    let suffix = format!(".{extension}");
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let lower = entry.path.to_ascii_lowercase();
+            if !lower.ends_with(&suffix) {
+                return None;
+            }
+            Some(crate::mtp_head::JnsSibling {
+                name: lower.rsplit('/').next()?.to_string(),
+                size_bytes: tree_entry_size(entry),
+            })
+        })
         .collect()
+}
+
+fn jns_siblings_from_entries(entries: &[TreeEntry]) -> Vec<crate::mtp_head::JnsSibling> {
+    siblings_from_entries(entries, "jns")
+}
+
+fn gguf_siblings_from_entries(entries: &[TreeEntry]) -> Vec<crate::mtp_head::JnsSibling> {
+    siblings_from_entries(entries, "gguf")
 }
 
 /// Detached MTP heads: `mtp-*.gguf` beside a target, or the separate
 /// `<model>-mtp-*.jns` head in a pre-converted Janas repository.
 fn build_mtp_files(entries: &[TreeEntry]) -> Vec<HfMtpFile> {
+    let jns_siblings = jns_siblings_from_entries(entries);
+    let gguf_siblings = gguf_siblings_from_entries(entries);
     let mut heads: Vec<HfMtpFile> = entries
         .iter()
         .filter(|entry| {
@@ -968,10 +1028,22 @@ fn build_mtp_files(entries: &[TreeEntry]) -> Vec<HfMtpFile> {
         .filter(|entry| {
             let lower = entry.path.to_ascii_lowercase();
             let name = lower.rsplit('/').next().unwrap_or(&lower);
-            (lower.ends_with(".gguf") || lower.ends_with(".jns"))
-                && (name.starts_with("mtp")
-                    || name.contains("-mtp-")
-                    || name.contains("_mtp_"))
+            if !lower.ends_with(".gguf") && !lower.ends_with(".jns") {
+                return false;
+            }
+            if lower.ends_with(".jns") {
+                crate::mtp_head::is_detached_jns_head(
+                    name,
+                    tree_entry_size(entry),
+                    &jns_siblings,
+                )
+            } else {
+                crate::mtp_head::is_detached_gguf_head(
+                    name,
+                    tree_entry_size(entry),
+                    &gguf_siblings,
+                )
+            }
         })
         .map(|entry| {
             let lower = entry.path.to_ascii_lowercase();
@@ -1233,7 +1305,12 @@ async fn fetch_checksums_from(
     Ok(fetch_tree_from(client, api_base, repo, token)
         .await?
         .into_iter()
-        .filter_map(|entry| entry.lfs.and_then(|lfs| lfs.oid).map(|oid| (entry.path, oid)))
+        .filter_map(|entry| {
+            entry
+                .lfs
+                .and_then(|lfs| lfs.oid)
+                .map(|oid| (entry.path, oid))
+        })
         .collect())
 }
 
@@ -1246,28 +1323,28 @@ fn is_lora_file_name(path: &str) -> bool {
         return false;
     }
     let name = lower.rsplit('/').next().unwrap_or(&lower);
-    if name.starts_with("mmproj")
-        || name.starts_with("mtp-")
-        || name.contains("-mtp-")
-        || name.contains("_mtp_")
-    {
+    if name.starts_with("mmproj") || crate::mtp_head::is_mtp_gguf_name(&name) {
         return false;
     }
     name.contains("lora") || name.contains("adapter")
 }
 
 /// A standard base-model quantization: a `.gguf` with a known quant token,
-/// excluding adapters, projectors and MTP heads.
-fn is_base_quant_file(path: &str) -> bool {
+/// excluding adapters, projectors and MTP heads. A lone or similarly sized
+/// `...-MTP-Q4_K_M.gguf` main stays a base build.
+fn is_base_quant_file(entry: &TreeEntry, siblings: &[crate::mtp_head::JnsSibling]) -> bool {
+    let path = entry.path.as_str();
     let lower = path.to_ascii_lowercase();
     if !lower.ends_with(".gguf") || is_lora_file_name(path) {
         return false;
     }
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     if name.starts_with("mmproj")
-        || name.starts_with("mtp-")
-        || name.contains("-mtp-")
-        || name.contains("_mtp_")
+        || crate::mtp_head::is_detached_gguf_head(
+            name,
+            tree_entry_size(entry),
+            siblings,
+        )
     {
         return false;
     }
@@ -1284,7 +1361,7 @@ fn classify_repo_kind(tags: &[String], entries: &[TreeEntry]) -> String {
         let tag = tag.trim().to_ascii_lowercase();
         tag == "lora" || tag == "peft"
     });
-    let files: Vec<&str> = entries
+    let files: Vec<&TreeEntry> = entries
         .iter()
         .filter(|entry| {
             entry
@@ -1293,10 +1370,12 @@ fn classify_repo_kind(tags: &[String], entries: &[TreeEntry]) -> String {
                 .map(|kind| kind == "file")
                 .unwrap_or(true)
         })
-        .map(|entry| entry.path.as_str())
         .collect();
-    let has_lora = files.iter().any(|path| is_lora_file_name(path));
-    let has_base = files.iter().any(|path| is_base_quant_file(path));
+    let gguf_siblings = gguf_siblings_from_entries(entries);
+    let has_lora = files.iter().any(|entry| is_lora_file_name(&entry.path));
+    let has_base = files
+        .iter()
+        .any(|entry| is_base_quant_file(entry, &gguf_siblings));
     if (tagged_lora || has_lora) && has_base {
         "mixed".into()
     } else if tagged_lora || has_lora {
@@ -1334,13 +1413,11 @@ fn base_model_from_card(card: Option<&serde_json::Value>) -> Option<String> {
             return list
                 .iter()
                 .filter_map(|item| {
-                    item.as_str()
-                        .map(str::to_string)
-                        .or_else(|| {
-                            item.get("id")
-                                .and_then(|id| id.as_str())
-                                .map(str::to_string)
-                        })
+                    item.as_str().map(str::to_string).or_else(|| {
+                        item.get("id")
+                            .and_then(|id| id.as_str())
+                            .map(str::to_string)
+                    })
                 })
                 .find_map(|text| clean_base_hint(&text));
         }
@@ -1351,10 +1428,7 @@ fn base_model_from_card(card: Option<&serde_json::Value>) -> Option<String> {
 
 /// The base model a repository states, from its card or its `base_model:*`
 /// tags. This only informs the user; it never binds a file.
-fn extract_base_model_hint(
-    tags: &[String],
-    card: Option<&serde_json::Value>,
-) -> Option<String> {
+fn extract_base_model_hint(tags: &[String], card: Option<&serde_json::Value>) -> Option<String> {
     if let Some(hint) = base_model_from_card(card) {
         return Some(hint);
     }
@@ -1493,6 +1567,8 @@ fn lora_rank(quant: &str) -> usize {
 
 fn build_quants(entries: Vec<TreeEntry>) -> Vec<HfQuant> {
     let mut groups: BTreeMap<String, HfQuant> = BTreeMap::new();
+    let jns_siblings = jns_siblings_from_entries(&entries);
+    let gguf_siblings = gguf_siblings_from_entries(&entries);
 
     for entry in entries {
         if entry
@@ -1511,11 +1587,23 @@ fn build_quants(entries: Vec<TreeEntry>) -> Vec<HfQuant> {
         let jns = lower.ends_with(".jns");
         let format = if jns { "jns" } else { "gguf" };
         // Vision encoders, draft/MTP blocks and importance matrices are not the
-        // chat model itself; keep them out of the download picker.
+        // chat model itself; keep them out of the download picker. A main `.jns`
+        // can keep MTP in its name, so only the structural head check hides it.
+        let mtp_sidecar = if jns {
+            crate::mtp_head::is_detached_jns_head(
+                file_name,
+                tree_entry_size(&entry),
+                &jns_siblings,
+            )
+        } else {
+            crate::mtp_head::is_detached_gguf_head(
+                file_name,
+                tree_entry_size(&entry),
+                &gguf_siblings,
+            )
+        };
         if file_name.starts_with("mmproj")
-            || file_name.starts_with("mtp-")
-            || file_name.contains("-mtp-")
-            || file_name.contains("_mtp_")
+            || mtp_sidecar
             || lower.contains("imatrix")
             || lower.contains("vision")
             // A LoRA adapter is not a base build: the dialog offers it in its
@@ -1567,11 +1655,16 @@ fn build_quants(entries: Vec<TreeEntry>) -> Vec<HfQuant> {
     quants
 }
 
+/// Longer, more specific tokens first: `Q4_K_M` must win over a bare `Q4_K`.
+/// The list covers llama.cpp's types, Unsloth's dynamic "UD" mixes, the
+/// ternary `PTQ1_0`/`TQ*` builds, and the LookAtMyQuant and GSQ names that
+/// appear in the pre-converted Janas repositories.
 const QUANT_TOKENS: &[&str] = &[
     "UD-Q6_K_XL",
     "UD-Q5_K_XL",
     "UD-Q4_K_XL",
     "UD-Q3_K_XL",
+    "UD-Q2_K_XL",
     "Q4_K_M",
     "Q4_K_S",
     "Q5_K_M",
@@ -1581,19 +1674,36 @@ const QUANT_TOKENS: &[&str] = &[
     "Q4_1",
     "Q4_0",
     "Q5_1",
+    "Q5_0",
     "Q3_K_M",
     "Q3_K_S",
     "Q3_K_L",
+    "Q3_K",
     "Q2_K",
     "IQ4_XS",
     "IQ4_NL",
+    "IQ3_XXS",
     "IQ3_S",
+    "IQ2_XXS",
+    "IQ2_XS",
+    "IQ2_S",
+    "IQ1_S",
+    "IQ1_M",
     "MXFP4_MOE",
+    "MXFP4",
+    "NVFP4",
+    "PTQ1_0",
+    "TQ2_0",
+    "TQ1_0",
+    "LAMQ",
+    "GSQ",
     "BF16",
     "F16",
+    "Q4_K",
+    "Q5_K",
 ];
 
-fn detect_quant(file_name: &str) -> Option<String> {
+pub(crate) fn detect_quant(file_name: &str) -> Option<String> {
     let upper = file_name.to_ascii_uppercase();
     QUANT_TOKENS
         .iter()
@@ -1645,6 +1755,10 @@ pub struct DownloadProgress {
     /// A local base model that can use a LoRA adapter from this download.
     /// `None` when the job downloaded no adapter, or no base matches it yet.
     pub matching_base: Option<String>,
+    /// A downloaded `.gguf` whose own header says it is a detached MTP head.
+    pub mtp_head: Option<String>,
+    /// The main `.gguf` that head belongs to, so the tray can convert both.
+    pub mtp_main: Option<String>,
 }
 
 #[derive(Default)]
@@ -1666,7 +1780,9 @@ impl DownloadManager {
     ) -> AppResult<DownloadStarted> {
         validate_repo(&request.repo)?;
         if request.files.is_empty() {
-            return Err(AppError::message("Choose at least one GGUF file to download."));
+            return Err(AppError::message(
+                "Choose at least one GGUF file to download.",
+            ));
         }
         if settings.models_dir.trim().is_empty() {
             return Err(AppError::message("Set a models folder in Settings first."));
@@ -1746,7 +1862,11 @@ impl DownloadManager {
         self.paused
             .lock()
             .ok()
-            .and_then(|guard| guard.get(id).map(|flag| (flag.store(true, Ordering::Relaxed), true).1))
+            .and_then(|guard| {
+                guard
+                    .get(id)
+                    .map(|flag| (flag.store(true, Ordering::Relaxed), true).1)
+            })
             .unwrap_or(false)
     }
 
@@ -1814,6 +1934,8 @@ async fn run_download(
             message: format!("Preparing {files_total} file(s)…"),
             saved_path: Some(root.to_string_lossy().to_string()),
             matching_base: None,
+            mtp_head: None,
+            mtp_main: None,
         },
     );
 
@@ -1836,7 +1958,14 @@ async fn run_download(
         if cancel.load(Ordering::Relaxed) {
             emit_progress(
                 &app,
-                cancelled_payload(&id, &repo, files_total, downloaded_total, known_total, &root),
+                cancelled_payload(
+                    &id,
+                    &repo,
+                    files_total,
+                    downloaded_total,
+                    known_total,
+                    &root,
+                ),
             );
             return;
         }
@@ -1969,6 +2098,8 @@ async fn run_download(
                         message: format!("Paused at {} - resume any time", file.path),
                         saved_path: Some(root.to_string_lossy().to_string()),
                         matching_base: None,
+                        mtp_head: None,
+                        mtp_main: None,
                     },
                 );
                 while pause.load(Ordering::Relaxed) {
@@ -2010,6 +2141,8 @@ async fn run_download(
                         message: format!("Resumed {}", file.path),
                         saved_path: Some(root.to_string_lossy().to_string()),
                         matching_base: None,
+                        mtp_head: None,
+                        mtp_main: None,
                     },
                 );
             }
@@ -2067,6 +2200,8 @@ async fn run_download(
                         message: format!("Downloading {}", file.path),
                         saved_path: Some(root.to_string_lossy().to_string()),
                         matching_base: None,
+                        mtp_head: None,
+                        mtp_main: None,
                     },
                 );
             }
@@ -2143,6 +2278,8 @@ async fn run_download(
                 message: format!("Saved {}", file.path),
                 saved_path: Some(root.to_string_lossy().to_string()),
                 matching_base: None,
+                mtp_head: None,
+                mtp_main: None,
             },
         );
     }
@@ -2156,27 +2293,31 @@ async fn run_download(
             continue;
         }
         if let Ok(relative) = safe_relative(&file.path) {
-            let _ = crate::companions::inspect_gguf_metadata(
-                &root.join(relative).to_string_lossy(),
-            );
+            let _ =
+                crate::companions::inspect_gguf_metadata(&root.join(relative).to_string_lossy());
         }
     }
-    let matching_base = app
-        .try_state::<Arc<SettingsStore>>()
-        .and_then(|store| {
-            let models_dir = store.get().models_dir;
-            files
-                .iter()
-                .filter(|file| is_lora_file_name(&file.path))
-                .filter_map(|file| safe_relative(&file.path).ok())
-                .map(|relative| root.join(relative))
-                .find_map(|path| {
-                    crate::companions::find_compatible_local_base(
-                        &path.to_string_lossy(),
-                        &models_dir,
-                    )
-                })
-        });
+    let matching_base = app.try_state::<Arc<SettingsStore>>().and_then(|store| {
+        let models_dir = store.get().models_dir;
+        files
+            .iter()
+            .filter(|file| is_lora_file_name(&file.path))
+            .filter_map(|file| safe_relative(&file.path).ok())
+            .map(|relative| root.join(relative))
+            .find_map(|path| {
+                crate::companions::find_compatible_local_base(&path.to_string_lossy(), &models_dir)
+            })
+    });
+
+    // A detached head is recognised by its own header, not its file name, so
+    // a renamed head still gets the one-click offer. The name only keeps the
+    // download picker tidy.
+    let (mtp_head, mtp_main) = download_mtp_pair(&root, &files);
+    let head_note = if mtp_head.is_some() && mtp_main.is_some() {
+        " A detached MTP head is ready; press Convert MTP head in the downloads tray."
+    } else {
+        ""
+    };
 
     // The conversion belongs to the job, not the view that started it: the
     // dialog can close and the user can switch tabs while this runs.
@@ -2188,9 +2329,9 @@ async fn run_download(
             AutoCompile::Failed(reason) => format!(" The .jns build could not start: {reason}"),
             AutoCompile::Skipped => " No .gguf file was found to compile.".to_string(),
         };
-        format!("Downloaded {files_total} file(s).{note}")
+        format!("Downloaded {files_total} file(s).{note}{head_note}")
     } else {
-        format!("Downloaded {files_total} file(s) to the models folder. Pair them in Library.")
+        format!("Downloaded {files_total} file(s) to the models folder. Pair them in Library.{head_note}")
     };
 
     emit_progress(
@@ -2208,6 +2349,8 @@ async fn run_download(
             message,
             saved_path: Some(root.to_string_lossy().to_string()),
             matching_base,
+            mtp_head,
+            mtp_main,
         },
     );
 
@@ -2226,20 +2369,64 @@ async fn run_download(
 
 /// What a finished download does with its `.jns` request.
 enum AutoCompile {
-    Started { file: String },
+    Started {
+        file: String,
+    },
     Failed(String),
     /// The job had nothing convertible (for example only a projector).
     Skipped,
 }
 
-/// The main weights of a finished download: the first `.gguf` the job fetched.
-/// The explorer requests the quantization's file before any projector, so this
-/// is the file the converter expects.
-fn compile_target(root: &Path, files: &[DownloadFile]) -> Option<(PathBuf, PathBuf)> {
-    let file = files
+/// The downloaded detached head and its main model, when the job fetched
+/// both. The GGUF header decides: a full model, even one named `mtp-*`, is not
+/// offered as a head.
+fn download_mtp_pair(root: &Path, files: &[DownloadFile]) -> (Option<String>, Option<String>) {
+    let paths: Vec<PathBuf> = files
         .iter()
-        .find(|file| file.path.to_ascii_lowercase().ends_with(".gguf"))?;
-    let input = root.join(safe_relative(&file.path).ok()?);
+        .filter_map(|file| safe_relative(&file.path).ok())
+        .map(|relative| root.join(relative))
+        .filter(|path| {
+            path.extension()
+                .map(|ext| ext.eq_ignore_ascii_case("gguf"))
+                .unwrap_or(false)
+        })
+        .collect();
+    let Some(head) = paths
+        .iter()
+        .find(|path| crate::mtp_head::is_head_file(path))
+        .cloned()
+    else {
+        return (None, None);
+    };
+    let rest: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| **path != head)
+        .filter(|path| {
+            path.file_name()
+                .map(|name| !crate::conversion_plan::is_sidecar_name(&name.to_string_lossy()))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    match crate::conversion_plan::first_shard(&rest) {
+        Some(main) => (
+            Some(head.to_string_lossy().to_string()),
+            Some(main.to_string_lossy().to_string()),
+        ),
+        None => (None, None),
+    }
+}
+
+/// The main weights of a finished download: the first shard of the model the
+/// job fetched. Projectors, MTP heads and adapters are skipped, so the
+/// converter is never handed a sidecar.
+fn compile_target(root: &Path, files: &[DownloadFile]) -> Option<(PathBuf, PathBuf)> {
+    let paths: Vec<PathBuf> = files
+        .iter()
+        .filter_map(|file| safe_relative(&file.path).ok())
+        .map(|relative| root.join(relative))
+        .collect();
+    let input = crate::conversion_plan::first_shard(&paths)?;
     let output = input.with_extension("jns");
     Some((input, output))
 }
@@ -2264,6 +2451,12 @@ fn auto_compile_download(app: &AppHandle, root: &Path, files: &[DownloadFile]) -
         input: input.to_string_lossy().to_string(),
         output: output.to_string_lossy().to_string(),
         overwrite: false,
+        // The file decides: a ternary PTQ1_0 GGUF gets --panels.
+        panels: None,
+        extract_mtp: Some(true),
+        delete_source: false,
+        // The user asked for this build by ticking the box in the dialog.
+        acknowledge_warnings: true,
     };
     match converter.start(app, &store.get(), request) {
         Ok(_) => AutoCompile::Started { file },
@@ -2305,6 +2498,8 @@ fn cancelled_payload(
         message: "Download cancelled.".into(),
         saved_path: Some(root.to_string_lossy().to_string()),
         matching_base: None,
+        mtp_head: None,
+        mtp_main: None,
     }
 }
 
@@ -2335,6 +2530,8 @@ fn emit_error(
             message,
             saved_path: None,
             matching_base: None,
+            mtp_head: None,
+            mtp_main: None,
         },
     );
 }
@@ -2463,9 +2660,106 @@ mod tests {
         let janas = build_mtp_files(&[
             entry("qwen3.5-9b-q4km.jns", 120),
             entry("qwen3.5-9b-mtp-q4k.jns", 10),
+            entry(
+                "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.jns",
+                100,
+            ),
         ]);
         assert_eq!(janas.len(), 1);
         assert_eq!(janas[0].path, "qwen3.5-9b-mtp-q4k.jns");
+    }
+
+    #[test]
+    fn keeps_a_native_mtp_main_in_the_jns_download_picker() {
+        let main = "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.jns";
+        let sidecar = "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M-mtp.jns";
+        let quants = build_quants(vec![entry(main, 100), entry(sidecar, 10)]);
+        assert_eq!(quants.len(), 1);
+        assert_eq!(
+            quants[0].quant,
+            "qwen3.6-35b-a3b-uncensored-heretic-native-mtp-preserved-q4_k_m"
+        );
+        assert_eq!(quants[0].files.len(), 1);
+        assert_eq!(quants[0].files[0].path, main);
+    }
+
+    #[test]
+    fn keeps_a_native_mtp_gguf_main_out_of_the_head_list() {
+        let native = "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.gguf";
+        let named = "Qwen3.6-35B-A3B-MTP-Q4_K_M.gguf";
+        let plain = "Qwen3.6-35B-A3B-Q5_K_M.gguf";
+        let head = "qwen4-mtp-q4k.gguf";
+        let main = "qwen4-Q4_K_M.gguf";
+        let entries = vec![
+            entry(native, 200),
+            entry(named, 210),
+            entry(plain, 220),
+            entry(head, 100),
+            entry(main, 2_000),
+        ];
+
+        let quants = build_quants(entries.clone());
+        let paths: Vec<&str> = quants
+            .iter()
+            .flat_map(|quant| quant.files.iter().map(|file| file.path.as_str()))
+            .collect();
+        assert!(paths.contains(&native), "{paths:?}");
+        assert!(paths.contains(&named), "{paths:?}");
+        assert!(paths.contains(&main), "{paths:?}");
+        assert!(!paths.contains(&head), "{paths:?}");
+
+        let heads = build_mtp_files(&entries);
+        let head_paths: Vec<&str> = heads.iter().map(|head| head.path.as_str()).collect();
+        assert!(!head_paths.contains(&native), "{head_paths:?}");
+        assert!(!head_paths.contains(&named), "{head_paths:?}");
+        assert!(head_paths.contains(&head), "{head_paths:?}");
+    }
+
+    #[test]
+    fn groups_lamq_ternary_and_low_bit_quants() {
+        let quants = build_quants(vec![
+            entry("Qwen4-35B-A3B-LookAtMyQuant-14.7.jns", 100),
+            entry("qwen4-35b-a3b-lamq-14.7-mtp.jns", 5),
+            entry("Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf", 100),
+            entry("Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf", 100),
+            entry("Ternary-Bonsai-2-27B-PTQ1_0.gguf", 90),
+        ]);
+        assert_eq!(quants.len(), 3, "{quants:?}");
+        let jns = quants
+            .iter()
+            .find(|quant| quant.format == "jns")
+            .expect("the LAMQ build is listed");
+        assert_eq!(jns.files.len(), 1);
+        assert!(!jns.files[0].path.contains("mtp"));
+        let iq1 = quants
+            .iter()
+            .find(|quant| quant.quant == "IQ1_M")
+            .expect("the IQ1_M pair is one download");
+        assert_eq!(iq1.files.len(), 2);
+        assert_eq!(iq1.size_bytes, 200);
+        assert!(quants.iter().any(|quant| quant.quant == "PTQ1_0"));
+    }
+
+    #[test]
+    fn compiles_the_first_shard_of_a_split_download() {
+        let root = Path::new("/models/org/repo");
+        let files = [
+            DownloadFile {
+                path: "Q4_K_M/m-00002-of-00003.gguf".into(),
+                size: 1,
+            },
+            DownloadFile {
+                path: "Q4_K_M/m-00001-of-00003.gguf".into(),
+                size: 1,
+            },
+            DownloadFile {
+                path: "mtp-Qwen4-Q8_0.gguf".into(),
+                size: 1,
+            },
+        ];
+        let (input, output) = compile_target(root, &files).expect("a target");
+        assert_eq!(input, root.join("Q4_K_M").join("m-00001-of-00003.gguf"));
+        assert_eq!(output, root.join("Q4_K_M").join("m-00001-of-00003.jns"));
     }
 
     #[test]
@@ -2589,7 +2883,10 @@ mod tests {
             card_image_mime(Some("image/webp"), b"RIFF\0\0\0\0WEBPVP8 "),
             Some("image/webp".into())
         );
-        assert_eq!(card_image_mime(Some("image/svg+xml"), b"<svg/>"), Some("image/svg+xml".into()));
+        assert_eq!(
+            card_image_mime(Some("image/svg+xml"), b"<svg/>"),
+            Some("image/svg+xml".into())
+        );
         assert_eq!(card_image_mime(Some("text/html"), b"<html>"), None);
         assert_eq!(card_image_mime(None, b"<html>"), None);
     }
@@ -2598,9 +2895,18 @@ mod tests {
     fn access_errors_separate_authentication_from_permission() {
         let unauthorized = access_error(reqwest::StatusCode::UNAUTHORIZED);
         assert!(unauthorized.contains("401"), "{unauthorized}");
-        assert!(unauthorized.contains("rejected the access token"), "{unauthorized}");
-        assert!(unauthorized.contains("invalid or expired"), "{unauthorized}");
-        assert!(!unauthorized.contains("accept its licence"), "{unauthorized}");
+        assert!(
+            unauthorized.contains("rejected the access token"),
+            "{unauthorized}"
+        );
+        assert!(
+            unauthorized.contains("invalid or expired"),
+            "{unauthorized}"
+        );
+        assert!(
+            !unauthorized.contains("accept its licence"),
+            "{unauthorized}"
+        );
 
         let forbidden = access_error(reqwest::StatusCode::FORBIDDEN);
         assert!(forbidden.contains("403"), "{forbidden}");
@@ -2702,7 +3008,10 @@ mod tests {
         let error = fetch_quants_from(&client, &base, "org/private", "")
             .await
             .expect_err("gated tree must fail");
-        let request = server.join().expect("mock server result").to_ascii_lowercase();
+        let request = server
+            .join()
+            .expect("mock server result")
+            .to_ascii_lowercase();
         assert!(!request.contains("authorization:"), "{request}");
         assert!(error.contains("401"), "{error}");
         assert!(error.contains("rejected the access token"), "{error}");
@@ -2721,7 +3030,9 @@ mod tests {
         assert!(quants.is_empty());
         let request = server.join().expect("mock server result");
         assert!(
-            request.starts_with("GET /api/models/org/public/tree/main?recursive=true&expand=true HTTP/1.1"),
+            request.starts_with(
+                "GET /api/models/org/public/tree/main?recursive=true&expand=true HTTP/1.1"
+            ),
             "{request}"
         );
         assert!(
@@ -2764,7 +3075,10 @@ mod tests {
             .await
             .expect("checksum lookup");
         assert_eq!(checksums.get("model.gguf"), Some(&"abc123".to_string()));
-        let request = server.join().expect("mock server result").to_ascii_lowercase();
+        let request = server
+            .join()
+            .expect("mock server result")
+            .to_ascii_lowercase();
         assert!(!request.contains("authorization:"), "{request}");
     }
 
@@ -2830,6 +3144,11 @@ mod tests {
                 &crate::fit::HardwareProfile::default(),
             ),
             lora,
+            mmproj: false,
+            mtp_sidecar: false,
+            mtp_head: false,
+            mtp_configured: false,
+            mtp_sidecar_path: None,
         }
     }
 
@@ -2851,14 +3170,20 @@ mod tests {
             entry("model-Q4_K_M.gguf", 100),
             entry("mmproj-f16.gguf", 10),
         ];
-        assert_eq!(classify_repo_kind(&["gguf".to_string()], &base_only), "base");
+        assert_eq!(
+            classify_repo_kind(&["gguf".to_string()], &base_only),
+            "base"
+        );
         assert_eq!(
             classify_repo_kind(&["gguf".to_string(), "peft".to_string()], &base_only),
             "mixed"
         );
 
         let lora_only = vec![entry("style-lora-f16.gguf", 5)];
-        assert_eq!(classify_repo_kind(&["gguf".to_string()], &lora_only), "lora");
+        assert_eq!(
+            classify_repo_kind(&["gguf".to_string()], &lora_only),
+            "lora"
+        );
         // A neutral file name still counts when the tag says adapter.
         assert_eq!(
             classify_repo_kind(
@@ -2992,7 +3317,10 @@ mod tests {
         let crlf = "---\r\nlicense: mit\r\n---\r\nBody\r\n";
         assert_eq!(strip_frontmatter(crlf), "Body\r\n");
         assert_eq!(strip_frontmatter("# Plain\n"), "# Plain\n");
-        assert_eq!(strip_frontmatter("---\nunterminated\n"), "---\nunterminated\n");
+        assert_eq!(
+            strip_frontmatter("---\nunterminated\n"),
+            "---\nunterminated\n"
+        );
         // Horizontal rules are not YAML and stay in the body.
         assert_eq!(
             strip_frontmatter("---\n\n---\nBody\n"),

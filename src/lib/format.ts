@@ -91,6 +91,17 @@ export function stripExtension(name: string): string {
   return index > 0 ? name.slice(0, index) : name;
 }
 
+/**
+ * `<model>-mtp.jns` beside the model. This matches the backend's default
+ * output and the sidecar name the Janas engine finds automatically.
+ */
+export function mtpSidecarPath(mainPath: string): string {
+  const clean = mainPath.trim();
+  const slash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  const dir = slash >= 0 ? clean.slice(0, slash + 1) : "";
+  return `${dir}${stripExtension(basename(clean))}-mtp.jns`;
+}
+
 export function uid(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
     return crypto.randomUUID();

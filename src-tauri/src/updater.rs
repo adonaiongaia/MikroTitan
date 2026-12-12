@@ -142,9 +142,8 @@ pub(crate) fn version_from_asset_name(name: &str) -> Option<AppVersion> {
 }
 
 pub(crate) fn current_version() -> AppResult<AppVersion> {
-    parse_version(env!("CARGO_PKG_VERSION")).ok_or_else(|| {
-        AppError::message("The built-in app version is not a semantic version.")
-    })
+    parse_version(env!("CARGO_PKG_VERSION"))
+        .ok_or_else(|| AppError::message("The built-in app version is not a semantic version."))
 }
 
 // ---------------------------------------------------------------------------
@@ -186,8 +185,7 @@ struct UpdateCandidate {
 
 pub(crate) fn is_x86_64_appimage(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".appimage")
-        && (lower.contains("amd64") || lower.contains("x86_64"))
+    lower.ends_with(".appimage") && (lower.contains("amd64") || lower.contains("x86_64"))
 }
 
 /// Pick the x86-64 AppImage whose filename version matches the release. Both
@@ -282,16 +280,13 @@ async fn fetch_releases() -> AppResult<Vec<GhRelease>> {
     }
 
     response.json::<Vec<GhRelease>>().await.map_err(|err| {
-        AppError::message(format!(
-            "GitHub returned an unexpected release list: {err}"
-        ))
+        AppError::message(format!("GitHub returned an unexpected release list: {err}"))
     })
 }
 
 fn validate_https_url(raw: &str) -> AppResult<reqwest::Url> {
-    let url = reqwest::Url::parse(raw.trim()).map_err(|err| {
-        AppError::message(format!("The update download URL is not valid: {err}"))
-    })?;
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|err| AppError::message(format!("The update download URL is not valid: {err}")))?;
     if url.scheme() != "https" {
         return Err(AppError::message(format!(
             "Refusing a {} update download. MikroTitan only installs AppImages from https:// GitHub release URLs.",
@@ -299,9 +294,7 @@ fn validate_https_url(raw: &str) -> AppResult<reqwest::Url> {
         )));
     }
     if url.host_str().map(str::is_empty).unwrap_or(true) {
-        return Err(AppError::message(
-            "The update download URL has no host.",
-        ));
+        return Err(AppError::message("The update download URL has no host."));
     }
     Ok(url)
 }
@@ -455,11 +448,7 @@ fn migrated_appimage_path(raw: &Path, current: AppVersion) -> Option<PathBuf> {
 /// Rename one concrete running AppImage and record where the next process
 /// should start. This half is filesystem-only so tests can exercise the rename,
 /// collision and symlink cases without mutating the process environment.
-fn migrate_appimage(
-    state: &UpdaterState,
-    raw: &Path,
-    current: AppVersion,
-) -> Option<PathBuf> {
+fn migrate_appimage(state: &UpdaterState, raw: &Path, current: AppVersion) -> Option<PathBuf> {
     let metadata = fs::symlink_metadata(raw).ok()?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return None;
@@ -614,9 +603,8 @@ pub async fn install_app_update(
     })?;
     let current = current_version()?;
     let releases = fetch_releases().await?;
-    let candidate = best_candidate(&releases).ok_or_else(|| {
-        AppError::message("No published MikroTitan release was found on GitHub.")
-    })?;
+    let candidate = best_candidate(&releases)
+        .ok_or_else(|| AppError::message("No published MikroTitan release was found on GitHub."))?;
     if candidate.version <= current {
         return Err(AppError::message(format!(
             "MikroTitan {current} is already up to date."
@@ -633,9 +621,9 @@ pub async fn install_app_update(
         AppError::message("The release asset name is not a safe AppImage filename.")
     })?;
 
-    let directory = target.parent().ok_or_else(|| {
-        AppError::message("The running AppImage has no parent directory.")
-    })?;
+    let directory = target
+        .parent()
+        .ok_or_else(|| AppError::message("The running AppImage has no parent directory."))?;
     let file_name = target
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -672,13 +660,7 @@ pub async fn install_app_update(
         Ok(installed) => installed,
         Err(err) => {
             let _ = fs::remove_file(&staged);
-            emit_progress(
-                &app,
-                "error",
-                0,
-                None,
-                truncate_text(&err.to_string(), 400),
-            );
+            emit_progress(&app, "error", 0, None, truncate_text(&err.to_string(), 400));
             return Err(err);
         }
     };
@@ -695,7 +677,10 @@ pub async fn install_app_update(
         "complete",
         downloaded,
         Some(downloaded),
-        format!("MikroTitan {} installed. Restart to use it.", candidate.version),
+        format!(
+            "MikroTitan {} installed. Restart to use it.",
+            candidate.version
+        ),
     );
     Ok(result)
 }
@@ -766,10 +751,7 @@ fn finalize_install_with_dirs(
 /// x86-64 `.AppImage` filename.
 fn install_file_name(asset_name: &str) -> Option<String> {
     let file_name = asset_name.rsplit(['/', '\\']).next()?.trim();
-    if file_name.is_empty()
-        || file_name.starts_with('.')
-        || !is_x86_64_appimage(file_name)
-    {
+    if file_name.is_empty() || file_name.starts_with('.') || !is_x86_64_appimage(file_name) {
         return None;
     }
     Some(file_name.to_string())
@@ -779,10 +761,7 @@ fn install_file_name(asset_name: &str) -> Option<String> {
 /// the loopback gateway and an active conversion hold ports, VRAM or a child
 /// process, so they must not survive into the new process image.
 #[tauri::command]
-pub async fn restart_app(
-    app: AppHandle,
-    state: State<'_, Arc<UpdaterState>>,
-) -> AppResult<()> {
+pub async fn restart_app(app: AppHandle, state: State<'_, Arc<UpdaterState>>) -> AppResult<()> {
     let restart_path = state.restart_path();
     if let Some(path) = restart_path.as_ref() {
         if !path.is_file() {
@@ -873,9 +852,7 @@ async fn install_inner(
     let staged_for_permissions = staged.to_path_buf();
     tokio::task::spawn_blocking(move || binary::set_executable(&staged_for_permissions))
         .await
-        .map_err(|err| {
-            AppError::message(format!("The update permission task failed: {err}"))
-        })??;
+        .map_err(|err| AppError::message(format!("The update permission task failed: {err}")))??;
 
     emit_progress(
         app,
@@ -1016,12 +993,12 @@ async fn download_appimage(
         }
     }
 
-    file.flush().await.map_err(|err| {
-        AppError::message(format!("Could not flush the update download: {err}"))
-    })?;
-    file.sync_all().await.map_err(|err| {
-        AppError::message(format!("Could not sync the update download: {err}"))
-    })?;
+    file.flush()
+        .await
+        .map_err(|err| AppError::message(format!("Could not flush the update download: {err}")))?;
+    file.sync_all()
+        .await
+        .map_err(|err| AppError::message(format!("Could not sync the update download: {err}")))?;
     drop(file);
 
     if let Some(total) = total {
@@ -1216,7 +1193,10 @@ mod tests {
         assert_eq!(parse_version("0.2.0"), Some(AppVersion::new(0, 2, 0)));
         assert_eq!(parse_version("V10.0.12"), Some(AppVersion::new(10, 0, 12)));
         assert_eq!(parse_version("v0.4.0-rc1"), Some(AppVersion::new(0, 4, 0)));
-        assert_eq!(parse_version("v0.4.0+build.7"), Some(AppVersion::new(0, 4, 0)));
+        assert_eq!(
+            parse_version("v0.4.0+build.7"),
+            Some(AppVersion::new(0, 4, 0))
+        );
         assert_eq!(parse_version("MikroTitan"), None);
         assert_eq!(parse_version("latest"), None);
         assert_eq!(parse_version("0.2"), None);
@@ -1403,10 +1383,8 @@ mod tests {
 
     #[test]
     fn accepts_only_non_empty_elf_downloads() {
-        let root = env::temp_dir().join(format!(
-            "mikrotitan-update-verify-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            env::temp_dir().join(format!("mikrotitan-update-verify-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).expect("create update test directory");
 
         let elf = root.join("MikroTitan_0.3.0_amd64.AppImage");
@@ -1474,8 +1452,8 @@ mod tests {
         fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
             .expect("set staged permissions");
 
-        let outcome = install_appimage(&target, &target, &staged, &backup)
-            .expect("install AppImage");
+        let outcome =
+            install_appimage(&target, &target, &staged, &backup).expect("install AppImage");
         assert_eq!(outcome.installed, target);
         assert_eq!(outcome.backup.as_deref(), Some(backup.as_path()));
         assert!(outcome.previous_target.is_none());
@@ -1519,7 +1497,10 @@ mod tests {
             "the old target is removed only after the restart path is recorded"
         );
         assert!(target.exists());
-        assert_eq!(fs::read(&installed).expect("read installed"), b"\x7fELF new");
+        assert_eq!(
+            fs::read(&installed).expect("read installed"),
+            b"\x7fELF new"
+        );
         assert_eq!(fs::read(&backup).expect("read backup"), b"old");
         let _ = fs::remove_dir_all(root);
     }
@@ -1629,7 +1610,10 @@ mod tests {
         assert_eq!(state.restart_path(), Some(installed.clone()));
         assert!(result.cleanup_warning.is_some());
         assert_eq!(fs::read(&target).expect("old target survives"), b"old");
-        assert_eq!(fs::read(&installed).expect("new copy survives"), b"\x7fELF new");
+        assert_eq!(
+            fs::read(&installed).expect("new copy survives"),
+            b"\x7fELF new"
+        );
         assert_eq!(
             fs::read_to_string(&entry).expect("shortcut remains unchanged"),
             entry_text
@@ -1737,17 +1721,21 @@ mod tests {
         fs::write(&target, b"old").expect("write old AppImage");
         fs::write(&staged, b"\x7fELF new").expect("write staged AppImage");
 
-        let result =
-            install_appimage_with(&target, &installed, &staged, &backup, |stage| {
-                if stage == InstallStage::AfterInstall {
-                    return Err(AppError::message("injected interruption before restart record"));
-                }
-                Ok(())
-            });
+        let result = install_appimage_with(&target, &installed, &staged, &backup, |stage| {
+            if stage == InstallStage::AfterInstall {
+                return Err(AppError::message(
+                    "injected interruption before restart record",
+                ));
+            }
+            Ok(())
+        });
 
         assert!(result.is_err());
         assert_eq!(fs::read(&target).expect("target survives"), b"old");
-        assert_eq!(fs::read(&installed).expect("new copy survives"), b"\x7fELF new");
+        assert_eq!(
+            fs::read(&installed).expect("new copy survives"),
+            b"\x7fELF new"
+        );
         assert_eq!(fs::read(&backup).expect("backup survives"), b"old");
         let _ = fs::remove_dir_all(root);
     }
@@ -1817,7 +1805,10 @@ mod tests {
 
         assert_eq!(moved, installed);
         assert!(!old.exists());
-        assert_eq!(fs::read(&installed).expect("read migrated"), b"\x7fELF 0.2.2");
+        assert_eq!(
+            fs::read(&installed).expect("read migrated"),
+            b"\x7fELF 0.2.2"
+        );
         assert_eq!(state.restart_path(), Some(installed));
         let _ = fs::remove_dir_all(root);
     }
@@ -1867,10 +1858,8 @@ mod tests {
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let root = env::temp_dir().join(format!(
-            "mikrotitan-update-record-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            env::temp_dir().join(format!("mikrotitan-update-record-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).expect("create record test directory");
         let installed = root.join("MikroTitan_0.2.3_amd64.AppImage");
         fs::write(&installed, b"\x7fELF 0.2.3").expect("write installed AppImage");

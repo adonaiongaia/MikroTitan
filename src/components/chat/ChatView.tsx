@@ -224,6 +224,7 @@ export function ChatView({
   );
   const [models, setModels] = useState<LocalModel[]>([]);
   const [llamaModels, setLlamaModels] = useState<LibraryModel[]>([]);
+  const [modelsLoaded, setModelsLoaded] = useState(false);
   const [switchingModel, setSwitchingModel] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const [visionGuard, setVisionGuard] = useState<CompanionPairing | null>(null);
@@ -511,19 +512,28 @@ export function ChatView({
     : modelName;
 
   const loadModels = useCallback(async () => {
-    try {
-      setModels(await api.scanLocalModels());
-    } catch {
-      setModels([]);
-    }
-    try {
-      const library = await api.libraryModels();
-      setLlamaModels(
-        library.filter((model) => model.path.toLowerCase().endsWith(".gguf")),
-      );
-    } catch {
-      setLlamaModels([]);
-    }
+    // Both scans walk the same folders. Start them together so the picker is
+    // not held back by the faster list finishing first.
+    await Promise.all([
+      api
+        .scanLocalModels()
+        .then(setModels)
+        .catch(() => setModels([])),
+      api
+        .libraryModels()
+        .then((library) =>
+          setLlamaModels(
+            library.filter(
+              (model) =>
+                model.path.toLowerCase().endsWith(".gguf") &&
+                !model.mmproj &&
+                !model.lora,
+            ),
+          ),
+        )
+        .catch(() => setLlamaModels([])),
+    ]);
+    setModelsLoaded(true);
   }, []);
 
   useEffect(() => {
@@ -1545,12 +1555,14 @@ export function ChatView({
             <Cpu className="h-3.5 w-3.5 shrink-0 text-slate-600" />
             <select
               value={selectedModelPath}
-              disabled={switchingModel || engine.busy}
+              disabled={switchingModel || engine.busy || !modelsLoaded}
               onChange={(event) => chooseAnyModel(event.target.value)}
               className="max-w-[260px] truncate rounded-lg border border-white/10 bg-ink-900 px-2 py-1 text-[11px] text-slate-300 outline-none transition hover:border-white/20 focus:border-acid-400/40 disabled:opacity-50"
               title={selectedModelPath || "Select a local model"}
             >
-              <option value="">Select a local model…</option>
+              <option value="">
+                {modelsLoaded ? "Select a local model…" : "Loading models…"}
+              </option>
               {models.length ? (
                 <optgroup label="Janas (.jns)">
                   {models.map((model) => (

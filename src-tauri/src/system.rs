@@ -218,8 +218,14 @@ fn process_cpu_ticks(pid: u32) -> u64 {
         return 0;
     };
     let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-    let utime = fields.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    let stime = fields.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let utime = fields
+        .get(11)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let stime = fields
+        .get(12)
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
     utime.saturating_add(stime)
 }
 
@@ -235,11 +241,7 @@ fn clock_ticks_per_second() -> f64 {
 }
 
 fn read_sysfs_number(path: &str) -> Option<f64> {
-    fs::read_to_string(path)
-        .ok()?
-        .trim()
-        .parse::<f64>()
-        .ok()
+    fs::read_to_string(path).ok()?.trim().parse::<f64>().ok()
 }
 
 fn gpu_metrics() -> DeviceMetrics {
@@ -328,11 +330,7 @@ fn npu_metrics() -> DeviceMetrics {
 /// GPU driver. It runs on the blocking pool so a slow sample can never freeze
 /// the webview; the panel polls this once a second.
 #[tauri::command(rename_all = "snake_case")]
-pub async fn get_telemetry(
-    app: AppHandle,
-    pid: Option<u32>,
-    model_path: String,
-) -> Telemetry {
+pub async fn get_telemetry(app: AppHandle, pid: Option<u32>, model_path: String) -> Telemetry {
     let supervisor = app
         .state::<std::sync::Arc<EngineSupervisor>>()
         .inner()
@@ -340,8 +338,8 @@ pub async fn get_telemetry(
     // The RAM/disk cards estimate against the model the sampled child loaded,
     // not the model selected in the UI. Only the supervisor knows which launch
     // owns this pid; stopped, the selected engine's configured path is used.
-    let launch_model = launch_model_for_pid(supervisor.active_info().await.as_ref(), pid)
-        .map(Path::to_path_buf);
+    let launch_model =
+        launch_model_for_pid(supervisor.active_info().await.as_ref(), pid).map(Path::to_path_buf);
     tauri::async_runtime::spawn_blocking(move || {
         sample_telemetry(pid, launch_model.as_deref(), &model_path)
     })
@@ -382,12 +380,10 @@ fn sample_telemetry(
                 if let Some((read_bytes, read_ops)) = io {
                     read_bytes_per_sec =
                         read_bytes.saturating_sub(previous.read_bytes) as f64 / elapsed;
-                    read_ops_per_sec =
-                        read_ops.saturating_sub(previous.read_ops) as f64 / elapsed;
+                    read_ops_per_sec = read_ops.saturating_sub(previous.read_ops) as f64 / elapsed;
                 }
                 let cpu_delta = cpu_ticks.saturating_sub(previous.cpu_ticks) as f64;
-                process_cpu_percent =
-                    (cpu_delta / previous.clock_ticks / elapsed * 100.0) as f32;
+                process_cpu_percent = (cpu_delta / previous.clock_ticks / elapsed * 100.0) as f32;
             }
             *guard = Some(Sample {
                 at: Instant::now(),
@@ -497,7 +493,10 @@ pub fn memory_snapshot() -> (u64, u64) {
     #[cfg(target_os = "macos")]
     {
         if let Ok(output) = Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
-            if let Ok(total) = String::from_utf8_lossy(&output.stdout).trim().parse::<u64>() {
+            if let Ok(total) = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u64>()
+            {
                 if total > 0 {
                     return (total, 0);
                 }
@@ -595,10 +594,7 @@ fn device_vendor(device: &Path) -> String {
     let Some(uevent) = read_to_string(&device.join("uevent").to_string_lossy()) else {
         return "unknown".into();
     };
-    let Some(driver) = uevent
-        .lines()
-        .find_map(|line| line.strip_prefix("DRIVER="))
-    else {
+    let Some(driver) = uevent.lines().find_map(|line| line.strip_prefix("DRIVER=")) else {
         return "unknown".into();
     };
     match driver.trim().to_ascii_lowercase().as_str() {
@@ -714,7 +710,9 @@ fn bench_random(file: &File, size: u64, count: usize) -> std::io::Result<f64> {
     let mut bytes = 0u64;
     let started = Instant::now();
     for _ in 0..count {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let offset = seed % (size.saturating_sub(4096).max(1) / 4096) * 4096;
         let read = file.read_exact_at(&mut buffer, offset)?;
         let _ = read;
@@ -863,9 +861,44 @@ pub(crate) const IGNORED_DIRS: &[&str] = &[
 ];
 
 const IGNORED_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "pdf", "zip", "gz", "tgz", "tar", "7z",
-    "rar", "mp4", "mov", "mkv", "mp3", "wav", "onnx", "bin", "so", "dylib", "dll", "exe", "o",
-    "a", "woff", "woff2", "ttf", "otf", "class", "jar", "wasm", "pyc", "gguf", "jns", "safetensors",
+    "png",
+    "jpg",
+    "jpeg",
+    "gif",
+    "webp",
+    "ico",
+    "bmp",
+    "pdf",
+    "zip",
+    "gz",
+    "tgz",
+    "tar",
+    "7z",
+    "rar",
+    "mp4",
+    "mov",
+    "mkv",
+    "mp3",
+    "wav",
+    "onnx",
+    "bin",
+    "so",
+    "dylib",
+    "dll",
+    "exe",
+    "o",
+    "a",
+    "woff",
+    "woff2",
+    "ttf",
+    "otf",
+    "class",
+    "jar",
+    "wasm",
+    "pyc",
+    "gguf",
+    "jns",
+    "safetensors",
 ];
 
 fn collect_project_files(
@@ -901,7 +934,10 @@ fn collect_project_files(
             continue;
         }
         if meta.is_dir() {
-            if IGNORED_DIRS.iter().any(|ignored| ignored.eq_ignore_ascii_case(&name)) {
+            if IGNORED_DIRS
+                .iter()
+                .any(|ignored| ignored.eq_ignore_ascii_case(&name))
+            {
                 continue;
             }
             collect_project_files(root, &path, depth + 1, out, truncated);
@@ -1166,7 +1202,9 @@ fn html_attr(tag: &str, name: &str) -> Option<String> {
             &rest[..end]
         } else {
             let end = rest
-                .find(|character: char| character.is_whitespace() || character == '>' || character == '/')
+                .find(|character: char| {
+                    character.is_whitespace() || character == '>' || character == '/'
+                })
                 .unwrap_or(rest.len());
             &rest[..end]
         };
@@ -1227,7 +1265,8 @@ fn parse_search_results(html: &str, anchor_class: &str) -> Vec<(String, String, 
         let anchor = cursor + relative;
         let after_name = anchor + 2;
         let next = html[after_name..].chars().next();
-        let is_anchor = matches!(next, Some(character) if character.is_whitespace() || character == '>');
+        let is_anchor =
+            matches!(next, Some(character) if character.is_whitespace() || character == '>');
         if !is_anchor {
             cursor = after_name;
             continue;
@@ -1649,6 +1688,20 @@ pub struct LibraryModel {
     /// A LoRA adapter GGUF. It cannot be launched as a base model; the UI
     /// disables Use and points at the Pair drawer instead.
     pub lora: bool,
+    /// A vision projector (`--mmproj`). It is never a chat model, but the
+    /// Library keeps its row so it can be paired and deleted.
+    pub mmproj: bool,
+    /// A `<model>-mtp.jns` companion. The Library hides it from the model
+    /// list; it belongs to its main model.
+    pub mtp_sidecar: bool,
+    /// A downloaded detached MTP head (`.gguf` or `.jns`). The Library hides
+    /// it; it belongs to a main model and is not a standalone model.
+    pub mtp_head: bool,
+    /// The saved engine settings still name this model's MTP sidecar, even
+    /// when the file is gone.
+    pub mtp_configured: bool,
+    /// The `<model>-mtp.jns` sidecar beside this `.jns` main, when present.
+    pub mtp_sidecar_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1689,18 +1742,44 @@ const QUANTS: &[&str] = &[
     "IQ4_XS",
     "IQ4_NL",
     "IQ3_S",
+    "IQ3_XXS",
+    "IQ2_XXS",
+    "IQ2_XS",
+    "IQ2_S",
+    "IQ1_S",
+    "IQ1_M",
     "MXFP4_MOE",
+    "MXFP4",
+    "NVFP4",
+    "PTQ1_0",
+    "TQ2_0",
+    "TQ1_0",
     "BF16",
     "F16",
+    "Q6_K",
+    "Q4_K",
+    "Q5_K",
 ];
 
 const FAMILIES: &[(&str, &str)] = &[
+    // Newer names first: `infer_architecture` takes the first match, so
+    // `qwen3.6` must be tested before `qwen3`.
+    ("qwen4", "Qwen4"),
+    ("qwen3.8", "Qwen3.8"),
+    ("qwen3.6", "Qwen3.6"),
+    ("qwen3.5", "Qwen3.5"),
+    ("qwen3next", "Qwen3-Next"),
+    ("qwen3-next", "Qwen3-Next"),
+    ("qwen3moe", "Qwen3"),
     ("qwen3", "Qwen3"),
-    ("qwen2", "Qwen2"),
     ("qwen", "Qwen"),
+    ("ternary-bonsai", "Ternary-Bonsai"),
+    ("bonsai", "Ternary-Bonsai"),
+    ("inkling", "Inkling"),
+    ("nemotron", "Nemotron"),
+    ("deepseek", "DeepSeek"),
     ("llama", "Llama"),
     ("gemma", "Gemma"),
-    ("deepseek", "DeepSeek"),
     ("mixtral", "Mixtral"),
     ("mistral", "Mistral"),
     ("phi", "Phi"),
@@ -1745,9 +1824,7 @@ fn infer_parameters(name: &str) -> String {
             continue;
         }
         let mut start = index;
-        while start > 0
-            && (chars[start - 1].is_ascii_digit() || chars[start - 1] == '.')
-        {
+        while start > 0 && (chars[start - 1].is_ascii_digit() || chars[start - 1] == '.') {
             start -= 1;
         }
         if start == index {
@@ -1957,6 +2034,24 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
     let root = expand_home(&settings.models_dir);
     let mut files = Vec::new();
     scan_library_files(&root, 0, &mut files);
+    let jns_siblings: Vec<crate::mtp_head::JnsSibling> = files
+        .iter()
+        .filter_map(|path| crate::mtp_head::jns_sibling_info(path))
+        .collect();
+    let jns_heads: HashMap<PathBuf, bool> = files
+        .iter()
+        .filter_map(|path| {
+            let info = crate::mtp_head::jns_sibling_info(path)?;
+            Some((
+                path.clone(),
+                crate::mtp_head::is_detached_jns_head(
+                    &info.name,
+                    info.size_bytes,
+                    &jns_siblings,
+                ),
+            ))
+        })
+        .collect();
 
     let downloads = read_download_manifest(&root);
     let hardware = crate::fit::hardware_profile();
@@ -1977,6 +2072,45 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
                 .extension()
                 .map(|ext| ext.to_string_lossy().to_ascii_uppercase())
                 .unwrap_or_else(|| "—".into());
+            let mtp_sidecar = format == "JNS"
+                && path
+                    .file_name()
+                    .map(|name| {
+                        name.to_string_lossy()
+                            .to_ascii_lowercase()
+                            .ends_with("-mtp.jns")
+                    })
+                    .unwrap_or(false);
+            // A GGUF name is not a verdict: a native-MTP main can end in
+            // `-mtp.gguf`, and a head can carry a neutral name. The row reads
+            // the file's own header instead.
+            let mtp_head = if mtp_sidecar {
+                false
+            } else if format == "JNS" {
+                jns_heads.get(&path).copied().unwrap_or(false)
+            } else if format == "GGUF" {
+                crate::mtp_head::is_head_file(&path)
+            } else {
+                false
+            };
+            let mtp_sidecar_path = if format == "JNS" && !mtp_sidecar {
+                let sidecar = crate::conversion_plan::sidecar_path(&path);
+                sidecar
+                    .is_file()
+                    .then(|| sidecar.to_string_lossy().to_string())
+            } else {
+                None
+            };
+            let mtp_configured = if format == "JNS" && !mtp_sidecar && !mtp_head {
+                let sidecar = crate::conversion_plan::sidecar_path(&path);
+                settings.mtp_mode.eq_ignore_ascii_case("file")
+                    && (crate::mtp_head::setting_matches_path(&settings.mtp_path, &sidecar)
+                        || settings.model_bundles.iter().any(|bundle| {
+                            crate::mtp_head::setting_matches_path(&bundle.mtp_path, &sidecar)
+                        }))
+            } else {
+                false
+            };
             let features = if format == "GGUF" {
                 crate::gguf::features(path.to_string_lossy().as_ref())
             } else {
@@ -2004,12 +2138,12 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
                 .as_ref()
                 .map(|info| info.role == crate::companions::ModelRole::LoraAdapter)
                 .unwrap_or(false);
-            let inferred = infer_quant(&format!(
-                "{} {} {}",
-                name,
-                haystack,
-                path.to_string_lossy()
-            ));
+            let mmproj = header_info
+                .as_ref()
+                .map(|info| info.role == crate::companions::ModelRole::Mmproj)
+                .unwrap_or(false);
+            let inferred =
+                infer_quant(&format!("{} {} {}", name, haystack, path.to_string_lossy()));
             let quant = choose_quant(
                 record.map(|value| value.quant.as_str()),
                 &inferred,
@@ -2046,6 +2180,11 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
                 same_repo_count: 1,
                 fit,
                 lora,
+                mmproj,
+                mtp_sidecar,
+                mtp_head,
+                mtp_configured,
+                mtp_sidecar_path,
             }
         })
         .collect();
@@ -2053,6 +2192,9 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
     let mut repo_counts: HashMap<String, usize> = HashMap::new();
     let mut copy_counts: HashMap<(String, u64), usize> = HashMap::new();
     for model in &models {
+        if model.mtp_sidecar || model.mtp_head {
+            continue;
+        }
         if let Some(repo) = &model.repo {
             *repo_counts.entry(repo.clone()).or_default() += 1;
         }
@@ -2061,6 +2203,9 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
             .or_default() += 1;
     }
     for model in &mut models {
+        if model.mtp_sidecar || model.mtp_head {
+            continue;
+        }
         model.same_repo_count = model
             .repo
             .as_ref()
@@ -2072,6 +2217,10 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
             .unwrap_or(1)
             > 1;
     }
+
+    // Detached heads and generated sidecars belong to a main model. They are
+    // files in the folder, but they must not appear in any model picker.
+    models.retain(|model| !model.mtp_sidecar && !model.mtp_head);
 
     models.sort_by(|a, b| {
         b.size_bytes
@@ -2185,65 +2334,123 @@ pub async fn verify_local_model(
 }
 
 #[tauri::command]
-pub fn delete_local_model(
+pub async fn delete_local_model(
     store: State<'_, std::sync::Arc<SettingsStore>>,
+    supervisor: State<'_, std::sync::Arc<EngineSupervisor>>,
     path: String,
 ) -> AppResult<u64> {
-    let settings = store.get();
+    let mut settings = store.get();
     let target = validate_model_file(&settings, &path)?;
-    let mut active_paths = vec![
-        settings.model_path.clone(),
-        settings.llama_model_path.clone(),
-        settings.llama_draft_path.clone(),
-        settings.llama_mtp_path.clone(),
-        settings.llama_mmproj_path.clone(),
-        settings.draft_path.clone(),
-    ];
-    active_paths.extend(settings.llama_loras.iter().map(|lora| lora.path.clone()));
-    let active_main = |main: &str| {
-        !main.trim().is_empty()
-            && expand_home(main).canonicalize().ok().as_deref() == Some(target.as_path())
-    };
-    let active = active_paths
-        .iter()
-        .filter(|value| !value.trim().is_empty())
-        .filter_map(|value| expand_home(value).canonicalize().ok())
-        .any(|active| active == target);
-    if active {
-        return Err(AppError::message(
-            "That model is active. Select another model before deleting it.",
-        ));
+
+    // Only a child that is actually running owns a file. The old guard also
+    // counted the other engine's saved path, so a model that was merely
+    // selected once blocked the delete after the user switched engines.
+    if let Some(active) = supervisor.inner().active_info().await {
+        if active_engine_uses_path(&active, &target) {
+            return Err(AppError::message(
+                "That model is loaded by the running engine. Stop the engine before deleting it.",
+            ));
+        }
     }
 
-    // A model can also be bound as a companion by the active bundle while the
-    // bundle's main model is the one running. Deleting it would break the next
-    // launch, so refuse until the user explicitly unpairs it.
-    let bound_to_active_bundle = settings.model_bundles.iter().any(|bundle| {
-        let bundle_is_active = active_main(&bundle.main_model_path)
-            || (!settings.active_bundle_id.is_empty()
-                && bundle.id == settings.active_bundle_id
-                && active_main(&settings.llama_model_path));
-        bundle_is_active
-            && [
-                bundle.mmproj_path.as_str(),
-                bundle.draft_model_path.as_str(),
-                bundle.mtp_path.as_str(),
-            ]
-                .iter()
-                .map(|value| value.to_string())
-                .chain(bundle.loras.iter().map(|lora| lora.path.clone()))
-                .filter(|value| !value.trim().is_empty())
-                .filter_map(|value| expand_home(&value).canonicalize().ok())
-                .any(|bound| bound == target)
-    });
-    if bound_to_active_bundle {
-        return Err(AppError::message(
-            "That file is bound to the active model bundle. Unpair the projector, draft model, MTP head or LoRA adapter in the Library before deleting it.",
-        ));
-    }
     let bytes = fs::metadata(&target)?.len();
+    // Deleting a model also drops the saved paths that name it. Otherwise the
+    // next launch would fail on a file that no longer exists.
+    if forget_model_paths(&mut settings, &target) {
+        store.save(settings)?;
+    }
     fs::remove_file(&target)?;
     Ok(bytes)
+}
+
+/// True when the running child was launched with this file as its main model
+/// or vision projector. Draft, MTP and LoRA files are not in the public launch
+/// summary; a running child already holds them open, so their saved paths are
+/// cleared without blocking the delete.
+fn active_engine_uses_path(active: &ActiveEngineInfo, target: &Path) -> bool {
+    std::iter::once(active.model.as_str())
+        .chain(active.mmproj_path.as_deref())
+        .filter(|value| !value.trim().is_empty())
+        .filter_map(|value| expand_home(value).canonicalize().ok())
+        .any(|active| active == target)
+}
+
+fn path_is(value: &str, target: &Path) -> bool {
+    !value.trim().is_empty()
+        && expand_home(value).canonicalize().ok().as_deref() == Some(target)
+}
+
+/// Remove every saved reference to a file that is about to be deleted.
+/// Returns true when the settings changed and must be persisted.
+fn forget_model_paths(settings: &mut AppSettings, target: &Path) -> bool {
+    let mut changed = false;
+    for value in [&mut settings.model_path, &mut settings.llama_model_path] {
+        if path_is(value, target) {
+            value.clear();
+            changed = true;
+        }
+    }
+    if path_is(&settings.llama_mmproj_path, target) {
+        settings.llama_mmproj_path.clear();
+        changed = true;
+    }
+    if path_is(&settings.llama_draft_path, target) {
+        settings.llama_draft_path.clear();
+        changed = true;
+    }
+    if path_is(&settings.llama_mtp_path, target) {
+        settings.llama_mtp_path.clear();
+        settings.llama_mtp_mode = "off".into();
+        changed = true;
+    }
+    if path_is(&settings.draft_path, target) {
+        settings.draft_path.clear();
+        changed = true;
+    }
+    if path_is(&settings.mtp_path, target) {
+        settings.mtp_path.clear();
+        settings.mtp_mode = "off".into();
+        changed = true;
+    }
+    let loras = settings.llama_loras.len();
+    settings
+        .llama_loras
+        .retain(|lora| !path_is(&lora.path, target));
+    changed |= settings.llama_loras.len() != loras;
+
+    let mut removed_bundle = false;
+    settings.model_bundles.retain_mut(|bundle| {
+        if path_is(&bundle.main_model_path, target) {
+            removed_bundle = true;
+            return false;
+        }
+        for value in [
+            &mut bundle.mmproj_path,
+            &mut bundle.draft_model_path,
+            &mut bundle.mtp_path,
+        ] {
+            if path_is(value, target) {
+                value.clear();
+                changed = true;
+            }
+        }
+        let loras = bundle.loras.len();
+        bundle.loras.retain(|lora| !path_is(&lora.path, target));
+        changed |= bundle.loras.len() != loras;
+        true
+    });
+    if removed_bundle {
+        changed = true;
+        if !settings.active_bundle_id.is_empty()
+            && !settings
+                .model_bundles
+                .iter()
+                .any(|bundle| bundle.id == settings.active_bundle_id)
+        {
+            settings.active_bundle_id.clear();
+        }
+    }
+    changed
 }
 
 #[tauri::command]
@@ -2281,7 +2488,9 @@ fn validate_model_file(settings: &AppSettings, path: &str) -> AppResult<PathBuf>
         .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if extension != "gguf" && extension != "jns" {
-        return Err(AppError::message("Only .gguf and .jns model files can be managed."));
+        return Err(AppError::message(
+            "Only .gguf and .jns model files can be managed.",
+        ));
     }
     if !target.is_file() {
         return Err(AppError::message("That model path is not a file."));
@@ -2306,7 +2515,7 @@ fn sha256_file(path: &Path) -> AppResult<String> {
 }
 
 #[cfg(unix)]
-fn free_disk_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_disk_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -2318,7 +2527,7 @@ fn free_disk_bytes(path: &Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-fn free_disk_bytes(_path: &Path) -> Option<u64> {
+pub(crate) fn free_disk_bytes(_path: &Path) -> Option<u64> {
     None
 }
 
@@ -2405,6 +2614,62 @@ fn launch_external(url: &str) -> AppResult<()> {
 mod tests {
     use super::*;
 
+    const TYPE_UINT32: u32 = 4;
+    const TYPE_STRING: u32 = 8;
+
+    fn push_key(bytes: &mut Vec<u8>, key: &str) {
+        bytes.extend((key.len() as u64).to_le_bytes());
+        bytes.extend(key.as_bytes());
+    }
+
+    fn push_string(bytes: &mut Vec<u8>, value: &str) {
+        bytes.extend((value.len() as u64).to_le_bytes());
+        bytes.extend(value.as_bytes());
+    }
+
+    fn push_string_kv(bytes: &mut Vec<u8>, key: &str, value: &str) {
+        push_key(bytes, key);
+        bytes.extend(TYPE_STRING.to_le_bytes());
+        push_string(bytes, value);
+    }
+
+    fn push_u32_kv(bytes: &mut Vec<u8>, key: &str, value: u32) {
+        push_key(bytes, key);
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(value.to_le_bytes());
+    }
+
+    fn push_tensor(bytes: &mut Vec<u8>, name: &str) {
+        push_key(bytes, name);
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+    }
+
+    /// Write a GGUF header with one `nextn` tensor in each listed block.
+    fn write_gguf(path: &Path, architecture: &str, block_count: u32, blocks: &[u32]) {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend((blocks.len() as u64).to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        push_string_kv(&mut bytes, "general.architecture", architecture);
+        push_u32_kv(
+            &mut bytes,
+            &format!("{architecture}.nextn_predict_layers"),
+            1,
+        );
+        push_u32_kv(
+            &mut bytes,
+            &format!("{architecture}.block_count"),
+            block_count,
+        );
+        for block in blocks {
+            push_tensor(&mut bytes, &format!("blk.{block}.nextn.eh_proj.weight"));
+        }
+        fs::write(path, bytes).expect("write a GGUF header");
+    }
+
     #[test]
     fn secondary_gguf_shards_are_not_library_entries() {
         let root = std::env::temp_dir().join(format!(
@@ -2427,6 +2692,207 @@ mod tests {
         assert_eq!(names.len(), 2);
         assert!(names.contains(&"model-00001-of-00003.gguf".into()));
         assert!(names.contains(&"single.gguf".into()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn library_hides_mtp_heads_but_keeps_the_main_row() {
+        let root = std::env::temp_dir().join(format!(
+            "mikrotitan-mtp-library-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = SettingsStore::load(root.join("config"), root.join("data"), None)
+            .expect("load settings");
+        let models = root.join("models");
+        fs::create_dir_all(&models).expect("create models folder");
+        fs::write(models.join("qwen4.jns"), vec![0u8; 400]).expect("write main");
+        fs::write(models.join("qwen4-mtp.jns"), b"sidecar").expect("write sidecar");
+        fs::write(models.join("qwen4-mtp-q4k.jns"), b"head").expect("write jns head");
+        write_gguf(&models.join("mtp-gemma.gguf"), "gemma4exp", 9, &[8]);
+        write_gguf(&models.join("main.gguf"), "gemma4exp", 9, &[0, 1, 2]);
+        let native_main = models.join(
+            "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.jns",
+        );
+        let native_sidecar = models.join(
+            "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M-mtp.jns",
+        );
+        fs::write(&native_main, b"native main").expect("write native main");
+        fs::write(&native_sidecar, b"native sidecar").expect("write native sidecar");
+        let mut settings = store.get();
+        settings.models_dir = models.to_string_lossy().to_string();
+        settings.mtp_mode = "file".into();
+        settings.mtp_path = models
+            .join("qwen4-mtp.jns")
+            .to_string_lossy()
+            .to_string();
+        store.save(settings).expect("save settings");
+
+        let listed = library_models_snapshot(&store);
+        let names: Vec<&str> = listed.iter().map(|model| model.name.as_str()).collect();
+        assert!(names.contains(&"qwen4"));
+        assert!(names.contains(&"main"));
+        assert!(names.contains(&"Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M"));
+        assert!(!names.contains(&"qwen4-mtp-q4k"));
+        assert!(!names.contains(&"mtp-gemma"));
+        assert!(!names.contains(&"Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M-mtp"));
+        let qwen = listed
+            .iter()
+            .find(|model| model.name == "qwen4")
+            .expect("the main row");
+        assert!(qwen.mtp_sidecar_path.is_some());
+        assert!(qwen.mtp_configured);
+        let native = listed
+            .iter()
+            .find(|model| Path::new(&model.path) == native_main.as_path())
+            .expect("the main row whose name carries MTP");
+        assert!(native.mtp_sidecar_path.is_some());
+        assert!(!native.mtp_head);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_deleted_model_is_forgotten_by_every_saved_setting() {
+        let root = std::env::temp_dir().join(format!(
+            "mikrotitan-forget-model-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create folder");
+        let main = root.join("qwen4.gguf");
+        let kept = root.join("qwen4-keep.gguf");
+        fs::write(&main, b"GGUF").expect("write main");
+        fs::write(&kept, b"GGUF").expect("write kept");
+        let target = main.canonicalize().expect("canonical main");
+        let main_text = target.to_string_lossy().to_string();
+        let kept_text = kept
+            .canonicalize()
+            .expect("canonical kept")
+            .to_string_lossy()
+            .to_string();
+
+        let mut settings = AppSettings::default();
+        settings.model_path = main_text.clone();
+        settings.llama_model_path = main_text.clone();
+        settings.llama_mmproj_path = main_text.clone();
+        settings.llama_draft_path = main_text.clone();
+        settings.llama_mtp_path = main_text.clone();
+        settings.llama_mtp_mode = "mtp".into();
+        settings.draft_path = main_text.clone();
+        settings.mtp_path = main_text.clone();
+        settings.mtp_mode = "file".into();
+        settings.llama_loras = vec![crate::companions::LoraAttachment {
+            path: main_text.clone(),
+            scale: 1.0,
+        }];
+        settings.model_bundles = vec![
+            crate::companions::ModelBundle {
+                id: "bundle-a".into(),
+                main_model_path: main_text.clone(),
+                ..Default::default()
+            },
+            crate::companions::ModelBundle {
+                id: "bundle-b".into(),
+                main_model_path: kept_text.clone(),
+                mmproj_path: main_text.clone(),
+                ..Default::default()
+            },
+        ];
+        settings.active_bundle_id = "bundle-a".into();
+
+        assert!(forget_model_paths(&mut settings, &target));
+        assert!(settings.model_path.is_empty());
+        assert!(settings.llama_model_path.is_empty());
+        assert!(settings.llama_mmproj_path.is_empty());
+        assert!(settings.llama_draft_path.is_empty());
+        assert!(settings.llama_mtp_path.is_empty());
+        assert_eq!(settings.llama_mtp_mode, "off");
+        assert!(settings.draft_path.is_empty());
+        assert!(settings.mtp_path.is_empty());
+        assert_eq!(settings.mtp_mode, "off");
+        assert!(settings.llama_loras.is_empty());
+        assert!(settings.active_bundle_id.is_empty());
+        assert_eq!(settings.model_bundles.len(), 1);
+        assert_eq!(settings.model_bundles[0].id, "bundle-b");
+        assert_eq!(settings.model_bundles[0].main_model_path, kept_text);
+        assert!(settings.model_bundles[0].mmproj_path.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn library_keeps_a_main_named_mtp_with_a_quant() {
+        let root = std::env::temp_dir().join(format!(
+            "mikrotitan-mtp-main-name-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = SettingsStore::load(root.join("config"), root.join("data"), None)
+            .expect("load settings");
+        let models = root.join("models");
+        fs::create_dir_all(&models).expect("create models folder");
+        fs::write(
+            models.join("Qwen3.6-35B-A3B-MTP-Q4_K_M.jns"),
+            vec![0u8; 400],
+        )
+        .expect("write the main with MTP in its name");
+        fs::write(
+            models.join("Qwen3.6-35B-A3B-Q4_K_M.jns"),
+            vec![0u8; 400],
+        )
+        .expect("write the plain main");
+        fs::write(
+            models.join("Qwen3.6-35B-A3B-mtp-q4k.jns"),
+            vec![0u8; 10],
+        )
+        .expect("write the real head");
+        let mut settings = store.get();
+        settings.models_dir = models.to_string_lossy().to_string();
+        store.save(settings).expect("save settings");
+
+        let listed = library_models_snapshot(&store);
+        let names: Vec<&str> = listed.iter().map(|model| model.name.as_str()).collect();
+        assert!(names.contains(&"Qwen3.6-35B-A3B-MTP-Q4_K_M"));
+        assert!(names.contains(&"Qwen3.6-35B-A3B-Q4_K_M"));
+        assert!(!names.contains(&"Qwen3.6-35B-A3B-mtp-q4k"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn library_reads_the_gguf_header_instead_of_the_mtp_name() {
+        let root = std::env::temp_dir().join(format!(
+            "mikrotitan-gguf-header-row-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let store = SettingsStore::load(root.join("config"), root.join("data"), None)
+            .expect("load settings");
+        let models = root.join("models");
+        fs::create_dir_all(&models).expect("create models folder");
+        // A full model: its header names every block, so it is not a head
+        // even though the file name ends in `-mtp.gguf`.
+        let blocks: Vec<u32> = (0..9).collect();
+        write_gguf(
+            &models.join("Qwen3.6-35B-A3B-Native-MTP-Preserved-mtp.gguf"),
+            "qwen4exp",
+            9,
+            &blocks,
+        );
+        // A real single-block head whose name does not mention MTP.
+        write_gguf(&models.join("qwen4-helper.gguf"), "qwen4exp", 9, &[8]);
+        let mut settings = store.get();
+        settings.models_dir = models.to_string_lossy().to_string();
+        store.save(settings).expect("save settings");
+
+        let listed = library_models_snapshot(&store);
+        let names: Vec<&str> = listed.iter().map(|model| model.name.as_str()).collect();
+        let main = "Qwen3.6-35B-A3B-Native-MTP-Preserved-mtp";
+        assert!(names.contains(&main), "{names:?}");
+        assert!(!names.contains(&"qwen4-helper"), "{names:?}");
+        let row = listed
+            .iter()
+            .find(|model| model.name == main)
+            .expect("the main row");
+        assert!(!row.mtp_head);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2468,10 +2934,7 @@ mod tests {
             (8_188 * MIB, (8_188 - 1_024) * MIB)
         );
         // "Any" must not sum the carve-out into the discrete card either.
-        assert_eq!(
-            select_vram(&devices, VramPreference::Any).0,
-            8_188 * MIB
-        );
+        assert_eq!(select_vram(&devices, VramPreference::Any).0, 8_188 * MIB);
     }
 
     #[test]
@@ -2479,7 +2942,10 @@ mod tests {
         let devices = [vram("intel", 512, 0)];
         assert_eq!(select_vram(&devices, VramPreference::Cuda), (0, 0));
         assert_eq!(select_vram(&devices, VramPreference::Rocm), (0, 0));
-        assert_eq!(select_vram(&devices, VramPreference::Any).0, 512 * 1024 * 1024);
+        assert_eq!(
+            select_vram(&devices, VramPreference::Any).0,
+            512 * 1024 * 1024
+        );
     }
 
     #[test]
@@ -2547,7 +3013,10 @@ mod tests {
         // Older manifests stored the container name; it must not hide the header.
         assert_eq!(choose_quant(Some("GGUF"), "—", Some("Q5_K"), true), "Q5_K");
         // The recorded download is the most exact source.
-        assert_eq!(choose_quant(Some("Q4_K_M"), "—", Some("Q4_K"), true), "Q4_K_M");
+        assert_eq!(
+            choose_quant(Some("Q4_K_M"), "—", Some("Q4_K"), true),
+            "Q4_K_M"
+        );
         // The file name is more specific than the dominant tensor type.
         assert_eq!(choose_quant(None, "Q8_0", Some("Q4_K"), true), "Q8_0");
         // Nothing known at all.
@@ -2620,10 +3089,8 @@ mod tests {
 
     #[test]
     fn hashes_model_files_with_sha256() {
-        let path = std::env::temp_dir().join(format!(
-            "janas-sha-{}.bin",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("janas-sha-{}.bin", uuid::Uuid::new_v4().simple()));
         fs::write(&path, b"abc").expect("write fixture");
         assert_eq!(
             sha256_file(&path).expect("hash"),
@@ -2707,4 +3174,3 @@ mod tests {
         assert_eq!(launch_model_for_pid(None, Some(77)), None);
     }
 }
-

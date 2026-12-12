@@ -24,7 +24,7 @@ import { persistSettings } from "./hooks/useSettings";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { api, Events } from "./lib/api";
 import { engineLabel } from "./lib/engine-controller";
-import { errorMessage } from "./lib/format";
+import { errorMessage, mtpSidecarPath } from "./lib/format";
 import type { AppUpdateInfo, ViewId } from "./types";
 
 const HEADINGS: Record<ViewId, { title: string; subtitle: string }> = {
@@ -336,6 +336,23 @@ export default function App() {
             <ModelLibraryView
               onUseModel={useModel}
               onStartDownload={downloads.start}
+              onPairMtpHead={async (main, head) => {
+                if (head.toLowerCase().endsWith(".jns")) {
+                  await api.pairJnsMtpHead(main, head);
+                  setToast(
+                    "MTP head paired. The engine will find it beside the model.",
+                  );
+                  return;
+                }
+                setView("compiler");
+                void converter.startHead({
+                  head,
+                  model: main,
+                  output: mtpSidecarPath(main),
+                  overwrite: false,
+                });
+              }}
+              onUnpairMtp={async (main) => api.unpairJnsMtp(main)}
               pairTarget={libraryPairTarget}
               onPairTargetHandled={() => setLibraryPairTarget(null)}
               onNotify={setToast}
@@ -362,6 +379,12 @@ export default function App() {
         onPairBase={(path) => {
           setLibraryPairTarget(path);
           setView("library");
+        }}
+        convertBusy={converter.running}
+        builtHeads={downloads.builtHeads}
+        onConvertHead={(head, main) => {
+          setView("compiler");
+          void converter.startHeadAfterDownload({ head, main });
         }}
       />
 

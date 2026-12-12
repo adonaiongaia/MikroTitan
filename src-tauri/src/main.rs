@@ -3,27 +3,30 @@
 mod agent;
 mod artifact_frame;
 mod benchmark_runner;
+mod capabilities;
 mod chat_store;
 mod companions;
+mod conversion_plan;
 mod converter;
-mod capabilities;
 mod desktop_launcher;
-mod engine;
-mod engines;
 #[cfg(test)]
 mod dual_engine_harness;
+mod engine;
+mod engines;
 mod error;
 mod fit;
 mod gateway;
 mod gguf;
 mod gpu_doctor;
 mod huggingface;
+mod janas_catalog;
 mod linux_media;
 mod logging;
 mod mcp;
 mod memory;
-mod native_audio;
 mod model_import;
+mod mtp_head;
+mod native_audio;
 mod provision;
 mod rag;
 mod sandbox;
@@ -38,21 +41,19 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use benchmark_runner::BenchmarkRunner;
-use chat_store::{
-    ChatBackupInfo, ChatImportSummary, ChatStore, ChatStoreStats, StoredSession,
-};
+use chat_store::{ChatBackupInfo, ChatImportSummary, ChatStore, ChatStoreStats, StoredSession};
 use converter::{ConversionStarted, ConvertRequest, ConverterManager};
-use memory::{MemoryFact, MemoryStore};
-use provision::Provisioner;
-use rag::{
-    KnowledgeCollection, KnowledgeCollectionDetail, KnowledgeStore, RagIndexSummary, RagQueryResult,
-};
 use engine::{ChatRequest, EngineManager, EngineSnapshot, EngineStatus};
 use engines::binary::BinaryManager;
 use engines::{ActiveEngineInfo, EngineKind, EngineSupervisor};
 use error::{AppError, AppResult};
 use huggingface::{
     DownloadManager, DownloadRequest, DownloadStarted, HfModel, HfQuant, SearchRequest,
+};
+use memory::{MemoryFact, MemoryStore};
+use provision::Provisioner;
+use rag::{
+    KnowledgeCollection, KnowledgeCollectionDetail, KnowledgeStore, RagIndexSummary, RagQueryResult,
 };
 use settings::{AppSettings, BinaryProbe, LocalModel, SettingsStore};
 
@@ -120,10 +121,7 @@ async fn stop_engine(
 ) -> AppResult<()> {
     let supervisor = supervisor.inner().clone();
     let settings = store.get();
-    supervisor
-        .switch(&app, &settings, None)
-        .await
-        .map(|_| ())
+    supervisor.switch(&app, &settings, None).await.map(|_| ())
 }
 
 #[tauri::command]
@@ -220,10 +218,7 @@ fn rag_create_collection(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn rag_delete_collection(
-    store: State<'_, Arc<KnowledgeStore>>,
-    id: String,
-) -> AppResult<bool> {
+fn rag_delete_collection(store: State<'_, Arc<KnowledgeStore>>, id: String) -> AppResult<bool> {
     store.delete(&id)
 }
 
@@ -393,10 +388,7 @@ fn chat_session_delete(store: State<'_, Arc<ChatStore>>, id: String) -> AppResul
 }
 
 #[tauri::command]
-async fn chat_asset_data_url(
-    store: State<'_, Arc<ChatStore>>,
-    asset: String,
-) -> AppResult<String> {
+async fn chat_asset_data_url(store: State<'_, Arc<ChatStore>>, asset: String) -> AppResult<String> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || store.asset_data_url(&asset))
         .await
@@ -465,10 +457,7 @@ fn chat_backup_list(store: State<'_, Arc<ChatStore>>) -> Vec<ChatBackupInfo> {
 }
 
 #[tauri::command]
-fn chat_restore_backup(
-    store: State<'_, Arc<ChatStore>>,
-    id: String,
-) -> AppResult<StoredSession> {
+fn chat_restore_backup(store: State<'_, Arc<ChatStore>>, id: String) -> AppResult<StoredSession> {
     store.restore_backup(&id)
 }
 
@@ -492,12 +481,64 @@ fn start_conversion(
     manager.start(&app, &store.get(), request)
 }
 
+/// Convert a detached `mtp-*.gguf` head into `<model>-mtp.jns` beside the
+/// main model. Gemma 4's assistant uses `gguf2jns`; a block head uses
+/// `hf2jns_mtp`.
 #[tauri::command]
-fn cancel_conversion(
+fn start_head_conversion(
     app: AppHandle,
     manager: State<'_, Arc<ConverterManager>>,
-) -> AppResult<()> {
+    store: State<'_, Arc<SettingsStore>>,
+    request: mtp_head::HeadConvertRequest,
+) -> AppResult<ConversionStarted> {
+    manager.start_head(&app, &store.get(), request)
+}
+
+/// Convert a downloaded main GGUF and its detached MTP head in one action.
+/// The header decides what a head is; a renamed file still works.
+#[tauri::command]
+fn start_download_head_conversion(
+    app: AppHandle,
+    manager: State<'_, Arc<ConverterManager>>,
+    store: State<'_, Arc<SettingsStore>>,
+    request: mtp_head::HeadAfterDownloadRequest,
+) -> AppResult<ConversionStarted> {
+    manager.start_head_after_download(&app, &store.get(), request)
+}
+
+#[tauri::command]
+fn cancel_conversion(app: AppHandle, manager: State<'_, Arc<ConverterManager>>) -> AppResult<()> {
     manager.cancel(&app)
+}
+
+/// Read-only check the Converter view runs before it starts a job: the
+/// architecture, the weight types, the shards, the MTP block and the space the
+/// job needs.
+#[tauri::command]
+fn conversion_preflight(request: ConvertRequest) -> AppResult<conversion_plan::PreflightReport> {
+    converter::preflight(&request.input, &request.output)
+}
+
+/// The built-in `janas-get` catalog, with the CLI's own ids when it is
+/// installed.
+#[tauri::command]
+async fn get_janas_catalog() -> janas_catalog::CatalogView {
+    tauri::async_runtime::spawn_blocking(janas_catalog::view)
+        .await
+        .unwrap_or_else(|_| janas_catalog::CatalogView {
+            entries: janas_catalog::CATALOG.to_vec(),
+            cli_installed: false,
+            cli_count: 0,
+            cli_error: Some("The catalog task failed.".into()),
+        })
+}
+
+#[tauri::command]
+async fn catalog_quants(
+    store: State<'_, Arc<SettingsStore>>,
+    id: String,
+) -> AppResult<huggingface::CatalogListing> {
+    huggingface::catalog_quants(id, &store.get().hf_token).await
 }
 
 #[tauri::command]
@@ -582,12 +623,8 @@ async fn update_live_lora_scales(
 
     let current = store.get();
     let api_key = current.api_key.trim();
-    let Some(loaded) = capabilities::fetch_live_lora_adapters(
-        &active.host,
-        active.port,
-        api_key,
-    )
-    .await
+    let Some(loaded) =
+        capabilities::fetch_live_lora_adapters(&active.host, active.port, api_key).await
     else {
         return Ok(LoraApplyResult::RestartRequired);
     };
@@ -825,7 +862,15 @@ fn main() {
             rag_query,
             rag_remove_path,
             start_conversion,
+            start_head_conversion,
+            start_download_head_conversion,
+            mtp_head::inspect_jns_mtp,
+            mtp_head::pair_jns_mtp_head,
+            mtp_head::unpair_jns_mtp,
             cancel_conversion,
+            conversion_preflight,
+            get_janas_catalog,
+            catalog_quants,
             search_models,
             list_model_quants,
             get_model_card,

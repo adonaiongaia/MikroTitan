@@ -33,6 +33,8 @@ const TYPE_INT64: u32 = 11;
 const TYPE_FLOAT64: u32 = 12;
 
 const MAX_METADATA_ENTRIES: u64 = 1_000_000;
+const MAX_TENSOR_INFOS: u64 = 1_000_000;
+const MAX_TENSOR_DIMS: u32 = 8;
 const MAX_KEY_BYTES: u64 = 16 * 1024;
 const MAX_ARCHITECTURE_BYTES: u64 = 16 * 1024;
 const MAX_NAME_BYTES: u64 = 16 * 1024;
@@ -71,6 +73,11 @@ struct Metadata {
     layer_count: Option<u32>,
     name: Option<String>,
     chat_template: Option<String>,
+    nextn_predict_layers: Option<u32>,
+    block_indices: Vec<u32>,
+    nextn_tensors: bool,
+    quant_types: Vec<String>,
+    lora: bool,
     sliding_window: bool,
     hybrid_attention: bool,
     short_conv: bool,
@@ -165,6 +172,115 @@ pub fn features(path: &str) -> Option<GgufFeatures> {
     })
 }
 
+/// The conversion pre-flight facts: architecture, MTP block, weight types and
+/// whether the file is an adapter. Unlike [`features`], a malformed file is an
+/// error, because the converter must not start on a guess.
+pub fn facts(path: &str) -> AppResult<crate::conversion_plan::GgufFacts> {
+    let (_, metadata) = inspect_metadata(path)?;
+    Ok(crate::conversion_plan::GgufFacts {
+        architecture: metadata.architecture,
+        nextn_predict_layers: metadata.nextn_predict_layers,
+        block_count: metadata.layer_count,
+        block_indices: metadata.block_indices,
+        nextn_tensors: metadata.nextn_tensors,
+        quant_types: metadata.quant_types,
+        lora: metadata.lora,
+    })
+}
+
+/// GGML tensor type ids. Unknown ids keep their number instead of a wrong
+/// label, so a new format shows up as `TYPE(40)` rather than as a lie.
+fn tensor_type_name(value: u32) -> String {
+    let name = match value {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        20 => "IQ4_NL",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        29 => "IQ1_M",
+        30 => "BF16",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        39 => "MXFP4",
+        other => return format!("TYPE({other})"),
+    };
+    name.to_string()
+}
+
+/// Read the tensor table that follows the metadata. It is the only place the
+/// weight types and the adapter role are visible. A file whose tensor table
+/// cannot be read keeps its metadata instead of failing whole.
+fn read_tensor_infos<R: Read + Seek>(
+    reader: &mut R,
+    count: u64,
+    metadata: &mut Metadata,
+) -> Result<(), String> {
+    if count > MAX_TENSOR_INFOS {
+        return Err(format!(
+            "the tensor table declares an unreasonable {count} entries"
+        ));
+    }
+    for _ in 0..count {
+        let name = read_sized(reader, MAX_KEY_BYTES, "tensor name")?;
+        let name = String::from_utf8_lossy(&name).to_ascii_lowercase();
+        if name.contains(".nextn.") {
+            metadata.nextn_tensors = true;
+        }
+        if let Some(index) = tensor_block_index(&name) {
+            if !metadata.block_indices.contains(&index) {
+                metadata.block_indices.push(index);
+            }
+        }
+        if name.contains("lora_a")
+            || name.contains("lora_b")
+            || name.contains("lora.")
+            || name.contains(".lora")
+        {
+            metadata.lora = true;
+        }
+        let dims = read_u32(reader)?;
+        if dims > MAX_TENSOR_DIMS {
+            return Err(format!("a tensor declares {dims} dimensions"));
+        }
+        for _ in 0..dims {
+            let _ = read_u64(reader)?;
+        }
+        let kind = read_u32(reader)?;
+        // Each tensor entry ends with its byte offset into the data section.
+        // Skip it, or the next tensor name starts at the wrong byte.
+        let _ = read_u64(reader)?;
+        if kind != 0 {
+            let label = tensor_type_name(kind);
+            if !metadata.quant_types.iter().any(|known| known == &label) {
+                metadata.quant_types.push(label);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `blk.47.nextn.eh_proj.weight` gives `47`.
+fn tensor_block_index(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("blk.")?;
+    let (index, _) = rest.split_once('.')?;
+    index.parse().ok()
+}
+
 fn read_metadata<R: Read + Seek>(reader: &mut R) -> Result<Metadata, String> {
     let mut magic = [0u8; 4];
     read_exact(reader, &mut magic)?;
@@ -178,7 +294,7 @@ fn read_metadata<R: Read + Seek>(reader: &mut R) -> Result<Metadata, String> {
             "unsupported GGUF version {version}; this build reads version 2 and 3 files"
         ));
     }
-    let _tensor_count = read_u64(reader)?;
+    let tensor_count = read_u64(reader)?;
     let metadata_count = read_u64(reader)?;
     if metadata_count > MAX_METADATA_ENTRIES {
         return Err(format!(
@@ -194,11 +310,7 @@ fn read_metadata<R: Read + Seek>(reader: &mut R) -> Result<Metadata, String> {
 
         if key == "general.architecture" {
             if value_type == TYPE_STRING {
-                let raw = read_sized(
-                    reader,
-                    MAX_ARCHITECTURE_BYTES,
-                    "general.architecture value",
-                )?;
+                let raw = read_sized(reader, MAX_ARCHITECTURE_BYTES, "general.architecture value")?;
                 let architecture = String::from_utf8_lossy(&raw).trim().to_string();
                 if !architecture.is_empty() {
                     metadata.architecture = Some(architecture);
@@ -266,6 +378,15 @@ fn read_metadata<R: Read + Seek>(reader: &mut R) -> Result<Metadata, String> {
             continue;
         }
 
+        if key == "nextn_predict_layers" || key.ends_with(".nextn_predict_layers") {
+            if let Some(value) = read_unsigned_value(reader, value_type)? {
+                if value > 0 && value <= u32::MAX as u64 {
+                    metadata.nextn_predict_layers = Some(value as u32);
+                }
+            }
+            continue;
+        }
+
         if key == "block_count" || key.ends_with(".block_count") {
             if let Some(value) = read_unsigned_value(reader, value_type)? {
                 if value > 0 && value <= u32::MAX as u64 {
@@ -278,10 +399,17 @@ fn read_metadata<R: Read + Seek>(reader: &mut R) -> Result<Metadata, String> {
         skip_value(reader, value_type, 0)?;
     }
 
+    // The tensor table follows the metadata. Reading it is best effort: a
+    // truncated or unusual table must not hide the layer count.
+    let _ = read_tensor_infos(reader, tensor_count, &mut metadata);
+
     Ok(metadata)
 }
 
-fn read_metadata_string<R: Read + Seek>(reader: &mut R, max: u64) -> Result<Option<String>, String> {
+fn read_metadata_string<R: Read + Seek>(
+    reader: &mut R,
+    max: u64,
+) -> Result<Option<String>, String> {
     let length = read_u64(reader)?;
     if length > max {
         skip_bytes(reader, length)?;
@@ -383,10 +511,7 @@ fn read_unsigned_value<R: Read + Seek>(
 /// Read a `recurrent_layers` array. A non-empty bool array with at least one
 /// true entry marks the model as hybrid; index arrays are treated the same way
 /// because their presence means some layers use recurrent attention.
-fn read_recurrent_layers<R: Read + Seek>(
-    reader: &mut R,
-    value_type: u32,
-) -> Result<bool, String> {
+fn read_recurrent_layers<R: Read + Seek>(reader: &mut R, value_type: u32) -> Result<bool, String> {
     if value_type != TYPE_ARRAY {
         skip_value(reader, value_type, 0)?;
         return Ok(false);
@@ -419,9 +544,7 @@ fn read_recurrent_layers<R: Read + Seek>(
 fn read_sized<R: Read>(reader: &mut R, max: u64, label: &str) -> Result<Vec<u8>, String> {
     let length = read_u64(reader)?;
     if length > max {
-        return Err(format!(
-            "{label} declares an unreasonable {length} bytes"
-        ));
+        return Err(format!("{label} declares an unreasonable {length} bytes"));
     }
     let length = usize::try_from(length).map_err(|_| format!("{label} is too large"))?;
     let mut bytes = vec![0u8; length];
@@ -476,11 +599,26 @@ mod tests {
     use std::io::Cursor;
 
     fn header(metadata_count: u64) -> Vec<u8> {
+        header_with_tensors(metadata_count, 0)
+    }
+
+    fn header_with_tensors(metadata_count: u64, tensor_count: u64) -> Vec<u8> {
         let mut bytes = b"GGUF".to_vec();
         bytes.extend(3u32.to_le_bytes());
-        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(tensor_count.to_le_bytes());
         bytes.extend(metadata_count.to_le_bytes());
         bytes
+    }
+
+    fn push_tensor(bytes: &mut Vec<u8>, name: &str, dims: &[u64], kind: u32) {
+        push_key(bytes, name);
+        bytes.extend((dims.len() as u32).to_le_bytes());
+        for dim in dims {
+            bytes.extend(dim.to_le_bytes());
+        }
+        bytes.extend(kind.to_le_bytes());
+        // The data offset that follows every tensor entry.
+        bytes.extend(0u64.to_le_bytes());
     }
 
     fn push_key(bytes: &mut Vec<u8>, key: &str) {
@@ -536,7 +674,10 @@ mod tests {
         bytes.extend(28u32.to_le_bytes());
         push_key(&mut bytes, "tokenizer.chat_template");
         bytes.extend(TYPE_STRING.to_le_bytes());
-        push_string(&mut bytes, "{%- if tools %}<tool_call>{% endif %}{%- if enable_thinking %}think{% endif %}");
+        push_string(
+            &mut bytes,
+            "{%- if tools %}<tool_call>{% endif %}{%- if enable_thinking %}think{% endif %}",
+        );
 
         let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
         assert_eq!(metadata.layer_count, Some(28));
@@ -622,5 +763,74 @@ mod tests {
     fn rejects_non_gguf_files() {
         let error = read_metadata(&mut Cursor::new(b"not a gguf file".to_vec())).unwrap_err();
         assert!(error.contains("not a GGUF"));
+    }
+
+    #[test]
+    fn reads_nextn_predict_layers_and_tensor_types() {
+        let mut bytes = header_with_tensors(2, 3);
+        push_key(&mut bytes, "general.architecture");
+        bytes.extend(TYPE_STRING.to_le_bytes());
+        push_string(&mut bytes, "qwen4exp");
+        push_key(&mut bytes, "qwen4exp.nextn_predict_layers");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        push_tensor(&mut bytes, "blk.0.attn_q.weight", &[512, 512], 12);
+        push_tensor(&mut bytes, "blk.0.ffn_down.weight", &[512, 512], 14);
+        push_tensor(&mut bytes, "blk.1.attn_q.weight", &[512, 512], 12);
+
+        let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(metadata.architecture.as_deref(), Some("qwen4exp"));
+        assert_eq!(metadata.nextn_predict_layers, Some(1));
+        assert_eq!(metadata.quant_types, vec!["Q4_K", "Q6_K"]);
+        assert!(!metadata.lora);
+    }
+
+    #[test]
+    fn records_tensor_block_indices_and_nextn_tensors() {
+        let mut bytes = header_with_tensors(1, 3);
+        push_key(&mut bytes, "qwen4exp.block_count");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(48u32.to_le_bytes());
+        push_tensor(&mut bytes, "blk.0.attn_q.weight", &[8, 8], 12);
+        push_tensor(&mut bytes, "blk.47.attn_q.weight", &[8, 8], 12);
+        push_tensor(&mut bytes, "blk.47.nextn.eh_proj.weight", &[8, 16], 12);
+
+        let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(metadata.layer_count, Some(48));
+        assert_eq!(metadata.block_indices, vec![0, 47]);
+        assert!(metadata.nextn_tensors);
+    }
+
+    #[test]
+    fn names_unknown_tensor_types_instead_of_guessing() {
+        let mut bytes = header_with_tensors(0, 1);
+        push_tensor(&mut bytes, "blk.0.attn_q.weight", &[8, 8], 250);
+
+        let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(metadata.quant_types, vec!["TYPE(250)"]);
+    }
+
+    #[test]
+    fn detects_lora_adapters_from_tensor_names() {
+        let mut bytes = header_with_tensors(0, 2);
+        push_tensor(&mut bytes, "blk.0.attn_q.lora_a.weight", &[8, 8], 8);
+        push_tensor(&mut bytes, "blk.0.attn_q.lora_b.weight", &[8, 8], 8);
+
+        let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
+        assert!(metadata.lora);
+        assert_eq!(metadata.quant_types, vec!["Q8_0"]);
+    }
+
+    #[test]
+    fn a_broken_tensor_table_keeps_the_metadata() {
+        let mut bytes = header_with_tensors(1, 4);
+        push_key(&mut bytes, "llama.block_count");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(32u32.to_le_bytes());
+        // No tensor entries follow, although the header announces four.
+
+        let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(metadata.layer_count, Some(32));
+        assert!(metadata.quant_types.is_empty());
     }
 }

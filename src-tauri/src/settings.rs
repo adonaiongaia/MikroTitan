@@ -960,6 +960,10 @@ pub fn scan_models(dir: &str, extra_file: Option<&str>, max_depth: usize) -> Vec
     }
     if let Some(extra) = extra_file.filter(|value| !value.trim().is_empty()) {
         let path = expand_home(extra);
+        let extra_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "model.jns".into());
         if path.is_file()
             && path
                 .extension()
@@ -969,16 +973,23 @@ pub fn scan_models(dir: &str, extra_file: Option<&str>, max_depth: usize) -> Vec
         {
             let size_bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
             found.push(LocalModel {
-                name: path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "model.jns".into()),
+                name: extra_name,
                 path: path.to_string_lossy().to_string(),
                 size_bytes,
             });
         }
     }
 
+    let siblings: Vec<crate::mtp_head::JnsSibling> = found
+        .iter()
+        .map(|model| crate::mtp_head::JnsSibling {
+            name: model.name.clone(),
+            size_bytes: model.size_bytes,
+        })
+        .collect();
+    found.retain(|model| {
+        !crate::mtp_head::is_detached_jns_head(&model.name, model.size_bytes, &siblings)
+    });
     found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     found
 }
@@ -1064,6 +1075,53 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "settings may contain secrets");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_models_skips_mtp_heads_and_sidecars() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-settings-mtp-scan-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create models folder");
+        fs::write(root.join("qwen4.jns"), vec![0u8; 400]).expect("write main");
+        fs::write(root.join("qwen4-mtp.jns"), b"sidecar").expect("write sidecar");
+        fs::write(root.join("qwen4-mtp-q4k.jns"), b"head").expect("write head");
+
+        let found = scan_models(root.to_string_lossy().as_ref(), None, 3);
+        let names: Vec<&str> = found.iter().map(|model| model.name.as_str()).collect();
+        assert_eq!(names, vec!["qwen4.jns"]);
+
+        let extra = scan_models(
+            root.to_string_lossy().as_ref(),
+            Some(root.join("qwen4-mtp.jns").to_string_lossy().as_ref()),
+            3,
+        );
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].name, "qwen4.jns");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_models_keeps_a_main_whose_name_carries_native_mtp() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-settings-native-mtp-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create models folder");
+        let main = "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.jns";
+        fs::write(root.join(main), b"main").expect("write main");
+        fs::write(root.join(format!("{}-mtp.jns", main.trim_end_matches(".jns"))), b"sidecar")
+            .expect("write sidecar");
+
+        let found = scan_models(root.to_string_lossy().as_ref(), None, 3);
+        let names: Vec<&str> = found.iter().map(|model| model.name.as_str()).collect();
+        assert_eq!(names, vec![main]);
         let _ = fs::remove_dir_all(&root);
     }
 

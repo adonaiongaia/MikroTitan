@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, RefreshCw, Search, Sparkles } from "lucide-react";
+import { AlertTriangle, Download, RefreshCw, Search, Sparkles } from "lucide-react";
 
 import { useSettings } from "../../hooks/useSettings";
 import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
 import { errorMessage } from "../../lib/format";
 import type {
+  CatalogEntry,
+  CatalogView,
   DownloadProgress,
   DownloadRequest,
   HfFilterMode,
@@ -47,6 +49,24 @@ export function ModelsView({
   const [selected, setSelected] = useState<HfModel | null>(null);
   const [details, setDetails] = useState<HfModel | null>(null);
   const [hardware, setHardware] = useState<HardwareProfile | null>(null);
+  const [catalog, setCatalog] = useState<CatalogView | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+
+  // The janas-get catalog, so the current families are one click away even
+  // when their repositories are not tagged `gguf`.
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .janasCatalog()
+      .then((view) => {
+        if (!cancelled) setCatalog(view);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -139,6 +159,44 @@ export function ModelsView({
     [onStart],
   );
 
+  // Pull a `janas-get` id directly, without waiting for the Hub search to
+  // rank its pre-converted repository.
+  const openCatalogEntry = useCallback(async (entry: CatalogEntry) => {
+    setCatalogLoading(true);
+    setCatalogError(null);
+    try {
+      const listing = await api.catalogQuants(entry.id);
+      const repo = listing.repo;
+      const [author, name] = repo.split("/");
+      setSelected({
+        id: repo,
+        author: author ?? "prabanta-dev",
+        name: name ?? entry.name,
+        downloads: 0,
+        likes: 0,
+        pipeline_tag: "text-generation",
+        tags: ["janas"],
+        parameters: null,
+        last_modified: null,
+        quants: listing.quants,
+        repo_kind: "base",
+        base_model_hint: null,
+        license: null,
+        languages: [],
+        datasets: [],
+      });
+    } catch (err) {
+      setCatalogError(errorMessage(err));
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
+
+  const catalogEntry =
+    catalog?.entries.find(
+      (entry) => entry.id.toLowerCase() === query.trim().toLowerCase(),
+    ) ?? null;
+
   return (
     <div className="relative flex h-full min-h-0 flex-col">
       <div className="shrink-0 border-b border-white/5 px-6 py-5">
@@ -222,7 +280,74 @@ export function ModelsView({
         </div>
       </div>
 
+      {catalog && catalog.entries.length ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-white/5 px-6 py-2.5">
+          <span className="mr-1 text-[9px] uppercase tracking-wider text-slate-600">
+            janas-get catalog
+          </span>
+          {catalog.entries.slice(0, 8).map((entry) => (
+            <button
+              key={entry.id}
+              type="button"
+              onClick={() => {
+                setQuery(entry.id);
+                // Pre-converted repositories are not tagged `gguf`.
+                setGgufOnly(false);
+              }}
+              title={`${entry.name} · ${entry.quant} · ${
+                entry.format === "jns" ? "pre-converted .jns" : "GGUF"
+              }`}
+              className="rounded-full border border-white/10 bg-white/[0.03] px-2 py-0.5 font-mono text-[9.5px] text-slate-400 transition hover:border-acid-400/30 hover:text-acid-200"
+            >
+              {entry.id}
+            </button>
+          ))}
+          <span className="ml-auto text-[9px] text-slate-700">
+            {catalog.cli_installed
+              ? `janas-get detected · ${catalog.cli_count} ids`
+              : "built-in list"}
+          </span>
+        </div>
+      ) : null}
+
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+        {catalogEntry ? (
+          <div className="mb-4 flex flex-wrap items-center gap-3 rounded-xl border border-acid-400/20 bg-acid-400/5 px-4 py-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] font-medium text-acid-200">
+                {catalogEntry.name}{" "}
+                <span className="ml-1 font-mono text-[9.5px] text-acid-300/70">
+                  janas-get {catalogEntry.id}
+                </span>
+              </p>
+              <p className="mt-0.5 text-[9.5px] leading-4 text-slate-500">
+                {catalogEntry.format === "jns"
+                  ? "Pre-converted .jns published"
+                  : "Weights need a conversion"}{" "}
+                · {catalogEntry.quant} · MTP{" "}
+                {catalogEntry.mtp} · about{" "}
+                {catalogEntry.ram_gb} GB of memory
+              </p>
+              <p className="mt-0.5 text-[9px] leading-4 text-slate-600">
+                {catalogEntry.notes}
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="primary"
+              busy={catalogLoading}
+              onClick={() => void openCatalogEntry(catalogEntry)}
+              icon={<Download className="h-3.5 w-3.5" />}
+            >
+              Pull {catalogEntry.id}
+            </Button>
+          </div>
+        ) : null}
+        {catalogError ? (
+          <p className="mb-4 rounded-xl border border-amber-400/20 bg-amber-400/5 px-3 py-2 text-[10px] leading-4 text-amber-200">
+            {catalogError}
+          </p>
+        ) : null}
         {error ? (
           <div className="mb-4 flex items-start gap-2 rounded-xl border border-rose-400/20 bg-rose-500/5 px-4 py-3 text-[11px] leading-5 text-rose-300">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />

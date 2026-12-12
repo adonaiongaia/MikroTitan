@@ -1,7 +1,7 @@
-import { Pause, Play, X } from "lucide-react";
+import { CheckCircle2, Pause, Play, X } from "lucide-react";
 
 import { cn } from "../../lib/cn";
-import { formatBytes } from "../../lib/format";
+import { formatBytes, mtpSidecarPath } from "../../lib/format";
 import type { DownloadProgress } from "../../types";
 import { ProgressBar } from "../ui/ProgressBar";
 
@@ -13,6 +13,12 @@ interface DownloadsTrayProps {
   onClearFinished: () => void;
   /** Open the Library Pair drawer for a compatible local base model. */
   onPairBase?: (basePath: string) => void;
+  /** Build `<model>-mtp.jns` from a downloaded head and its main GGUF. */
+  onConvertHead?: (head: string, main: string) => void;
+  /** A model conversion is already running. */
+  convertBusy?: boolean;
+  /** Sidecars this session wrote, keyed by their full path. */
+  builtHeads?: Record<string, true>;
 }
 
 const STATUS_STYLE: Record<string, string> = {
@@ -31,6 +37,9 @@ export function DownloadsTray({
   onResume,
   onClearFinished,
   onPairBase,
+  onConvertHead,
+  convertBusy = false,
+  builtHeads = {},
 }: DownloadsTrayProps) {
   const items = Object.values(downloads);
   if (!items.length) return null;
@@ -66,6 +75,12 @@ export function DownloadsTray({
             download.status,
           );
           const paused = download.status === "paused";
+          // The backend writes `<model>-mtp.jns` beside the main model,
+          // whether the downloaded main is a `.jns` or a `.gguf`.
+          const sidecar = download.mtp_main
+            ? mtpSidecarPath(download.mtp_main)
+            : null;
+          const headBuilt = Boolean(sidecar && builtHeads[sidecar]);
           return (
             <div key={download.id} className="px-4 py-3">
               <div className="flex items-center justify-between gap-2">
@@ -147,6 +162,48 @@ export function DownloadsTray({
                   </div>
                 ) : null}
               </div>
+              {download.status === "complete" &&
+              download.mtp_head &&
+              download.mtp_main ? (
+                headBuilt ? (
+                  <div className="mt-2 flex items-center gap-2 rounded-lg border border-emerald-400/20 bg-emerald-400/5 px-2 py-1.5">
+                    <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                    <span
+                      className="truncate text-[9px] leading-4 text-emerald-200/80"
+                      title={sidecar ?? undefined}
+                    >
+                      MTP sidecar built
+                    </span>
+                  </div>
+                ) : onConvertHead ? (
+                  <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-violet-400/20 bg-violet-400/5 px-2 py-1.5">
+                    <span
+                      className="truncate text-[9px] leading-4 text-violet-200/70"
+                      title={download.mtp_head}
+                    >
+                      Detached MTP head ready
+                    </span>
+                    <button
+                      type="button"
+                      disabled={convertBusy}
+                      onClick={() =>
+                        onConvertHead(
+                          download.mtp_head as string,
+                          download.mtp_main as string,
+                        )
+                      }
+                      title={
+                        convertBusy
+                          ? "A conversion is already running"
+                          : `Convert ${download.mtp_head} to a sidecar beside the .jns model`
+                      }
+                      className="shrink-0 rounded-md border border-violet-400/30 bg-violet-400/10 px-1.5 py-0.5 text-[9px] font-medium text-violet-200 transition hover:bg-violet-400/20 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Convert MTP head
+                    </button>
+                  </div>
+                ) : null
+              ) : null}
             </div>
           );
         })}

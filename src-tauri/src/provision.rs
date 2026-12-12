@@ -23,8 +23,7 @@
 //! installs each requested tool atomically with the same path-safety checks.
 
 use std::{
-    env,
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -74,9 +73,8 @@ const COMPAT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Set from `compat.json`'s `vulkan_broken_above_build` and read by the llama
 /// adapter, so a fixed upstream build can be re-enabled without an app update.
-static VULKAN_KV_OFFLOAD_LIMIT: AtomicU64 = AtomicU64::new(
-    crate::engines::llama::LAST_GOOD_VULKAN_KV_OFFLOAD_BUILD,
-);
+static VULKAN_KV_OFFLOAD_LIMIT: AtomicU64 =
+    AtomicU64::new(crate::engines::llama::LAST_GOOD_VULKAN_KV_OFFLOAD_BUILD);
 
 pub fn vulkan_kv_offload_limit() -> u64 {
     VULKAN_KV_OFFLOAD_LIMIT.load(Ordering::Relaxed)
@@ -348,9 +346,7 @@ fn overall_status(binaries: &[ProvisionedBinary]) -> SetupStatus {
 
 fn llama_update_channel(app: &AppHandle) -> String {
     app.try_state::<Arc<SettingsStore>>()
-        .map(|store| {
-            settings::normalize_llama_update_channel(&store.get().llama_update_channel)
-        })
+        .map(|store| settings::normalize_llama_update_channel(&store.get().llama_update_channel))
         .unwrap_or_else(|| "baseline".into())
 }
 
@@ -451,10 +447,12 @@ async fn provision_llama(
     // archive that already failed is remembered so setup does not download the
     // same unusable build on every launch.
     let wants_gpu = profile.preferred_backend != "cpu";
-    let gpu_candidate = resolution
-        .as_ref()
-        .ok()
-        .and_then(|value| value.candidates.iter().find(|candidate| candidate.backend != "cpu"));
+    let gpu_candidate = resolution.as_ref().ok().and_then(|value| {
+        value
+            .candidates
+            .iter()
+            .find(|candidate| candidate.backend != "cpu")
+    });
     let installed_has_gpu = existing_probe
         .as_ref()
         .map(|probe| reports_gpu_device(&probe.devices))
@@ -633,10 +631,7 @@ async fn provision_llama(
                         installed.backup_path.as_deref().unwrap_or("none")
                     )
                 } else {
-                    format!(
-                        "Installed from {} ({}).",
-                        choice.tag, candidate.asset.name
-                    )
+                    format!("Installed from {} ({}).", choice.tag, candidate.asset.name)
                 };
                 if let Some(note) = runtime_note {
                     message.push(' ');
@@ -717,10 +712,7 @@ async fn provision_janas(
         Ok(bin) => bin,
         Err(err) => {
             let message = err.to_string();
-            return (
-                failed_janas_tools(&message),
-                None,
-            );
+            return (failed_janas_tools(&message), None);
         }
     };
     let server_path = bin.join("janas-server");
@@ -735,21 +727,45 @@ async fn provision_janas(
     } else {
         None
     };
+    // The tools a model download and a conversion need beyond the four the
+    // engine itself uses: the catalog client, the MTP head converter, the
+    // panel pass, the file checker and the two checkpoint converters.
+    let extra_tools: [(&str, PathBuf); 6] = [
+        ("janas-get", bin.join("janas-get")),
+        ("hf2jns_mtp", bin.join("hf2jns_mtp")),
+        ("jns_planes", bin.join("jns_planes")),
+        ("jns_check", bin.join("jns_check")),
+        ("lamq2jns", bin.join("lamq2jns")),
+        ("hf2jns_ds4", bin.join("hf2jns_ds4")),
+    ];
+    let extra_needs: Vec<bool> = extra_tools
+        .iter()
+        .map(|(_, path)| force || !path.is_file())
+        .collect();
+    let needs_extra = extra_needs.iter().any(|needs| *needs);
+
     let needs_server = force || !server_path.is_file() || server_probe.is_none();
     let needs_chat = force || !chat_path.is_file();
     let needs_converter = force || !converter_path.is_file();
     let needs_mcp = force || !mcp_path.is_file();
 
-    if !needs_server && !needs_chat && !needs_converter && !needs_mcp {
-        return (
-            vec![
-                present_janas("janas-server", &server_path, server_probe.and_then(|probe| probe.version_line)),
-                present_janas("janas-chat", &chat_path, None),
-                present_janas("gguf2jns", &converter_path, None),
-                present_janas("janas-mcp", &mcp_path, None),
-            ],
-            None,
+    if !needs_server && !needs_chat && !needs_converter && !needs_mcp && !needs_extra {
+        let mut binaries = vec![
+            present_janas(
+                "janas-server",
+                &server_path,
+                server_probe.and_then(|probe| probe.version_line),
+            ),
+            present_janas("janas-chat", &chat_path, None),
+            present_janas("gguf2jns", &converter_path, None),
+            present_janas("janas-mcp", &mcp_path, None),
+        ];
+        binaries.extend(
+            extra_tools
+                .iter()
+                .map(|(name, path)| present_janas(name, path, None)),
         );
+        return (binaries, None);
     }
 
     let (release, asset) = match resolve_janas_release(profile).await {
@@ -759,32 +775,29 @@ async fn provision_janas(
                 "No pre-built Janas release archive exists for {} {}. Tools already in the managed bin folder remain available.",
                 profile.os, profile.arch
             );
-            return (
-                vec![
-                    skipped_janas("janas-server", &server_path, &message),
-                    skipped_janas("janas-chat", &chat_path, &message),
-                    skipped_janas("gguf2jns", &converter_path, &message),
-                    skipped_janas("janas-mcp", &mcp_path, &message),
-                ],
-                None,
+            let mut binaries = vec![
+                skipped_janas("janas-server", &server_path, &message),
+                skipped_janas("janas-chat", &chat_path, &message),
+                skipped_janas("gguf2jns", &converter_path, &message),
+                skipped_janas("janas-mcp", &mcp_path, &message),
+            ];
+            binaries.extend(
+                extra_tools
+                    .iter()
+                    .map(|(name, path)| skipped_janas(name, path, &message)),
             );
+            return (binaries, None);
         }
         Err(err) => {
             let message = format!("Could not resolve the latest Janas release: {err}");
             warnings.push(message.clone());
-            return (
-                failed_janas_tools(&message),
-                None,
-            );
+            return (failed_janas_tools(&message), None);
         }
     };
 
     if let Err(err) = supervisor.ensure_inactive(EngineKind::Janas).await {
         let message = err.to_string();
-        return (
-            failed_janas_tools(&message),
-            None,
-        );
+        return (failed_janas_tools(&message), None);
     }
 
     let url = match binary::validate_url(&asset.browser_download_url) {
@@ -792,39 +805,27 @@ async fn provision_janas(
         Err(err) => {
             let message = format!("Invalid Janas download URL: {err}");
             warnings.push(message.clone());
-            return (
-                failed_janas_tools(&message),
-                None,
-            );
+            return (failed_janas_tools(&message), None);
         }
     };
     let staging_root = bin.join(".staging");
     if let Err(err) = tokio::fs::create_dir_all(&staging_root).await {
         let message = format!("Could not create the Janas staging folder: {err}");
         warnings.push(message.clone());
-        return (
-            failed_janas_tools(&message),
-            None,
-        );
+        return (failed_janas_tools(&message), None);
     }
     let work = staging_root.join(Uuid::new_v4().to_string());
     if let Err(err) = tokio::fs::create_dir_all(&work).await {
         let message = format!("Could not create the Janas download workspace: {err}");
         warnings.push(message.clone());
-        return (
-            failed_janas_tools(&message),
-            None,
-        );
+        return (failed_janas_tools(&message), None);
     }
     let archive = work.join("janas-release.tar.gz");
     if let Err(err) = binary::download_file(app, EngineKind::Janas, url, &archive).await {
         let message = format!("Could not download the Janas release: {err}");
         warnings.push(message.clone());
         let _ = tokio::fs::remove_dir_all(&work).await;
-        return (
-            failed_janas_tools(&message),
-            None,
-        );
+        return (failed_janas_tools(&message), None);
     }
 
     let payload_dir = work.join("payload");
@@ -832,10 +833,7 @@ async fn provision_janas(
         let message = format!("Could not create the Janas extraction folder: {err}");
         warnings.push(message.clone());
         let _ = tokio::fs::remove_dir_all(&work).await;
-        return (
-            failed_janas_tools(&message),
-            None,
-        );
+        return (failed_janas_tools(&message), None);
     }
 
     let primary = if needs_server {
@@ -860,19 +858,13 @@ async fn provision_janas(
             let message = format!("Could not extract the Janas release: {err}");
             warnings.push(message.clone());
             let _ = tokio::fs::remove_dir_all(&work).await;
-            return (
-                failed_janas_tools(&message),
-                None,
-            );
+            return (failed_janas_tools(&message), None);
         }
         Err(err) => {
             let message = format!("The Janas extraction task failed: {err}");
             warnings.push(message.clone());
             let _ = tokio::fs::remove_dir_all(&work).await;
-            return (
-                failed_janas_tools(&message),
-                None,
-            );
+            return (failed_janas_tools(&message), None);
         }
     };
 
@@ -933,30 +925,24 @@ async fn provision_janas(
 
     if needs_chat {
         match chat_source {
-            Some(source) => match install_janas_file(
-                app,
-                &bin,
-                "janas-chat",
-                &source,
-                &companions,
-                false,
-            )
-            .await
-            {
-                Ok(_) => binaries.push(ProvisionedBinary {
-                    name: "janas-chat".into(),
-                    status: ComponentStatus::Installed,
-                    path: Some(chat_path.to_string_lossy().to_string()),
-                    version: None,
-                    source: Some("github".into()),
-                    message: format!("Installed from {} ({}).", choice.tag, choice.asset),
-                }),
-                Err(err) => {
-                    let message = format!("Could not install janas-chat: {err}");
-                    warnings.push(message.clone());
-                    binaries.push(failed_janas("janas-chat", &message));
+            Some(source) => {
+                match install_janas_file(app, &bin, "janas-chat", &source, &companions, false).await
+                {
+                    Ok(_) => binaries.push(ProvisionedBinary {
+                        name: "janas-chat".into(),
+                        status: ComponentStatus::Installed,
+                        path: Some(chat_path.to_string_lossy().to_string()),
+                        version: None,
+                        source: Some("github".into()),
+                        message: format!("Installed from {} ({}).", choice.tag, choice.asset),
+                    }),
+                    Err(err) => {
+                        let message = format!("Could not install janas-chat: {err}");
+                        warnings.push(message.clone());
+                        binaries.push(failed_janas("janas-chat", &message));
+                    }
                 }
-            },
+            }
             None => {
                 let message = "The Janas release archive did not contain janas-chat.".to_string();
                 warnings.push(message.clone());
@@ -969,30 +955,23 @@ async fn provision_janas(
 
     if needs_converter {
         match converter_source {
-            Some(source) => match install_janas_file(
-                app,
-                &bin,
-                "gguf2jns",
-                &source,
-                &companions,
-                false,
-            )
-            .await
-            {
-                Ok(_) => binaries.push(ProvisionedBinary {
-                    name: "gguf2jns".into(),
-                    status: ComponentStatus::Installed,
-                    path: Some(converter_path.to_string_lossy().to_string()),
-                    version: None,
-                    source: Some("github".into()),
-                    message: format!("Installed from {} ({}).", choice.tag, choice.asset),
-                }),
-                Err(err) => {
-                    let message = format!("Could not install gguf2jns: {err}");
-                    warnings.push(message.clone());
-                    binaries.push(failed_janas("gguf2jns", &message));
+            Some(source) => {
+                match install_janas_file(app, &bin, "gguf2jns", &source, &companions, false).await {
+                    Ok(_) => binaries.push(ProvisionedBinary {
+                        name: "gguf2jns".into(),
+                        status: ComponentStatus::Installed,
+                        path: Some(converter_path.to_string_lossy().to_string()),
+                        version: None,
+                        source: Some("github".into()),
+                        message: format!("Installed from {} ({}).", choice.tag, choice.asset),
+                    }),
+                    Err(err) => {
+                        let message = format!("Could not install gguf2jns: {err}");
+                        warnings.push(message.clone());
+                        binaries.push(failed_janas("gguf2jns", &message));
+                    }
                 }
-            },
+            }
             None => {
                 let message = "The Janas release archive did not contain gguf2jns.".to_string();
                 warnings.push(message.clone());
@@ -1005,30 +984,24 @@ async fn provision_janas(
 
     if needs_mcp {
         match mcp_source {
-            Some(source) => match install_janas_file(
-                app,
-                &bin,
-                "janas-mcp",
-                &source,
-                &companions,
-                false,
-            )
-            .await
-            {
-                Ok(_) => binaries.push(ProvisionedBinary {
-                    name: "janas-mcp".into(),
-                    status: ComponentStatus::Installed,
-                    path: Some(mcp_path.to_string_lossy().to_string()),
-                    version: None,
-                    source: Some("github".into()),
-                    message: format!("Installed from {} ({}).", choice.tag, choice.asset),
-                }),
-                Err(err) => {
-                    let message = format!("Could not install janas-mcp: {err}");
-                    warnings.push(message.clone());
-                    binaries.push(failed_janas("janas-mcp", &message));
+            Some(source) => {
+                match install_janas_file(app, &bin, "janas-mcp", &source, &companions, false).await
+                {
+                    Ok(_) => binaries.push(ProvisionedBinary {
+                        name: "janas-mcp".into(),
+                        status: ComponentStatus::Installed,
+                        path: Some(mcp_path.to_string_lossy().to_string()),
+                        version: None,
+                        source: Some("github".into()),
+                        message: format!("Installed from {} ({}).", choice.tag, choice.asset),
+                    }),
+                    Err(err) => {
+                        let message = format!("Could not install janas-mcp: {err}");
+                        warnings.push(message.clone());
+                        binaries.push(failed_janas("janas-mcp", &message));
+                    }
                 }
-            },
+            }
             None => {
                 let message = "The Janas release archive did not contain janas-mcp.".to_string();
                 warnings.push(message.clone());
@@ -1037,6 +1010,40 @@ async fn provision_janas(
         }
     } else {
         binaries.push(present_janas("janas-mcp", &mcp_path, None));
+    }
+
+    for ((name, path), needs) in extra_tools.iter().zip(extra_needs.iter()) {
+        if !*needs {
+            binaries.push(present_janas(name, path, None));
+            continue;
+        }
+        match binary::find_binary(&payload_dir, name) {
+            Some(source) => {
+                match install_janas_file(app, &bin, name, &source, &companions, false).await {
+                    Ok(_) => binaries.push(ProvisionedBinary {
+                        name: (*name).into(),
+                        status: ComponentStatus::Installed,
+                        path: Some(path.to_string_lossy().to_string()),
+                        version: None,
+                        source: Some("github".into()),
+                        message: format!("Installed from {} ({}).", choice.tag, choice.asset),
+                    }),
+                    Err(err) => {
+                        let message = format!("Could not install {name}: {err}");
+                        warnings.push(message.clone());
+                        binaries.push(failed_janas(name, &message));
+                    }
+                }
+            }
+            // An older archive may not ship every helper. That is a gap, not
+            // a broken setup: the engine keeps working and the catalog falls
+            // back to its built-in table.
+            None => {
+                let message = format!("The Janas release archive did not contain {name}.");
+                warnings.push(message.clone());
+                binaries.push(skipped_janas(name, path, &message));
+            }
+        }
     }
 
     let _ = tokio::fs::remove_dir_all(&work).await;
@@ -1077,10 +1084,21 @@ fn failed_janas(name: &str, message: &str) -> ProvisionedBinary {
 }
 
 fn failed_janas_tools(message: &str) -> Vec<ProvisionedBinary> {
-    ["janas-server", "janas-chat", "gguf2jns", "janas-mcp"]
-        .iter()
-        .map(|name| failed_janas(name, message))
-        .collect()
+    [
+        "janas-server",
+        "janas-chat",
+        "gguf2jns",
+        "janas-mcp",
+        "janas-get",
+        "hf2jns_mtp",
+        "jns_planes",
+        "jns_check",
+        "lamq2jns",
+        "hf2jns_ds4",
+    ]
+    .iter()
+    .map(|name| failed_janas(name, message))
+    .collect()
 }
 
 async fn install_janas_file(
@@ -1161,7 +1179,10 @@ fn prepare_janas_install(
         if had_target {
             if backup.exists() {
                 fs::remove_file(&backup).map_err(|err| {
-                    AppError::message(format!("Could not remove old {} backup: {err}", backup.display()))
+                    AppError::message(format!(
+                        "Could not remove old {} backup: {err}",
+                        backup.display()
+                    ))
                 })?;
             }
             fs::rename(&target, &backup).map_err(|err| {
@@ -1188,7 +1209,10 @@ fn prepare_janas_install(
         })?;
         binary::set_executable(&temp)?;
         fs::rename(&temp, &target).map_err(|err| {
-            AppError::message(format!("Could not atomically install {}: {err}", target.display()))
+            AppError::message(format!(
+                "Could not atomically install {}: {err}",
+                target.display()
+            ))
         })?;
         Ok(())
     })();
@@ -1207,28 +1231,26 @@ fn prepare_janas_install(
 }
 
 fn restore_janas_install(prepared: &PreparedJanasInstall) -> AppResult<()> {
-    let backup = prepared
-        .backup
-        .clone()
-        .unwrap_or_else(|| prepared.target.with_file_name(format!(
+    let backup = prepared.backup.clone().unwrap_or_else(|| {
+        prepared.target.with_file_name(format!(
             "{}.bak",
             prepared
                 .target
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| "janas".into())
-        )));
-    restore_janas_target(
-        &prepared.target,
-        &backup,
-        prepared.backup.is_some(),
-    )
+        ))
+    });
+    restore_janas_target(&prepared.target, &backup, prepared.backup.is_some())
 }
 
 fn restore_janas_target(target: &Path, backup: &Path, had_target: bool) -> AppResult<()> {
     if target.is_file() {
         fs::remove_file(target).map_err(|err| {
-            AppError::message(format!("Could not remove failed {}: {err}", target.display()))
+            AppError::message(format!(
+                "Could not remove failed {}: {err}",
+                target.display()
+            ))
         })?;
     }
     if had_target && backup.is_file() {
@@ -1330,7 +1352,10 @@ fn cpu_avx2() -> bool {
             return cpuinfo
                 .lines()
                 .filter(|line| line.to_ascii_lowercase().starts_with("flags"))
-                .any(|line| line.split_whitespace().any(|flag| flag.eq_ignore_ascii_case("avx2")));
+                .any(|line| {
+                    line.split_whitespace()
+                        .any(|flag| flag.eq_ignore_ascii_case("avx2"))
+                });
         }
     }
     false
@@ -1386,8 +1411,8 @@ fn detect_rocm() -> Option<GpuInfo> {
     #[cfg(target_os = "linux")]
     let installed = Path::new("/opt/rocm").exists() || Path::new("/dev/kfd").exists();
     #[cfg(target_os = "windows")]
-    let installed = env::var_os("ROCM_PATH").is_some()
-        || Path::new("C:\\Program Files\\AMD\\ROCm").exists();
+    let installed =
+        env::var_os("ROCM_PATH").is_some() || Path::new("C:\\Program Files\\AMD\\ROCm").exists();
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let installed = false;
 
@@ -1519,8 +1544,13 @@ pub fn ensure_janas_cache() -> AppResult<PathBuf> {
     let base = if cfg!(target_os = "windows") {
         env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .or_else(|| env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("AppData").join("Local")))
-            .ok_or_else(|| AppError::message("Could not resolve LOCALAPPDATA for the Janas cache."))?
+            .or_else(|| {
+                env::var_os("USERPROFILE")
+                    .map(|home| PathBuf::from(home).join("AppData").join("Local"))
+            })
+            .ok_or_else(|| {
+                AppError::message("Could not resolve LOCALAPPDATA for the Janas cache.")
+            })?
             .join("janas")
             .join("cache")
     } else if cfg!(target_os = "macos") {
@@ -1534,7 +1564,9 @@ pub fn ensure_janas_cache() -> AppResult<PathBuf> {
         env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-            .ok_or_else(|| AppError::message("Could not resolve the user cache directory for Janas."))?
+            .ok_or_else(|| {
+                AppError::message("Could not resolve the user cache directory for Janas.")
+            })?
             .join("janas")
     };
 
@@ -1660,7 +1692,9 @@ fn compat_rules_from(manifest: &CompatManifest) -> CompatRules {
             .map(|tag| tag.trim().to_string())
             .filter(|tag| !tag.is_empty()),
         blocked_tags,
-        vulkan_limit: manifest.vulkan_broken_above_build.filter(|value| *value > 0),
+        vulkan_limit: manifest
+            .vulkan_broken_above_build
+            .filter(|value| *value > 0),
         vulkan_fixed: manifest.vulkan_fixed_in_build.filter(|value| *value > 0),
     }
 }
@@ -1762,7 +1796,9 @@ async fn github_json<T: DeserializeOwned>(path: &str) -> AppResult<T> {
         )));
     }
     serde_json::from_str(&body).map_err(|err| {
-        AppError::message(format!("GitHub returned an unreadable release response: {err}"))
+        AppError::message(format!(
+            "GitHub returned an unreadable release response: {err}"
+        ))
     })
 }
 
@@ -1954,11 +1990,7 @@ fn select_llama_candidates(
 
 /// The CUDA runtime archive that belongs with a chosen CUDA build. The version
 /// has to match exactly: a 12.8 build does not load CUDA 13 libraries.
-fn cudart_asset(
-    assets: &[GhAsset],
-    profile: &PlatformProfile,
-    main: &GhAsset,
-) -> Option<GhAsset> {
+fn cudart_asset(assets: &[GhAsset], profile: &PlatformProfile, main: &GhAsset) -> Option<GhAsset> {
     if asset_backend(&main.name) != "cuda" {
         return None;
     }
@@ -1996,7 +2028,11 @@ fn is_cudart_asset(name: &str, profile: &PlatformProfile) -> bool {
 
 fn backend_preferences(profile: &PlatformProfile) -> Vec<String> {
     if profile.os == "macos" {
-        return vec![if profile.apple_silicon { "metal".into() } else { "cpu".into() }];
+        return vec![if profile.apple_silicon {
+            "metal".into()
+        } else {
+            "cpu".into()
+        }];
     }
     let mut backends = Vec::new();
     if profile.gpus.iter().any(|gpu| gpu.backend == "cuda") {
@@ -2028,7 +2064,9 @@ fn best_llama_asset(
         .iter()
         .filter(|asset| is_llama_main_asset(&asset.name, profile))
         .filter(|asset| match backend {
-            "metal" | "cpu" => asset_backend(&asset.name) == "none" || asset_backend(&asset.name) == backend,
+            "metal" | "cpu" => {
+                asset_backend(&asset.name) == "none" || asset_backend(&asset.name) == backend
+            }
             _ => asset_backend(&asset.name) == backend,
         })
         .filter(|asset| backend != "cuda" || cuda_compatible(&asset.name, detected_cuda))
@@ -2108,7 +2146,9 @@ fn asset_backend(name: &str) -> &'static str {
 fn cuda_asset_version(name: &str) -> Option<(u32, u32)> {
     let lower = name.to_ascii_lowercase();
     let start = lower.find("cuda-")? + "cuda-".len();
-    let version = lower[start..].split(|ch: char| ch == '-' || ch == '.').collect::<Vec<_>>();
+    let version = lower[start..]
+        .split(|ch: char| ch == '-' || ch == '.')
+        .collect::<Vec<_>>();
     let major = version.first()?.parse::<u32>().ok()?;
     let minor = version.get(1)?.parse::<u32>().ok()?;
     Some((major, minor))
@@ -2275,7 +2315,10 @@ mod tests {
         let machine = profile("linux", "x86_64", None);
         let ordered = vec![
             release("b13000", &["llama-b13000-bin-ubuntu-x64.tar.gz"]),
-            release(KNOWN_GOOD_LLAMA_TAG, &["llama-b12236-bin-ubuntu-x64.tar.gz"]),
+            release(
+                KNOWN_GOOD_LLAMA_TAG,
+                &["llama-b12236-bin-ubuntu-x64.tar.gz"],
+            ),
         ];
 
         let chosen = choose_resolution(ordered, &machine, KNOWN_GOOD_LLAMA_TAG, &rules, Vec::new())
@@ -2300,12 +2343,21 @@ mod tests {
                 "llama-b1-ui.tar.gz",
             ],
         );
-        let candidates = select_llama_candidates(&release, &profile("linux", "x86_64", Some("cuda")))
-            .expect("candidate list");
+        let candidates =
+            select_llama_candidates(&release, &profile("linux", "x86_64", Some("cuda")))
+                .expect("candidate list");
         assert_eq!(candidates[0].backend, "cuda");
-        assert_eq!(candidates[0].asset.name, "llama-b1-bin-ubuntu-cuda-12.8-x64.tar.gz");
-        assert_eq!(candidates.last().unwrap().asset.name, "llama-b1-bin-ubuntu-x64.tar.gz");
-        assert!(!candidates.iter().any(|candidate| candidate.asset.name.contains("cudart")));
+        assert_eq!(
+            candidates[0].asset.name,
+            "llama-b1-bin-ubuntu-cuda-12.8-x64.tar.gz"
+        );
+        assert_eq!(
+            candidates.last().unwrap().asset.name,
+            "llama-b1-bin-ubuntu-x64.tar.gz"
+        );
+        assert!(!candidates
+            .iter()
+            .any(|candidate| candidate.asset.name.contains("cudart")));
     }
 
     #[test]
@@ -2366,16 +2418,36 @@ mod tests {
             asset: cuda.asset.name.clone(),
             at_ms: 0,
         };
-        assert!(skips_remembered_gpu_failure(true, false, &cuda, Some(&marker)));
+        assert!(skips_remembered_gpu_failure(
+            true,
+            false,
+            &cuda,
+            Some(&marker)
+        ));
         assert!(
             !skips_remembered_gpu_failure(false, false, &cuda, Some(&marker)),
             "a deleted binary must be allowed to retry the GPU build"
         );
-        assert!(!skips_remembered_gpu_failure(true, true, &cuda, Some(&marker)));
-        assert!(!skips_remembered_gpu_failure(true, false, &cpu, Some(&marker)));
+        assert!(!skips_remembered_gpu_failure(
+            true,
+            true,
+            &cuda,
+            Some(&marker)
+        ));
+        assert!(!skips_remembered_gpu_failure(
+            true,
+            false,
+            &cpu,
+            Some(&marker)
+        ));
         let mut other = cuda.clone();
         other.asset.name = "llama-b1-bin-ubuntu-cuda-13.5-x64.tar.gz".into();
-        assert!(!skips_remembered_gpu_failure(true, false, &other, Some(&marker)));
+        assert!(!skips_remembered_gpu_failure(
+            true,
+            false,
+            &other,
+            Some(&marker)
+        ));
     }
 
     #[test]
@@ -2412,9 +2484,13 @@ mod tests {
                 "llama-b2-bin-win-cpu-x64.zip",
             ],
         );
-        let candidates = select_llama_candidates(&release, &profile("windows", "aarch64", Some("vulkan")))
-            .expect("candidate list");
-        assert_eq!(candidates[0].asset.name, "llama-b2-bin-win-vulkan-arm64.zip");
+        let candidates =
+            select_llama_candidates(&release, &profile("windows", "aarch64", Some("vulkan")))
+                .expect("candidate list");
+        assert_eq!(
+            candidates[0].asset.name,
+            "llama-b2-bin-win-vulkan-arm64.zip"
+        );
         assert_eq!(candidates[1].asset.name, "llama-b2-bin-win-cpu-arm64.zip");
     }
 
@@ -2479,7 +2555,9 @@ mod tests {
     #[test]
     fn parses_cuda_version_from_nvidia_smi_output() {
         assert_eq!(
-            parse_cuda_version("| NVIDIA-SMI 550.54.14 Driver Version: 550.54.14 CUDA Version: 12.4 |"),
+            parse_cuda_version(
+                "| NVIDIA-SMI 550.54.14 Driver Version: 550.54.14 CUDA Version: 12.4 |"
+            ),
             Some("12.4".into())
         );
         assert_eq!(parse_cuda_version("no gpu here"), None);
@@ -2508,13 +2586,19 @@ mod tests {
         let source = root.join("incoming-janas-chat");
         fs::write(&source, "#!/bin/sh\nprintf 'new\\n'\n").expect("write new binary");
 
-        let prepared = prepare_janas_install(&bin, "janas-chat", &source, &[])
-            .expect("prepare Janas install");
-        assert_eq!(fs::read_to_string(&target).unwrap(), "#!/bin/sh\nprintf 'new\\n'\n");
+        let prepared =
+            prepare_janas_install(&bin, "janas-chat", &source, &[]).expect("prepare Janas install");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "#!/bin/sh\nprintf 'new\\n'\n"
+        );
         assert!(prepared.backup.as_ref().expect("backup").exists());
 
         restore_janas_install(&prepared).expect("restore Janas binary");
-        assert_eq!(fs::read_to_string(&target).unwrap(), "#!/bin/sh\nprintf 'old\\n'\n");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "#!/bin/sh\nprintf 'old\\n'\n"
+        );
         assert_ne!(
             fs::metadata(&target).unwrap().permissions().mode() & 0o111,
             0,

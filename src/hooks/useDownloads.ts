@@ -2,16 +2,24 @@ import { useCallback, useEffect, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { api, Events } from "../lib/api";
-import type { DownloadProgress, DownloadRequest } from "../types";
+import type {
+  ConversionFinished,
+  DownloadProgress,
+  DownloadRequest,
+} from "../types";
 
 export function useDownloads() {
   const [downloads, setDownloads] = useState<Record<string, DownloadProgress>>(
     {},
   );
+  // Sidecars this session wrote, keyed by their full path. The Converter clears
+  // its own result when a new run starts, so the tray keeps this separately.
+  const [builtHeads, setBuiltHeads] = useState<Record<string, true>>({});
 
   useEffect(() => {
     let disposed = false;
     let unlisten: UnlistenFn | undefined;
+    let builtUnlisten: UnlistenFn | undefined;
 
     void listen<DownloadProgress>(Events.downloadProgress, (event) => {
       setDownloads((previous) => ({
@@ -23,9 +31,30 @@ export function useDownloads() {
       else unlisten = stopListening;
     });
 
+    void listen<ConversionFinished>(Events.convertFinished, (event) => {
+      if (!event.payload.success) return;
+      const paths = [
+        event.payload.kind === "head" ? event.payload.output_path : null,
+        event.payload.mtp_path,
+      ];
+      setBuiltHeads((previous) => {
+        let next = previous;
+        for (const path of paths) {
+          if (!path || next[path]) continue;
+          if (next === previous) next = { ...previous };
+          next[path] = true;
+        }
+        return next;
+      });
+    }).then((stopListening) => {
+      if (disposed) stopListening();
+      else builtUnlisten = stopListening;
+    });
+
     return () => {
       disposed = true;
       unlisten?.();
+      builtUnlisten?.();
     };
   }, []);
 
@@ -48,6 +77,8 @@ export function useDownloads() {
           message: "Queued",
           saved_path: null,
           matching_base: null,
+          mtp_head: null,
+          mtp_main: null,
         },
       };
     });
@@ -76,7 +107,15 @@ export function useDownloads() {
     );
   }, []);
 
-  return { downloads, start, cancel, pause, resume, clearFinished };
+  return {
+    downloads,
+    builtHeads,
+    start,
+    cancel,
+    pause,
+    resume,
+    clearFinished,
+  };
 }
 
 export type DownloadsController = ReturnType<typeof useDownloads>;

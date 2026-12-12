@@ -385,9 +385,17 @@ export function DownloadDialog({
                   </>
                 ) : null}
                 {finished ? (
-                  <p className="text-[10px] leading-4 text-emerald-300/80">
-                    {job?.message || "Download complete."}
-                  </p>
+                  <div className="space-y-1">
+                    <p className="text-[10px] leading-4 text-emerald-300/80">
+                      {job?.message || "Download complete."}
+                    </p>
+                    {job?.mtp_head ? (
+                      <p className="text-[10px] leading-4 text-violet-200/70">
+                        The detached MTP head is ready. Use “Convert MTP head”
+                        in the downloads tray to build the sidecar.
+                      </p>
+                    ) : null}
+                  </div>
                 ) : null}
                 {job.status === "error" ? (
                   <p className="text-[10px] leading-4 text-rose-300/80">
@@ -456,6 +464,11 @@ export function DownloadDialog({
                               Janas .jns
                             </span>
                           ) : null}
+                          {quantKind(quant.quant) ? (
+                            <span className="ml-1.5 rounded border border-acid-400/25 bg-acid-400/10 px-1 py-0.5 align-middle text-[8.5px] font-medium uppercase tracking-wider text-acid-200">
+                              {quantKind(quant.quant)}
+                            </span>
+                          ) : null}
                         </p>
                         <p className="text-[10px] text-slate-500">
                           {quant.files.length} file
@@ -483,6 +496,13 @@ export function DownloadDialog({
                   </p>
                 )}
               </div>
+
+              {active?.format === "jns" ? (
+                <p className="rounded-lg border border-violet-400/15 bg-violet-400/5 px-2.5 py-2 text-[9.5px] leading-4 text-violet-200/80">
+                  A pre-converted Janas build. It downloads as it is and needs
+                  no conversion, so the GGUF pre-flight does not apply.
+                </p>
+              ) : null}
 
               <div className="space-y-2 rounded-xl border border-white/5 bg-white/[0.02] p-3">
                 <div className="flex items-start justify-between gap-3">
@@ -557,8 +577,8 @@ export function DownloadDialog({
                         </span>
                         <span className="mt-0.5 block text-[9.5px] leading-4 text-slate-500">
                           {mtpHeads.length
-                            ? `${mtpHeads.length} MTP head${mtpHeads.length === 1 ? "" : "s"} in this repo. A target GGUF without built-in NextN layers needs this file for speculative decoding.`
-                            : "This repository has no separate MTP head. Speculation stays off unless the model carries its own heads."}
+                            ? `${mtpHeads.length} detached MTP head${mtpHeads.length === 1 ? "" : "s"} in this repo. A head is its own file. When the download finishes, the tray can convert it to <model>-mtp.jns in one click. A block bundled inside the main GGUF is split out automatically.`
+                            : "This repository has no detached MTP head. The block may sit inside the model file, which converts with it."}
                         </span>
                       </span>
                     </label>
@@ -905,4 +925,22 @@ function MemoryStat({
       <p className="text-[8px] text-slate-700">{hint}</p>
     </div>
   );
+}
+
+/// A short badge for the weight formats the 2026 releases added. The engine
+/// reads each of these; the label says which one a build uses.
+function quantKind(quant: string | undefined): string | null {
+  if (!quant) return null;
+  const upper = quant.toUpperCase();
+  if (upper.includes("LAMQ") || upper.includes("LOOKATMYQUANT")) return "LAMQ";
+  if (
+    upper.includes("PTQ1_0") ||
+    upper.includes("TERNARY") ||
+    upper.includes("BONSAI")
+  ) {
+    return "Ternary";
+  }
+  if (upper.includes("GSQ")) return "GSQ";
+  if (upper.includes("IQ1_") || upper.includes("IQ2_")) return "Low-bit";
+  return null;
 }

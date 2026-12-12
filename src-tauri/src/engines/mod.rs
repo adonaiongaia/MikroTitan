@@ -257,11 +257,7 @@ pub trait EngineRunner<R: Runtime>: Send + Sync {
     async fn kill_process(&self, app: &AppHandle<R>, launch: &EngineLaunch) -> AppResult<()>;
 
     /// Publish live counters until the process exits.
-    async fn monitor_telemetry(
-        &self,
-        app: &AppHandle<R>,
-        launch: EngineLaunch,
-    ) -> AppResult<()>;
+    async fn monitor_telemetry(&self, app: &AppHandle<R>, launch: EngineLaunch) -> AppResult<()>;
 }
 
 struct ActiveEngine {
@@ -469,18 +465,16 @@ impl<R: Runtime> EngineSupervisor<R> {
                 launch.port
             ),
         };
-        self.publish_snapshot(app, snapshot_from_launch(&launch, EngineStatus::LoadingModel, detail));
+        self.publish_snapshot(
+            app,
+            snapshot_from_launch(&launch, EngineStatus::LoadingModel, detail),
+        );
         self.publish_active(app, Some(info));
 
         // Only after the launch is published: a fast health response must not
         // be overwritten by the LoadingModel snapshot and strand the UI.
         if kind == EngineKind::Llama {
-            llama::spawn_health_probe(
-                app.clone(),
-                launch.pid,
-                launch.host.clone(),
-                launch.port,
-            );
+            llama::spawn_health_probe(app.clone(), launch.pid, launch.host.clone(), launch.port);
         }
 
         let runner_for_monitor = runner.clone();
@@ -861,7 +855,8 @@ pub fn managed_bin_dir<R: Runtime>(app: &AppHandle<R>) -> AppResult<PathBuf> {
         ))
     })?;
     let dir = data.join("bin");
-    fs::create_dir_all(&dir).map_err(|err| io_error("Could not create the engine bin directory", &dir, err))?;
+    fs::create_dir_all(&dir)
+        .map_err(|err| io_error("Could not create the engine bin directory", &dir, err))?;
     Ok(dir)
 }
 
@@ -929,7 +924,10 @@ pub fn cleanup_stale_processes<R: Runtime>(app: &AppHandle<R>) -> AppResult<()> 
     if let Ok(raw) = fs::read_to_string(&pid_path) {
         let mut keep_pidfile = false;
         if let Ok(record) = serde_json::from_str::<PidFile>(&raw) {
-            if record.pid > 1 && pid_alive(record.pid) && process_matches(record.pid, &record.binary) {
+            if record.pid > 1
+                && pid_alive(record.pid)
+                && process_matches(record.pid, &record.binary)
+            {
                 signal_group(record.pid, libc::SIGTERM);
                 for _ in 0..10 {
                     if !pid_alive(record.pid) {
@@ -1134,7 +1132,11 @@ pub fn process_counters(pid: u32) -> (u64, u64, u64) {
 
     let rss_bytes = fs::read_to_string(format!("/proc/{pid}/statm"))
         .ok()
-        .and_then(|raw| raw.split_whitespace().nth(1).and_then(|value| value.parse::<u64>().ok()))
+        .and_then(|raw| {
+            raw.split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<u64>().ok())
+        })
         .map(|pages| pages.saturating_mul(4_096))
         .unwrap_or(0);
 
@@ -1245,7 +1247,11 @@ pub(crate) fn apply_library_path(command: &mut tokio::process::Command, lib_dir:
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn apply_library_path(_command: &mut tokio::process::Command, _lib_dir: Option<&Path>) {}
 
-pub(crate) fn probe_spawn_error(binary: &Path, lib_dir: Option<&Path>, err: std::io::Error) -> AppError {
+pub(crate) fn probe_spawn_error(
+    binary: &Path,
+    lib_dir: Option<&Path>,
+    err: std::io::Error,
+) -> AppError {
     match err.kind() {
         std::io::ErrorKind::NotFound => shared_library_error(binary, lib_dir),
         std::io::ErrorKind::PermissionDenied => AppError::message(format!(
@@ -1331,9 +1337,11 @@ fn first_version_line(text: &str) -> Option<String> {
 pub(crate) fn reports_gpu_device(devices: &str) -> bool {
     devices.lines().any(|line| {
         let line = line.to_ascii_lowercase();
-        ["vulkan", "cuda", "rocm", "metal", "mtl", "sycl", "opencl", "gpu"]
-            .iter()
-            .any(|backend| line.contains(backend))
+        [
+            "vulkan", "cuda", "rocm", "metal", "mtl", "sycl", "opencl", "gpu",
+        ]
+        .iter()
+        .any(|backend| line.contains(backend))
     })
 }
 
@@ -1421,4 +1429,3 @@ mod hardening_tests {
         );
     }
 }
-

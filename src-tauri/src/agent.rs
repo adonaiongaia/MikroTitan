@@ -170,9 +170,7 @@ impl Risk {
             Risk::Destructive => {
                 "This tool can run arbitrary commands or make destructive changes."
             }
-            Risk::Irreversible => {
-                "This command is irreversible, so it always needs confirmation."
-            }
+            Risk::Irreversible => "This command is irreversible, so it always needs confirmation.",
         }
     }
 }
@@ -478,11 +476,7 @@ fn command_matches_rule(command: &str, rule: &str) -> bool {
 }
 
 /// The exact command this approval could remember, when it is safe to do so.
-fn rememberable_command(
-    tool: &str,
-    arguments: &Value,
-    workspace: Option<&Path>,
-) -> Option<String> {
+fn rememberable_command(tool: &str, arguments: &Value, workspace: Option<&Path>) -> Option<String> {
     if tool != "run_command" || workspace.is_none() {
         return None;
     }
@@ -982,9 +976,8 @@ impl RunJournal {
             state.root = Some(root.to_path_buf());
         }
         if let Some(index) = state.changes.iter().position(|change| change.path == path) {
-            let old_size =
-                state.changes[index].before.as_ref().map_or(0, Vec::len)
-                    + state.changes[index].after.len();
+            let old_size = state.changes[index].before.as_ref().map_or(0, Vec::len)
+                + state.changes[index].after.len();
             let new_size = state.changes[index].before.as_ref().map_or(0, Vec::len) + after.len();
             state.changes[index].after = after;
             state.stored_bytes = state
@@ -1066,12 +1059,11 @@ impl RunJournal {
                     change.restored = true;
                     result.deleted += 1;
                 }
-                Err(reason) => result.files.push(journal_skipped(
-                    &label,
-                    reason,
-                    at,
-                    journal_kind(change),
-                )),
+                Err(reason) => {
+                    result
+                        .files
+                        .push(journal_skipped(&label, reason, at, journal_kind(change)))
+                }
             }
         }
         if report_all {
@@ -1082,15 +1074,11 @@ impl RunJournal {
                 if reported.contains(&label) {
                     continue;
                 }
-                let mut entry = FileUndoEntry::pending(
-                    label,
-                    journal_kind(change).to_string(),
-                );
+                let mut entry = FileUndoEntry::pending(label, journal_kind(change).to_string());
                 if change.kept {
                     entry.state = FileUndoState::Kept;
-                    entry.reason = Some(
-                        "kept your version; the file was left unchanged".to_string(),
-                    );
+                    entry.reason =
+                        Some("kept your version; the file was left unchanged".to_string());
                 } else if change.restored {
                     entry.state = FileUndoState::Restored;
                 }
@@ -1159,8 +1147,7 @@ impl RunJournal {
             );
             if change.kept {
                 entry.state = FileUndoState::Kept;
-                entry.reason =
-                    Some("kept your version; the file was left unchanged".to_string());
+                entry.reason = Some("kept your version; the file was left unchanged".to_string());
                 entry.attempts = 1;
                 entry.history.push(UndoAttempt {
                     action: UndoAction::Keep,
@@ -1196,7 +1183,6 @@ impl RunJournal {
             })
             .unwrap_or(0)
     }
-
 }
 
 impl Default for JournalState {
@@ -1343,9 +1329,7 @@ impl AgentManager {
         let journal = Arc::new(RunJournal::default());
         guard.runs.insert(run_id.to_string(), control.clone());
         guard.journals.retain(|(id, _)| id != run_id);
-        guard
-            .journals
-            .push((run_id.to_string(), journal.clone()));
+        guard.journals.push((run_id.to_string(), journal.clone()));
         if guard.journals.len() > MAX_UNDO_RUNS {
             let (evicted, _) = guard.journals.remove(0);
             guard.journal_workspaces.remove(&evicted);
@@ -1407,7 +1391,6 @@ impl AgentManager {
     fn control(&self, run_id: &str) -> Option<Arc<RunControl>> {
         self.state.lock().ok()?.runs.get(run_id).cloned()
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -1436,7 +1419,11 @@ pub async fn agent_start(
     if request.goal.trim().is_empty() {
         return Err(AppError::message("Give the agent a task to work on."));
     }
-    if request.mcp_servers.iter().any(|server| server.command.trim().is_empty()) {
+    if request
+        .mcp_servers
+        .iter()
+        .any(|server| server.command.trim().is_empty())
+    {
         return Err(AppError::message(
             "An enabled MCP server has no command. Disable it in MCP Hub or add its command.",
         ));
@@ -1475,9 +1462,7 @@ pub async fn agent_start(
 
     let (control, journal) = manager.begin(&request.run_id, workspace.as_deref())?;
     if let Some(workspace) = workspace.as_deref() {
-        control.seed_command_rules(
-            approvals.commands_for(&workspace.to_string_lossy()),
-        );
+        control.seed_command_rules(approvals.commands_for(&workspace.to_string_lossy()));
     }
     let mut checkpoint_setup = CheckpointSetup {
         workspace: workspace.clone(),
@@ -1708,9 +1693,7 @@ async fn undo_scope(
                 manager.end_undo(workspace);
             }
             let outcome = result
-                .map_err(|error| {
-                    AppError::message(format!("The undo task stopped: {error}"))
-                })?
+                .map_err(|error| AppError::message(format!("The undo task stopped: {error}")))?
                 .map_err(AppError::message)?;
             if outcome.complete {
                 manager.forget_journal(&run_id);
@@ -1758,8 +1741,8 @@ async fn undo_scope(
     if let Some(workspace) = journal_workspace.as_ref() {
         manager.end_undo(workspace);
     }
-    let outcome = result
-        .map_err(|error| AppError::message(format!("The undo task stopped: {error}")))?;
+    let outcome =
+        result.map_err(|error| AppError::message(format!("The undo task stopped: {error}")))?;
     if completion.pending_count() == 0 {
         manager.forget_journal(&run_id);
     }
@@ -1890,7 +1873,10 @@ impl PinnedRunState {
     }
 
     fn plan(&self) -> Vec<String> {
-        self.plan.lock().map(|guard| guard.clone()).unwrap_or_default()
+        self.plan
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     fn record_tool(&self, tool: &str, ok: bool, output: &str) {
@@ -1934,7 +1920,10 @@ impl PinnedRunState {
     }
 
     fn verification(&self) -> Option<HandoffCheck> {
-        self.verification.lock().ok().and_then(|guard| guard.clone())
+        self.verification
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn review(&self) -> Option<HandoffCheck> {
@@ -1942,7 +1931,10 @@ impl PinnedRunState {
     }
 
     fn last_failure(&self) -> Option<HandoffCheck> {
-        self.last_failure.lock().ok().and_then(|guard| guard.clone())
+        self.last_failure
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn set_memory(&self, memory: &str) {
@@ -2011,8 +2003,12 @@ fn normalized_arguments_hash(canonical: &str) -> u64 {
 
 fn duplicate_epoch(tool: &str, calls: &CallGuard) -> u64 {
     match tool {
-        "read_file" | "search_files" | "list_directory" | "search_knowledge_base"
-        | "explore_codebase" | "review_diff" => calls.mutation_epoch,
+        "read_file"
+        | "search_files"
+        | "list_directory"
+        | "search_knowledge_base"
+        | "explore_codebase"
+        | "review_diff" => calls.mutation_epoch,
         // A shell command can change the workspace, but rerunning a test after
         // an edit is not a loop. File revision distinguishes those cases.
         "run_command" | "verify_changes" => calls.file_revision,
@@ -2471,9 +2467,7 @@ async fn run_agent(
     let workspace_root = workspace
         .as_ref()
         .map(|path| path.to_string_lossy().to_string());
-    let recorder = checkpoint
-        .as_ref()
-        .map(|checkpoint| checkpoint.recorder());
+    let recorder = checkpoint.as_ref().map(|checkpoint| checkpoint.recorder());
     let started = Instant::now();
     let run_id = request.run_id.clone();
     let conversation_id = request.conversation_id.clone();
@@ -2576,9 +2570,7 @@ async fn run_agent(
         "budget_exceeded" => {
             write_run_handoff(&context, "budget-stop", status, stop_reason.as_deref())
         }
-        "no_progress" => {
-            write_run_handoff(&context, "no-progress", status, stop_reason.as_deref())
-        }
+        "no_progress" => write_run_handoff(&context, "no-progress", status, stop_reason.as_deref()),
         "max_iterations" => {
             write_run_handoff(&context, "iteration-limit", status, stop_reason.as_deref())
         }
@@ -2625,8 +2617,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
         }
     }
 
-    let mut base_system =
-        build_system_prompt(request, workspace.as_deref(), instructions.as_ref());
+    let mut base_system = build_system_prompt(request, workspace.as_deref(), instructions.as_ref());
     let mut messages: Vec<Value> =
         vec![json!({ "role": "system", "content": base_system.clone() })];
     let mut compaction = CompactionState::default();
@@ -2688,14 +2679,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             .await;
         }
 
-        let completion = match complete(
-            context,
-            iterations,
-            &messages,
-            &tools,
-            prompt_tools,
-        )
-        .await
+        let completion = match complete(context, iterations, &messages, &tools, prompt_tools).await
         {
             Ok(completion) => completion,
             Err(CompleteFailure::Cancelled) => return Err(AgentFailure::Aborted),
@@ -2800,10 +2784,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             // A 4B model sometimes narrates the edit instead of making it. Ask
             // once for a real tool call before believing a completion that
             // claims a change but never touched the workspace.
-            if workspace.is_some()
-                && mutating_successes == 0
-                && claims_unmade_change(&content)
-            {
+            if workspace.is_some() && mutating_successes == 0 && claims_unmade_change(&content) {
                 if claim_retries < MAX_CLAIM_RETRIES {
                     claim_retries += 1;
                     messages.push(json!({ "role": "assistant", "content": content }));
@@ -2828,8 +2809,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 let verify_command = request.verify_command.trim();
                 if !verify_command.is_empty() && mutating_successes > 0 {
                     if verification_attempts >= MAX_VERIFY_ATTEMPTS
-                        || (verification_failed
-                            && verified_revision == Some(mutating_successes))
+                        || (verification_failed && verified_revision == Some(mutating_successes))
                     {
                         return Ok(AgentFinish {
                             status: "verification_failed",
@@ -2839,18 +2819,12 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                         });
                     }
                     if verified_revision != Some(mutating_successes) {
-                        let (passed, output) = run_verification(
-                            context,
-                            workspace,
-                            verify_command,
-                            iterations,
-                        )
-                        .await?;
+                        let (passed, output) =
+                            run_verification(context, workspace, verify_command, iterations)
+                                .await?;
                         verified_revision = Some(mutating_successes);
                         if passed {
-                            context.notice(format!(
-                                "Verification passed: `{verify_command}`."
-                            ));
+                            context.notice(format!("Verification passed: `{verify_command}`."));
                             return Ok(AgentFinish {
                                 status: "completed",
                                 final_content: content,
@@ -2920,19 +2894,13 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             let step_id = format!("step_{}", uuid::Uuid::new_v4().simple());
             let parsed = parse_tool_arguments(&call.arguments);
             let (arguments_value, canonical, argument_error) = match parsed {
-                Ok(value) if value.is_object() => {
-                    (value.clone(), canonical_json(&value), None)
-                }
+                Ok(value) if value.is_object() => (value.clone(), canonical_json(&value), None),
                 Ok(_) => (
                     Value::Null,
                     call.arguments.trim().to_string(),
                     Some("The tool arguments must be a JSON object.".to_string()),
                 ),
-                Err(error) => (
-                    Value::Null,
-                    call.arguments.trim().to_string(),
-                    Some(error),
-                ),
+                Err(error) => (Value::Null, call.arguments.trim().to_string(), Some(error)),
             };
 
             let tool_name = call.name.trim().to_string();
@@ -3153,7 +3121,8 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 .recorder
                 .clone()
                 .filter(|_| is_file_edit_tool(&tool_name));
-            let trusted_paths = attribution_path(workspace.as_deref(), &tool_name, &arguments_value);
+            let trusted_paths =
+                attribution_path(workspace.as_deref(), &tool_name, &arguments_value);
             if let Some(recorder) = recorder.as_ref() {
                 let recorder = recorder.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || recorder.baseline()).await;
@@ -3182,8 +3151,9 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             if let Some(recorder) = recorder {
                 if !syntax_rejected {
                     let paths = trusted_paths;
-                    let _ = tauri::async_runtime::spawn_blocking(move || recorder.commit_step(&paths))
-                        .await;
+                    let _ =
+                        tauri::async_runtime::spawn_blocking(move || recorder.commit_step(&paths))
+                            .await;
                 }
             }
             // A nested completion observes the same cancellation flag as the
@@ -3448,8 +3418,8 @@ async fn complete_with(
     // The first wait is longer: prompt processing can be slow on CPU. Once
     // bytes arrive, any silence longer than the idle limit means the stream
     // stalled rather than the model thinking.
-    let mut stall_at = tokio::time::Instant::now()
-        + Duration::from_secs(COMPLETION_FIRST_TOKEN_TIMEOUT_SECS);
+    let mut stall_at =
+        tokio::time::Instant::now() + Duration::from_secs(COMPLETION_FIRST_TOKEN_TIMEOUT_SECS);
 
     while !done {
         let chunk = tokio::select! {
@@ -3481,8 +3451,7 @@ async fn complete_with(
             },
         };
         received_bytes = true;
-        stall_at = tokio::time::Instant::now()
-            + Duration::from_secs(COMPLETION_IDLE_TIMEOUT_SECS);
+        stall_at = tokio::time::Instant::now() + Duration::from_secs(COMPLETION_IDLE_TIMEOUT_SECS);
         let chunk = chunk.map_err(|error| {
             CompleteFailure::Fatal(format!("The inference stream stopped: {error}"))
         })?;
@@ -3570,8 +3539,8 @@ fn wire_messages(messages: &[Value]) -> Vec<Value> {
 /// Remove the oldest unpinned prior turn, leaving the system prompt and the
 /// current goal in place. Returns false when only pinned turns remain.
 fn drop_oldest_unpinned(messages: &mut Vec<Value>) -> bool {
-    let Some(index) = (1..messages.len().saturating_sub(1))
-        .find(|index| !is_pinned(&messages[*index]))
+    let Some(index) =
+        (1..messages.len().saturating_sub(1)).find(|index| !is_pinned(&messages[*index]))
     else {
         return false;
     };
@@ -3646,9 +3615,7 @@ fn pinned_state_char_budget(context_window: usize) -> usize {
     let (summary_tokens, _) = compaction_budget(context_window);
     let summary_chars = summary_tokens as usize * 3;
     let window_share = (context_window / 8).saturating_mul(3);
-    let budget = window_share
-        .min(summary_chars)
-        .min(PINNED_STATE_MAX_CHARS);
+    let budget = window_share.min(summary_chars).min(PINNED_STATE_MAX_CHARS);
     budget.max(PINNED_STATE_MIN_CHARS.min(summary_chars)).max(1)
 }
 
@@ -3669,9 +3636,7 @@ fn pinned_state_block(
     // Giving every section its own slice keeps the plan and file list from
     // being the middle a whole-block truncation would throw away.
     let usable = max_chars.saturating_sub(PINNED_STATE_OVERHEAD);
-    let objective_cap = (usable * 20 / 100)
-        .max(48)
-        .min(PINNED_OBJECTIVE_CHARS);
+    let objective_cap = (usable * 20 / 100).max(48).min(PINNED_OBJECTIVE_CHARS);
     let plan_cap = (usable * 25 / 100).max(32);
     let files_cap = (usable * 25 / 100).max(32);
     let recent_cap = usable.saturating_sub(objective_cap + plan_cap + files_cap);
@@ -3758,11 +3723,7 @@ fn pinned_state_block(
 /// templates such as Qwen's abort with "System message must be at the
 /// beginning". Keeping both sections in `messages[0]` is template-safe and
 /// refreshes them in place, so repeated compactions never stack copies.
-fn install_compaction_state(
-    messages: &mut [Value],
-    base_system: &str,
-    state: &CompactionState,
-) {
+fn install_compaction_state(messages: &mut [Value], base_system: &str, state: &CompactionState) {
     let mut content = base_system.to_string();
     if !state.pinned.is_empty() {
         content.push_str("\n\n");
@@ -3959,7 +3920,10 @@ async fn summarize(
         .await
         .map_err(|error| format!("the summariser could not be reached: {error}"))?;
     if !response.status().is_success() {
-        return Err(format!("the summariser returned HTTP {}", response.status()));
+        return Err(format!(
+            "the summariser returned HTTP {}",
+            response.status()
+        ));
     }
     let value: Value = response
         .json()
@@ -4084,7 +4048,10 @@ fn load_workspace_instructions(root: &Path) -> Option<(String, String)> {
         if text.is_empty() {
             continue;
         }
-        return Some((relative.to_string(), clip_chars(text, MAX_INSTRUCTIONS_CHARS)));
+        return Some((
+            relative.to_string(),
+            clip_chars(text, MAX_INSTRUCTIONS_CHARS),
+        ));
     }
     None
 }
@@ -4334,7 +4301,9 @@ fn approval_decision(
         return ApprovalDecision {
             requires_approval: true,
             risk: Risk::Irreversible,
-            reason: format!("Always confirm: {reason}. Stop here and verify the target before approving."),
+            reason: format!(
+                "Always confirm: {reason}. Stop here and verify the target before approving."
+            ),
             rememberable: None,
         };
     }
@@ -4466,18 +4435,13 @@ fn sensitive_path_reason(path: &Path) -> Option<String> {
         )
     }) || parts
         .windows(2)
-        .any(|pair| {
-            pair[0] == ".config" && matches!(pair[1].as_str(), "gcloud" | "gh")
-        })
+        .any(|pair| pair[0] == ".config" && matches!(pair[1].as_str(), "gcloud" | "gh"))
     {
         return Some("cloud credentials".into());
     }
 
     let name = parts.last().map(String::as_str).unwrap_or_default();
-    let env_template = matches!(
-        name,
-        ".env.example" | ".env.sample" | ".env.template"
-    );
+    let env_template = matches!(name, ".env.example" | ".env.sample" | ".env.template");
     if name == ".env" || name == ".envrc" || (name.starts_with(".env.") && !env_template) {
         return Some("environment file".into());
     }
@@ -4486,12 +4450,7 @@ fn sensitive_path_reason(path: &Path) -> Option<String> {
     }
     if matches!(
         name,
-        "authorized_keys"
-            | "known_hosts"
-            | ".netrc"
-            | ".npmrc"
-            | ".pypirc"
-            | ".pgpass"
+        "authorized_keys" | "known_hosts" | ".netrc" | ".npmrc" | ".pypirc" | ".pgpass"
     ) {
         return Some("SSH or credential file".into());
     }
@@ -4557,9 +4516,7 @@ fn sensitive_command_reason(command: &str) -> Option<String> {
         match word {
             ".git" => Some("Git repository internals"),
             ".ssh" => Some("SSH keys or configuration"),
-            ".aws" | ".azure" | ".gcloud" | ".kube" | ".docker" => {
-                Some("cloud credentials")
-            }
+            ".aws" | ".azure" | ".gcloud" | ".kube" | ".docker" => Some("cloud credentials"),
             _ => None,
         }
     }) {
@@ -4603,10 +4560,8 @@ fn irreversible_command_text(command: &str) -> Option<&'static str> {
             segment
                 .split_whitespace()
                 .map(|word| {
-                    word.trim_matches(|character: char| {
-                        matches!(character, '\'' | '"' | '(' | ')')
-                    })
-                    .to_string()
+                    word.trim_matches(|character: char| matches!(character, '\'' | '"' | '(' | ')'))
+                        .to_string()
                 })
                 .filter(|word| !word.is_empty())
                 .collect()
@@ -4709,7 +4664,9 @@ fn irreversible_command_text(command: &str) -> Option<&'static str> {
                     "sh" | "bash" | "zsh" | "fish" | "python" | "python3" | "node"
                 )
             }) {
-                return Some("piping a download directly into an interpreter executes unreviewed code");
+                return Some(
+                    "piping a download directly into an interpreter executes unreviewed code",
+                );
             }
         }
     }
@@ -4718,8 +4675,8 @@ fn irreversible_command_text(command: &str) -> Option<&'static str> {
 
 fn classify_risk(tool: &str, mcp: Option<&Arc<Mutex<McpRuntime>>>) -> Risk {
     match tool {
-        "read_file" | "list_directory" | "search_files" | "web_search"
-        | "explore_codebase" | "review_diff" => Risk::ReadOnly,
+        "read_file" | "list_directory" | "search_files" | "web_search" | "explore_codebase"
+        | "review_diff" => Risk::ReadOnly,
         "write_file" | "edit_file" => Risk::Mutating,
         // verify_changes runs a shell command, so it inherits run_command's
         // approval tier. Its inner loop can only run that one command.
@@ -4745,10 +4702,10 @@ fn mcp_risk(tool: &str) -> Risk {
     // writes. Mutation verbs win over read prefixes so the default policy still
     // pauses on external side effects.
     const MUTATION_VERBS: &[&str] = &[
-        "create", "update", "delete", "remove", "write", "set_", "add_", "run", "execute",
-        "send", "post", "put", "patch", "publish", "merge", "close", "open", "push",
-        "apply", "edit", "move", "rename", "install", "upload", "trigger", "start", "stop",
-        "cancel", "approve", "assign", "archive", "restore", "import", "commit",
+        "create", "update", "delete", "remove", "write", "set_", "add_", "run", "execute", "send",
+        "post", "put", "patch", "publish", "merge", "close", "open", "push", "apply", "edit",
+        "move", "rename", "install", "upload", "trigger", "start", "stop", "cancel", "approve",
+        "assign", "archive", "restore", "import", "commit",
     ];
     if MUTATION_VERBS.iter().any(|verb| lower.contains(verb)) {
         return Risk::Mutating;
@@ -4945,8 +4902,12 @@ async fn execute_read_only_tool(
 
 /// Tools the exploration sub-agent may use. Kept as a slice so the whitelist
 /// has one definition shared by the config and its tests.
-const EXPLORE_SUBAGENT_TOOLS: &[&str] =
-    &["read_file", "list_directory", "search_files", "search_knowledge_base"];
+const EXPLORE_SUBAGENT_TOOLS: &[&str] = &[
+    "read_file",
+    "list_directory",
+    "search_files",
+    "search_knowledge_base",
+];
 
 /// One whitelist check for every sub-agent. `search_knowledge_base` is only
 /// reachable when the chat actually has collections attached.
@@ -5269,8 +5230,7 @@ async fn run_subagent_loop(
                 match parse_tool_arguments(&call.arguments) {
                     Ok(arguments) if arguments.is_object() => {
                         let canonical = canonical_json(&arguments);
-                        if guards.check_duplicate(tool_name, &canonical)
-                            == DuplicateVerdict::Block
+                        if guards.check_duplicate(tool_name, &canonical) == DuplicateVerdict::Block
                         {
                             format!(
                                 "Duplicate-call guardrail blocked `{tool_name}`: this is the third identical call with the same arguments in the current workspace state. Change the arguments or the strategy."
@@ -5288,11 +5248,7 @@ async fn run_subagent_loop(
                             format!("Invalid arguments for `{tool_name}`: {error}")
                         } else {
                             match execute_subagent_tool(
-                                context,
-                                root,
-                                config,
-                                tool_name,
-                                &arguments,
+                                context, root, config, tool_name, &arguments,
                             )
                             .await
                             {
@@ -5306,12 +5262,8 @@ async fn run_subagent_loop(
                             }
                         }
                     }
-                    Ok(_) => format!(
-                        "The arguments for `{tool_name}` must be a JSON object."
-                    ),
-                    Err(error) => format!(
-                        "Invalid JSON arguments for `{tool_name}`: {error}"
-                    ),
+                    Ok(_) => format!("The arguments for `{tool_name}` must be a JSON object."),
+                    Err(error) => format!("Invalid JSON arguments for `{tool_name}`: {error}"),
                 }
             };
             if context.control.is_cancelled() {
@@ -5533,7 +5485,9 @@ fn detect_verify_command(root: &Path) -> Option<String> {
     // A nested Rust crate (the Tauri backend in this project) still gets a
     // precise compile check rather than falling back to nothing.
     if root.join("src-tauri/Cargo.toml").is_file() {
-        return Some("cargo check --manifest-path src-tauri/Cargo.toml --message-format=short".into());
+        return Some(
+            "cargo check --manifest-path src-tauri/Cargo.toml --message-format=short".into(),
+        );
     }
     None
 }
@@ -5782,26 +5736,17 @@ async fn execute_tool(
             });
             let value = loop {
                 if context.control.is_cancelled() {
-                    return Err(
-                        "The agent run was aborted while an MCP tool was running.".into()
-                    );
+                    return Err("The agent run was aborted while an MCP tool was running.".into());
                 }
                 match tokio::time::timeout(Duration::from_millis(200), &mut task).await {
                     Ok(joined) => {
-                        break joined.map_err(|error| {
-                            format!("The MCP call stopped: {error}")
-                        })?
+                        break joined.map_err(|error| format!("The MCP call stopped: {error}"))?
                     }
                     Err(_) => continue,
                 }
             };
             let value = value.inspect_err(|error| {
-                context.mcp_activity(
-                    &route.server,
-                    &route.tool,
-                    "error",
-                    &redact_secrets(error),
-                );
+                context.mcp_activity(&route.server, &route.tool, "error", &redact_secrets(error));
             })?;
             let is_error = value
                 .get("isError")
@@ -6035,10 +5980,7 @@ enum JournalRestoreKind {
 
 /// Restore one journal entry while refusing to overwrite anything that no
 /// longer matches the content the agent left behind.
-fn restore_journal_change(
-    root: &Path,
-    change: &FileChange,
-) -> Result<JournalRestoreKind, String> {
+fn restore_journal_change(root: &Path, change: &FileChange) -> Result<JournalRestoreKind, String> {
     if !change.path.starts_with(root) {
         return Err("outside the workspace".into());
     }
@@ -6240,9 +6182,15 @@ async fn write_file(
             ))
         }
     };
-    let label = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+    let label = path
+        .strip_prefix(root)
+        .unwrap_or(&path)
+        .display()
+        .to_string();
     if before.as_deref() == Some(content.as_bytes()) {
-        return Ok(format!("{label} already had that content; nothing changed."));
+        return Ok(format!(
+            "{label} already had that content; nothing changed."
+        ));
     }
     // Validate the complete replacement in memory before the journal or the
     // disk sees it. A legacy file's existing errors are compared against the
@@ -6385,9 +6333,11 @@ fn normalized_edit_windows(content: &str, old_lines: &[String]) -> Vec<usize> {
     }
     let mut matches = Vec::new();
     for start in 0..=lines.len() - old_lines.len() {
-        if old_lines.iter().enumerate().all(|(offset, expected)| {
-            normalized_edit_line(lines[start + offset].text) == *expected
-        }) {
+        if old_lines
+            .iter()
+            .enumerate()
+            .all(|(offset, expected)| normalized_edit_line(lines[start + offset].text) == *expected)
+        {
             matches.push(start);
         }
     }
@@ -6535,18 +6485,10 @@ fn apply_edit(
             &exact_edit_ranges(content, old_text),
         ));
     }
-    Ok(content.replacen(
-        old_text,
-        new_text,
-        if replace_all { count } else { 1 },
-    ))
+    Ok(content.replacen(old_text, new_text, if replace_all { count } else { 1 }))
 }
 
-async fn edit_file(
-    root: &Path,
-    arguments: &Value,
-    journal: &RunJournal,
-) -> Result<String, String> {
+async fn edit_file(root: &Path, arguments: &Value, journal: &RunJournal) -> Result<String, String> {
     let path = sandbox_path(root, string_arg(arguments, "path")?)?;
     let old_text = string_arg(arguments, "old_text")?;
     let new_text = string_arg(arguments, "new_text")?;
@@ -6571,7 +6513,11 @@ async fn edit_file(
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
     let exact_count = content.matches(old_text).count();
     let next = apply_edit(&path, &content, old_text, new_text, replace_all)?;
-    let label = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+    let label = path
+        .strip_prefix(root)
+        .unwrap_or(&path)
+        .display()
+        .to_string();
     if next == content {
         return Ok(format!("{label} already had that text; nothing changed."));
     }
@@ -6628,7 +6574,11 @@ async fn list_directory(root: &Path, arguments: &Value) -> Result<String, String
             if name == ".git" || name == "node_modules" || name == "__pycache__" {
                 continue;
             }
-            let is_dir = entry.file_type().await.map(|kind| kind.is_dir()).unwrap_or(false);
+            let is_dir = entry
+                .file_type()
+                .await
+                .map(|kind| kind.is_dir())
+                .unwrap_or(false);
             names.push((name, entry.path(), is_dir));
         }
         names.sort_by(|left, right| left.0.cmp(&right.0));
@@ -6672,17 +6622,44 @@ fn search_files(root: &Path, arguments: &Value) -> Result<String, String> {
         Some(path) if !path.trim().is_empty() => sandbox_path(root, path)?,
         _ => root.to_path_buf(),
     };
-    let start_sensitive = sensitive_path_reason(&start).is_some()
-        || sensitive_resolved_reason(&start).is_some();
+    let start_sensitive =
+        sensitive_path_reason(&start).is_some() || sensitive_resolved_reason(&start).is_some();
     let glob = arguments
         .get("glob")
         .and_then(Value::as_str)
         .map(|value| value.to_ascii_lowercase());
     let needle = query.to_ascii_lowercase();
     let text_extensions = [
-        "rs", "ts", "tsx", "js", "jsx", "json", "jsonc", "md", "toml", "yaml", "yml", "css",
-        "html", "htm", "py", "go", "java", "c", "h", "cpp", "hpp", "sh", "zsh", "sql", "txt",
-        "svelte", "vue", "xml", "gitignore", "lock",
+        "rs",
+        "ts",
+        "tsx",
+        "js",
+        "jsx",
+        "json",
+        "jsonc",
+        "md",
+        "toml",
+        "yaml",
+        "yml",
+        "css",
+        "html",
+        "htm",
+        "py",
+        "go",
+        "java",
+        "c",
+        "h",
+        "cpp",
+        "hpp",
+        "sh",
+        "zsh",
+        "sql",
+        "txt",
+        "svelte",
+        "vue",
+        "xml",
+        "gitignore",
+        "lock",
     ];
 
     let mut stack = vec![start.clone()];
@@ -6724,7 +6701,11 @@ fn search_files(root: &Path, arguments: &Value) -> Result<String, String> {
                 }
             }
             scanned += 1;
-            let relative = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
             if name.to_ascii_lowercase().contains(&needle) {
                 matches.push(format!("{relative}: (filename match)"));
             }
@@ -7193,8 +7174,7 @@ fn first_nonempty_line(text: &str) -> String {
 fn first_location(text: &str) -> Option<String> {
     for raw in text.split_whitespace() {
         let token = raw.trim_matches(|character: char| {
-            !(character.is_ascii_alphanumeric()
-                || matches!(character, '/' | '.' | ':' | '-' | '_'))
+            !(character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | ':' | '-' | '_'))
         });
         let parts: Vec<&str> = token.split(':').collect();
         if parts.len() < 2 || !parts[parts.len() - 1].chars().all(|c| c.is_ascii_digit()) {
@@ -7208,7 +7188,11 @@ fn first_location(text: &str) -> Option<String> {
         if !path.contains('.') && !path.contains('/') {
             continue;
         }
-        return Some(token.trim_matches(|c: char| c == '`' || c == ')' || c == ',').to_string());
+        return Some(
+            token
+                .trim_matches(|c: char| c == '`' || c == ')' || c == ',')
+                .to_string(),
+        );
     }
     None
 }
@@ -7238,7 +7222,10 @@ fn check_line(label: &str, check: Option<&HandoffCheck>) -> String {
 
 fn handoff_plan_item(item: &str) -> (Option<bool>, String) {
     let trimmed = item.trim().trim_start_matches(['-', '*', '•']).trim();
-    if let Some(rest) = trimmed.strip_prefix("[x]").or_else(|| trimmed.strip_prefix("[X]")) {
+    if let Some(rest) = trimmed
+        .strip_prefix("[x]")
+        .or_else(|| trimmed.strip_prefix("[X]"))
+    {
         return (Some(true), rest.trim().to_string());
     }
     if let Some(rest) = trimmed.strip_prefix("[ ]") {
@@ -7255,8 +7242,15 @@ fn render_handoff(snapshot: &HandoffSnapshot, trigger: &str) -> String {
     if !snapshot.status.trim().is_empty() {
         output.push_str(&format!("- **Status:** {}\n", snapshot.status.trim()));
     }
-    if let Some(reason) = snapshot.stop_reason.as_deref().filter(|reason| !reason.trim().is_empty()) {
-        output.push_str(&format!("- **Stop reason:** {}\n", truncate_line(reason, 240)));
+    if let Some(reason) = snapshot
+        .stop_reason
+        .as_deref()
+        .filter(|reason| !reason.trim().is_empty())
+    {
+        output.push_str(&format!(
+            "- **Stop reason:** {}\n",
+            truncate_line(reason, 240)
+        ));
     }
 
     output.push_str("\n## Objective & Plan Progress\n");
@@ -7317,7 +7311,10 @@ fn render_handoff(snapshot: &HandoffSnapshot, trigger: &str) -> String {
             other => other,
         })
         .unwrap_or("verify_changes");
-    output.push_str(&check_line(verification_label, snapshot.verification.as_ref()));
+    output.push_str(&check_line(
+        verification_label,
+        snapshot.verification.as_ref(),
+    ));
     output.push_str(&check_line("review_diff", snapshot.review.as_ref()));
 
     output.push_str("\n## Settled Decisions & Constraints\n");
@@ -7342,7 +7339,12 @@ fn render_handoff(snapshot: &HandoffSnapshot, trigger: &str) -> String {
     match snapshot.last_failure.as_ref() {
         Some(failure) => {
             let detail = first_location(&failure.output)
-                .map(|location| format!("{location} — {}", truncate_line(&first_nonempty_line(&failure.output), 220)))
+                .map(|location| {
+                    format!(
+                        "{location} — {}",
+                        truncate_line(&first_nonempty_line(&failure.output), 220)
+                    )
+                })
                 .unwrap_or_else(|| truncate_line(&first_nonempty_line(&failure.output), 240));
             output.push_str(&format!("- `{}` failed: {}\n", failure.tool, detail));
         }
@@ -7380,7 +7382,10 @@ fn render_handoff(snapshot: &HandoffSnapshot, trigger: &str) -> String {
             .first()
             .map(|path| format!(" Start at `{path}:1`."))
             .unwrap_or_default();
-        output.push_str(&format!("- Continue with: {}{anchor}\n", truncate_line(&item, 240)));
+        output.push_str(&format!(
+            "- Continue with: {}{anchor}\n",
+            truncate_line(&item, 240)
+        ));
     } else if all_done {
         let anchor = snapshot
             .changed_files
@@ -7506,7 +7511,11 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_handoff(root: &Path, snapshot: &HandoffSnapshot, trigger: &str) -> Result<AgentHandoffInfo, String> {
+fn write_handoff(
+    root: &Path,
+    snapshot: &HandoffSnapshot,
+    trigger: &str,
+) -> Result<AgentHandoffInfo, String> {
     let path = handoff_path_for_write(root)?;
     let content = render_handoff(snapshot, trigger);
     write_atomic(&path, &content)?;
@@ -7552,7 +7561,9 @@ fn write_run_handoff(
     match write_handoff(&root, &snapshot, trigger) {
         Ok(_) => true,
         Err(error) => {
-            context.notice(format!("The handoff checkpoint could not be written: {error}"));
+            context.notice(format!(
+                "The handoff checkpoint could not be written: {error}"
+            ));
             false
         }
     }
@@ -7597,10 +7608,7 @@ pub fn agent_clear_handoff(workspace_path: String) -> AppResult<()> {
         }
     }
     std::fs::rename(&path, &backup).map_err(|error| {
-        AppError::message(format!(
-            "Could not archive {}: {error}",
-            path.display()
-        ))
+        AppError::message(format!("Could not archive {}: {error}", path.display()))
     })
 }
 
@@ -7650,8 +7658,9 @@ fn sandbox_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
     loop {
         match std::fs::symlink_metadata(ancestor) {
             Ok(_) => {
-                let canonical = std::fs::canonicalize(ancestor)
-                    .map_err(|error| format!("Could not resolve {}: {error}", ancestor.display()))?;
+                let canonical = std::fs::canonicalize(ancestor).map_err(|error| {
+                    format!("Could not resolve {}: {error}", ancestor.display())
+                })?;
                 ensure_inside(root, &canonical)?;
                 return if ancestor == normalised {
                     Ok(canonical)
@@ -7664,12 +7673,7 @@ fn sandbox_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
                     format!("Could not resolve a parent for {}", normalised.display())
                 })?;
             }
-            Err(error) => {
-                return Err(format!(
-                    "Could not resolve {}: {error}",
-                    ancestor.display()
-                ))
-            }
+            Err(error) => return Err(format!("Could not resolve {}: {error}", ancestor.display())),
         }
     }
 }
@@ -7706,10 +7710,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::ParentDir => {
-                let can_pop = matches!(
-                    output.components().next_back(),
-                    Some(Component::Normal(_))
-                );
+                let can_pop = matches!(output.components().next_back(), Some(Component::Normal(_)));
                 if can_pop {
                     output.pop();
                 }
@@ -7905,8 +7906,7 @@ fn redact_url_credentials(line: &str) -> String {
         let end = after
             .char_indices()
             .find(|(_, character)| {
-                character.is_whitespace()
-                    || matches!(character, '"' | '\'' | ',' | ')' | '}' | ']')
+                character.is_whitespace() || matches!(character, '"' | '\'' | ',' | ')' | '}' | ']')
             })
             .map(|(index, _)| index)
             .unwrap_or(after.len());
@@ -7937,8 +7937,7 @@ fn redact_bearer_token(line: &str) -> String {
         let end = line[value_start..]
             .char_indices()
             .find(|(_, character)| {
-                character.is_whitespace()
-                    || matches!(character, '"' | '\'' | ',' | ')' | '}' | ']')
+                character.is_whitespace() || matches!(character, '"' | '\'' | ',' | ')' | '}' | ']')
             })
             .map(|(index, _)| value_start + index)
             .unwrap_or(line.len());
@@ -8122,8 +8121,7 @@ fn redact_prefixed_tokens(line: &str) -> String {
         let end = rest[value_start..]
             .char_indices()
             .find(|(_, character)| {
-                character.is_whitespace()
-                    || matches!(character, '"' | '\'' | ',' | ')' | '}' | ']')
+                character.is_whitespace() || matches!(character, '"' | '\'' | ',' | ')' | '}' | ']')
             })
             .map(|(index, _)| value_start + index)
             .unwrap_or(rest.len());
@@ -8236,7 +8234,6 @@ fn mcp_content_text(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
-
 async fn connect_mcp(context: &RunContext<'_>) -> Option<Arc<Mutex<McpRuntime>>> {
     if context.request.mcp_servers.is_empty() {
         return None;
@@ -8279,7 +8276,10 @@ fn split_plan(content: &str) -> (Vec<String>, String) {
         .map(|line| {
             line.trim()
                 .trim_start_matches(|character: char| {
-                    character.is_ascii_digit() || character == '.' || character == ')' || character == '-'
+                    character.is_ascii_digit()
+                        || character == '.'
+                        || character == ')'
+                        || character == '-'
                 })
                 .trim()
                 .to_string()
@@ -8335,7 +8335,8 @@ fn extract_text_tool_calls(text: &str) -> (String, Vec<ToolCallDraft>, Option<St
 
     if calls.is_empty() && errors.is_empty() {
         let trimmed = remaining.trim();
-        if trimmed.starts_with('{') && (trimmed.contains("\"tool\"") || trimmed.contains("\"name\""))
+        if trimmed.starts_with('{')
+            && (trimmed.contains("\"tool\"") || trimmed.contains("\"name\""))
         {
             if let Ok(mut parsed) = parse_prompt_tool_json(trimmed) {
                 calls.append(&mut parsed);
@@ -8434,10 +8435,8 @@ mod tests {
     }
 
     fn temp_workspace(label: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "janas-agent-{label}-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("janas-agent-{label}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("create workspace");
         std::fs::canonicalize(&root).expect("canonical workspace")
     }
@@ -8456,10 +8455,8 @@ mod tests {
     #[cfg(unix)]
     fn blocks_broken_symlink_escapes() {
         let root = temp_workspace("broken-symlink");
-        let outside = std::env::temp_dir().join(format!(
-            "janas-agent-missing-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("janas-agent-missing-{}", uuid::Uuid::new_v4()));
         std::os::unix::fs::symlink(&outside, root.join("escape")).expect("symlink");
         assert!(sandbox_path(&root, "escape").is_err());
         assert!(sandbox_path(&root, "escape/secret.txt").is_err());
@@ -8470,10 +8467,8 @@ mod tests {
     #[cfg(unix)]
     fn blocks_symlink_escapes() {
         let root = temp_workspace("symlink");
-        let outside = std::env::temp_dir().join(format!(
-            "janas-agent-outside-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("janas-agent-outside-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&outside).expect("outside dir");
         std::os::unix::fs::symlink(&outside, root.join("escape")).expect("symlink");
         let error = sandbox_path(&root, "escape/secret.txt").expect_err("escape blocked");
@@ -8574,7 +8569,10 @@ mod tests {
                 &json!({ "command": command }),
                 None,
             );
-            assert!(!decision.requires_approval, "{command} should not always ask");
+            assert!(
+                !decision.requires_approval,
+                "{command} should not always ask"
+            );
         }
     }
 
@@ -8651,10 +8649,7 @@ mod tests {
         ));
         assert!(approval_with_rules("npm run build", &["npm test"]));
         assert!(approval_with_rules("npm testing", &["npm test"]));
-        assert!(approval_with_rules(
-            "npm test && rm -rf src",
-            &["npm test"]
-        ));
+        assert!(approval_with_rules("npm test && rm -rf src", &["npm test"]));
         assert!(approval_with_rules("npm test | sh", &["npm test"]));
         assert!(approval_with_rules("npm test\nrm -rf src", &["npm test"]));
         assert!(approval_with_rules("npm test\r\nrm -rf src", &["npm test"]));
@@ -9000,7 +8995,8 @@ mod tests {
         assert!(read_before_write_error(&guards, &root, "write_file", &created).is_none());
         std::fs::write(root.join("created.txt"), "created\n").expect("create file");
         guards.note_read(&root.join("created.txt"));
-        let edit_created = json!({ "path": "created.txt", "old_text": "created", "new_text": "updated" });
+        let edit_created =
+            json!({ "path": "created.txt", "old_text": "created", "new_text": "updated" });
         assert!(read_before_write_error(&guards, &root, "edit_file", &edit_created).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -9144,7 +9140,10 @@ mod tests {
         let old_text = "let alpha = 99;\nlet beta = 99;";
         let error = apply_edit(&path, content, old_text, "let alpha = 0;", false)
             .expect_err("the edited text is not present");
-        assert!(error.contains("no whitespace-normalized block matched"), "{error}");
+        assert!(
+            error.contains("no whitespace-normalized block matched"),
+            "{error}"
+        );
         assert!(error.contains("lines 1-2"), "{error}");
         assert!(error.contains("let alpha = 1;"), "{error}");
         assert!(error.contains("let beta = 2;"), "{error}");
@@ -9395,11 +9394,7 @@ mod tests {
         assert!(text.starts_with("Compiling janas-studio"));
         assert!(text.ends_with("error: final summary: could not compile\n"));
         assert!(text.contains("bytes of command output omitted"));
-        assert!(
-            text.len() <= 256 + 96,
-            "capture kept {} bytes",
-            text.len()
-        );
+        assert!(text.len() <= 256 + 96, "capture kept {} bytes", text.len());
     }
 
     #[test]
@@ -9493,13 +9488,16 @@ mod tests {
         state.memory = "first summary".into();
         let original_len = messages.len();
         install_compaction_state(&mut messages, base, &state);
-        assert_eq!(messages.len(), original_len, "compaction must not add a message");
+        assert_eq!(
+            messages.len(),
+            original_len,
+            "compaction must not add a message"
+        );
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(
             messages
                 .iter()
-                .filter(|message| message.get("role").and_then(Value::as_str)
-                    == Some("system"))
+                .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
                 .count(),
             1,
             "strict chat templates only accept one leading system message"
@@ -9598,15 +9596,14 @@ mod tests {
         assert!(names.contains(&"run_command"));
         assert!(!names.contains(&"web_search"));
         let with_web = workspace_tools(true, true, false);
-        assert!(with_web
-            .iter()
-            .any(|tool| tool.pointer("/function/name").and_then(Value::as_str)
-                == Some("web_search")));
+        assert!(with_web.iter().any(
+            |tool| tool.pointer("/function/name").and_then(Value::as_str) == Some("web_search")
+        ));
         let with_vault = workspace_tools(false, false, true);
-        assert!(with_vault
-            .iter()
-            .any(|tool| tool.pointer("/function/name").and_then(Value::as_str)
-                == Some("search_knowledge_base")));
+        assert!(with_vault.iter().any(|tool| tool
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            == Some("search_knowledge_base")));
     }
 
     #[test]
@@ -9624,7 +9621,11 @@ mod tests {
         assert!(!names.contains(&"run_command"));
         assert!(!names.contains(&"explore_codebase"));
         assert!(!names.contains(&"search_knowledge_base"));
-        assert!(!subagent_allowed(EXPLORE_SUBAGENT_TOOLS, "write_file", false));
+        assert!(!subagent_allowed(
+            EXPLORE_SUBAGENT_TOOLS,
+            "write_file",
+            false
+        ));
         assert!(!subagent_allowed(
             EXPLORE_SUBAGENT_TOOLS,
             "search_knowledge_base",
@@ -9809,9 +9810,7 @@ mod tests {
         assert!(subagent_command_allowed(&forbidden, "echo hi").is_err());
 
         let exact = SubAgentCommandRule::Exact("cargo check --message-format=short".into());
-        assert!(
-            subagent_command_allowed(&exact, "  cargo check --message-format=short ").is_ok()
-        );
+        assert!(subagent_command_allowed(&exact, "  cargo check --message-format=short ").is_ok());
         assert!(subagent_command_allowed(&exact, "cargo check").is_err());
         assert!(subagent_command_allowed(&exact, "rm -rf .").is_err());
         assert!(subagent_command_allowed(&exact, "cargo test").is_err());
@@ -9981,21 +9980,25 @@ mod tests {
         );
         assert!(!remembered.requires_approval);
 
-        assert!(!approval_decision(
-            Risk::Destructive,
-            "verify_changes",
-            false,
-            ApprovalPolicy::Auto,
-            false,
-            &[],
-            &arguments,
-            Some(&root),
-        )
-        .requires_approval);
+        assert!(
+            !approval_decision(
+                Risk::Destructive,
+                "verify_changes",
+                false,
+                ApprovalPolicy::Auto,
+                false,
+                &[],
+                &arguments,
+                Some(&root),
+            )
+            .requires_approval
+        );
 
-        assert!(validate_tool_arguments("verify_changes", &json!({ "command": 7 }), None)
-            .expect("wrong type")
-            .contains("command"));
+        assert!(
+            validate_tool_arguments("verify_changes", &json!({ "command": 7 }), None)
+                .expect("wrong type")
+                .contains("command")
+        );
         assert!(validate_tool_arguments("verify_changes", &json!({}), None).is_none());
         assert!(validate_tool_arguments("review_diff", &json!({}), None).is_none());
 
@@ -10014,7 +10017,10 @@ mod tests {
             r#"{"scripts":{"build":"vite build"}}"#,
         )
         .expect("write package.json");
-        assert_eq!(detect_verify_command(&root).as_deref(), Some("npm run build"));
+        assert_eq!(
+            detect_verify_command(&root).as_deref(),
+            Some("npm run build")
+        );
         std::fs::remove_file(root.join("package.json")).expect("remove package.json");
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"x\"\n").expect("cargo");
         assert_eq!(
@@ -10051,7 +10057,9 @@ mod tests {
         // owns the workspace no new run may start there.
         assert!(manager.begin_undo(&workspace).is_err());
         manager.finish("run-a");
-        manager.begin_undo(&workspace).expect("undo claims the workspace");
+        manager
+            .begin_undo(&workspace)
+            .expect("undo claims the workspace");
         assert!(manager.begin("run-b", Some(&workspace)).is_err());
         manager.end_undo(&workspace);
 
@@ -10070,18 +10078,22 @@ mod tests {
 
     #[test]
     fn validates_tool_arguments_against_the_declared_schema() {
-        assert!(validate_tool_arguments("write_file", &json!({ "path": "a.txt" }), None)
-            .expect("missing content")
-            .contains("content"));
+        assert!(
+            validate_tool_arguments("write_file", &json!({ "path": "a.txt" }), None)
+                .expect("missing content")
+                .contains("content")
+        );
         assert!(validate_tool_arguments(
             "write_file",
             &json!({ "path": "a.txt", "content": "hi" }),
             None
         )
         .is_none());
-        assert!(validate_tool_arguments("run_command", &json!({ "command": 7 }), None)
-            .expect("wrong type")
-            .contains("command"));
+        assert!(
+            validate_tool_arguments("run_command", &json!({ "command": 7 }), None)
+                .expect("wrong type")
+                .contains("command")
+        );
         assert!(validate_tool_arguments(
             "read_file",
             &json!({ "path": "a.txt", "start_line": "one" }),
@@ -10112,10 +10124,7 @@ mod tests {
             .begin("run-j", Some(&workspace))
             .expect("run starts");
         assert!(journal.pending_count() == 0);
-        assert_eq!(
-            manager.journal_workspace("run-j"),
-            Some(workspace.clone())
-        );
+        assert_eq!(manager.journal_workspace("run-j"), Some(workspace.clone()));
 
         // An active run blocks the journal undo; once it finishes the undo can
         // claim the workspace and a new run must wait for it.
@@ -10127,7 +10136,9 @@ mod tests {
         assert!(manager.begin("run-k", Some(&workspace)).is_err());
         manager.end_undo(&workspace);
 
-        let journal = manager.journal_handle("run-j").expect("journal undo target");
+        let journal = manager
+            .journal_handle("run-j")
+            .expect("journal undo target");
         assert_eq!(journal.pending_count(), 0);
         manager.forget_journal("run-j");
         assert!(manager.journal_handle("run-j").is_none());
@@ -10206,8 +10217,7 @@ mod tests {
 
     #[test]
     fn diff_preview_is_bounded_and_reports_counts() {
-        let (diff, added, removed, truncated) =
-            line_diff("one\ntwo\nthree\n", "one\nTWO\nthree\n");
+        let (diff, added, removed, truncated) = line_diff("one\ntwo\nthree\n", "one\nTWO\nthree\n");
         assert_eq!((added, removed), (1, 1));
         assert!(!truncated);
         assert!(diff.contains("-two"), "{diff}");
@@ -10230,14 +10240,8 @@ mod tests {
         assert_eq!((added, removed), (300, 300));
         assert!(truncated);
         assert!(large.contains("omitted"), "{large}");
-        assert_eq!(
-            line_diff("same\n", "same\n").0,
-            "No content changes."
-        );
-        assert_eq!(
-            line_diff("a\n", "a").0,
-            "Only line endings changed."
-        );
+        assert_eq!(line_diff("same\n", "same\n").0, "No content changes.");
+        assert_eq!(line_diff("a\n", "a").0, "Only line endings changed.");
     }
 
     #[test]
@@ -10249,7 +10253,12 @@ mod tests {
         std::fs::write(&created, "new\n").expect("write created");
 
         let journal = RunJournal::default();
-        journal.record(&root, &note, Some(b"before\n".to_vec()), b"after\n".to_vec());
+        journal.record(
+            &root,
+            &note,
+            Some(b"before\n".to_vec()),
+            b"after\n".to_vec(),
+        );
         journal.record(&root, &created, None, b"new\n".to_vec());
 
         let result = journal.undo_all();
@@ -10271,7 +10280,12 @@ mod tests {
         std::fs::write(&created, "new\n").expect("write created");
 
         let journal = RunJournal::default();
-        journal.record(&root, &note, Some(b"before\n".to_vec()), b"after\n".to_vec());
+        journal.record(
+            &root,
+            &note,
+            Some(b"before\n".to_vec()),
+            b"after\n".to_vec(),
+        );
         journal.record(&root, &created, None, b"new\n".to_vec());
         std::fs::write(&note, "user edit\n").expect("user edit");
 
@@ -10306,7 +10320,12 @@ mod tests {
         let emptied = root.join("emptied.txt");
         let journal = RunJournal::default();
 
-        journal.record(&root, &note, Some(b"before\n".to_vec()), b"after\n".to_vec());
+        journal.record(
+            &root,
+            &note,
+            Some(b"before\n".to_vec()),
+            b"after\n".to_vec(),
+        );
         journal.record(&root, &created, None, b"new\n".to_vec());
         journal.record(&root, &emptied, Some(b"before\n".to_vec()), Vec::new());
 
@@ -10329,16 +10348,20 @@ mod tests {
 
         journal.keep_selected(&[PathBuf::from("note.txt")]);
         let changes = journal.summaries();
-        assert!(changes
-            .iter()
-            .find(|change| change.path == "note.txt")
-            .expect("note summary")
-            .restored);
-        assert!(!changes
-            .iter()
-            .find(|change| change.path == "created.txt")
-            .expect("created summary")
-            .restored);
+        assert!(
+            changes
+                .iter()
+                .find(|change| change.path == "note.txt")
+                .expect("note summary")
+                .restored
+        );
+        assert!(
+            !changes
+                .iter()
+                .find(|change| change.path == "created.txt")
+                .expect("created summary")
+                .restored
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -10348,7 +10371,12 @@ mod tests {
         let note = root.join("note.txt");
         std::fs::write(&note, "user edit\n").expect("user edit");
         let journal = RunJournal::default();
-        journal.record(&root, &note, Some(b"before\n".to_vec()), b"after\n".to_vec());
+        journal.record(
+            &root,
+            &note,
+            Some(b"before\n".to_vec()),
+            b"after\n".to_vec(),
+        );
 
         let skipped = journal.undo_all();
         assert_eq!(skipped.pending, 1);
@@ -10390,7 +10418,12 @@ mod tests {
         std::fs::write(&created, "new\n").expect("write created");
 
         let journal = RunJournal::default();
-        journal.record(&root, &note, Some(b"before\n".to_vec()), b"after\n".to_vec());
+        journal.record(
+            &root,
+            &note,
+            Some(b"before\n".to_vec()),
+            b"after\n".to_vec(),
+        );
         journal.record(&root, &created, None, b"new\n".to_vec());
 
         let result = journal.undo_selected(&[PathBuf::from("note.txt")]);
@@ -10439,7 +10472,12 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).expect("create symlink");
 
         let journal = RunJournal::default();
-        journal.record(&root, &link, Some(b"before\n".to_vec()), b"after\n".to_vec());
+        journal.record(
+            &root,
+            &link,
+            Some(b"before\n".to_vec()),
+            b"after\n".to_vec(),
+        );
         let result = journal.undo_all();
         assert_eq!(result.restored, 0);
         assert_eq!(result.files.len(), 1);
@@ -10457,11 +10495,8 @@ mod tests {
     fn search_files_does_not_read_sensitive_files() {
         let root = temp_workspace("search-sensitive");
         std::fs::write(root.join(".env"), "SEARCH_SECRET=hidden\n").expect("env");
-        std::fs::write(
-            root.join("credentials.json"),
-            "SEARCH_SECRET=hidden\n",
-        )
-        .expect("credentials");
+        std::fs::write(root.join("credentials.json"), "SEARCH_SECRET=hidden\n")
+            .expect("credentials");
         std::fs::write(root.join("notes.txt"), "SEARCH_PUBLIC=visible\n").expect("notes");
 
         let output = search_files(&root, &json!({ "query": "SEARCH_" })).expect("search");
@@ -10476,10 +10511,8 @@ mod tests {
     #[cfg(unix)]
     fn search_files_does_not_follow_symlinks_outside_the_workspace() {
         let root = temp_workspace("search-symlink");
-        let outside = std::env::temp_dir().join(format!(
-            "janas-agent-search-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("janas-agent-search-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&outside).expect("outside");
         std::fs::write(outside.join("secret.txt"), "SEARCH_OUTSIDE=hidden\n").expect("secret");
         std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("link.txt"))
@@ -10581,8 +10614,9 @@ mod tests {
             verification: Some(HandoffCheck {
                 tool: "verify_changes".into(),
                 ok: false,
-                output: "STATUS: FAIL\nFailures:\n- `src/download.rs:12:3` — retry loop never resets"
-                    .into(),
+                output:
+                    "STATUS: FAIL\nFailures:\n- `src/download.rs:12:3` — retry loop never resets"
+                        .into(),
             }),
             review: Some(HandoffCheck {
                 tool: "review_diff".into(),
@@ -10614,7 +10648,11 @@ mod tests {
             "## Dead Ends & Failed Approaches",
             "## Exact Next Step",
         ] {
-            assert!(info.content.contains(section), "missing {section}: {}", info.content);
+            assert!(
+                info.content.contains(section),
+                "missing {section}: {}",
+                info.content
+            );
         }
         assert!(info.content.contains("- [x] Inspect the queue"));
         assert!(info.content.contains("- [ ] Patch retries"));
@@ -10653,10 +10691,8 @@ mod tests {
     #[cfg(unix)]
     fn handoff_refuses_a_symlinked_directory_escape() {
         let root = temp_workspace("handoff-symlink");
-        let outside = std::env::temp_dir().join(format!(
-            "janas-handoff-outside-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("janas-handoff-outside-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&outside).expect("outside");
         std::os::unix::fs::symlink(&outside, root.join(HANDOFF_DIR)).expect("symlink");
         let error = write_handoff(&root, &handoff_snapshot_for_test(&root), "manual")
@@ -10671,10 +10707,8 @@ mod tests {
     #[cfg(unix)]
     fn handoff_refuses_a_symlinked_file() {
         let root = temp_workspace("handoff-file-symlink");
-        let outside = std::env::temp_dir().join(format!(
-            "janas-handoff-file-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("janas-handoff-file-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&outside).expect("outside");
         std::fs::create_dir_all(root.join(HANDOFF_DIR)).expect("handoff dir");
         std::fs::write(outside.join("target.md"), "untouched\n").expect("target");
@@ -10742,9 +10776,17 @@ mod tests {
             "the full memory must survive past the 600-char display clip: {}",
             info.content
         );
-        assert!(info.content.contains("verification: FAIL"), "{}", info.content);
+        assert!(
+            info.content.contains("verification: FAIL"),
+            "{}",
+            info.content
+        );
         assert!(info.content.contains("src/lib.rs:7:2"), "{}", info.content);
-        assert!(info.content.contains("review_diff: PASS"), "{}", info.content);
+        assert!(
+            info.content.contains("review_diff: PASS"),
+            "{}",
+            info.content
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

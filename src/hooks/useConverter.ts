@@ -9,6 +9,8 @@ import type {
   ConverterLog,
   ConverterProgress,
   ConvertRequest,
+  HeadAfterDownloadRequest,
+  HeadConvertRequest,
 } from "../types";
 
 const MAX_LOG_LINES = 3_000;
@@ -28,7 +30,15 @@ export function useConverter() {
     const attach = async () => {
       const startedUnlisten = await listen<ConversionStarted>(
         Events.convertStarted,
-        (event) => setStarted(event.payload),
+        (event) => {
+          setStarted(event.payload);
+          // A chained head starts after the model run, with no local start()
+          // call, so this event is what marks the console busy again. The old
+          // model result must not stay on screen with its Use this model button.
+          setRunning(true);
+          setFinished(null);
+          setProgress(null);
+        },
       );
       const logUnlisten = await listen<ConverterLog>(
         Events.convertLog,
@@ -91,6 +101,40 @@ export function useConverter() {
     }
   }, []);
 
+  const startHead = useCallback(async (request: HeadConvertRequest) => {
+    setLogs([]);
+    setProgress(null);
+    setStarted(null);
+    setFinished(null);
+    setError(null);
+    setRunning(true);
+    try {
+      setStarted(await api.startHeadConversion(request));
+    } catch (err) {
+      setError(errorMessage(err));
+      setRunning(false);
+    }
+  }, []);
+
+  /** One click from the download tray: the model first, then its head. */
+  const startHeadAfterDownload = useCallback(
+    async (request: HeadAfterDownloadRequest) => {
+      setLogs([]);
+      setProgress(null);
+      setStarted(null);
+      setFinished(null);
+      setError(null);
+      setRunning(true);
+      try {
+        setStarted(await api.startHeadAfterDownload(request));
+      } catch (err) {
+        setError(errorMessage(err));
+        setRunning(false);
+      }
+    },
+    [],
+  );
+
   const cancel = useCallback(async () => {
     try {
       await api.cancelConversion();
@@ -116,6 +160,8 @@ export function useConverter() {
     running,
     error,
     start,
+    startHead,
+    startHeadAfterDownload,
     cancel,
     clear,
   };

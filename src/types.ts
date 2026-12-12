@@ -946,12 +946,24 @@ export interface DownloadProgress {
   saved_path: string | null;
   /** A local base model that can use a downloaded LoRA adapter. */
   matching_base: string | null;
+  /** A downloaded `.gguf` whose header says it is a detached MTP head. */
+  mtp_head: string | null;
+  /** The main `.gguf` that the head belongs to. */
+  mtp_main: string | null;
 }
 
 export interface ConvertRequest {
   input: string;
   output: string;
   overwrite: boolean;
+  /** `gguf2jns --panels` for ternary weights; null lets the file decide. */
+  panels?: boolean | null;
+  /** false passes `--no-mtp` and writes no MTP sidecar. */
+  extract_mtp?: boolean | null;
+  /** Remove the source .gguf after the .jns and MTP block verify. */
+  delete_source?: boolean;
+  /** Accept the pre-flight warnings and convert anyway. */
+  acknowledge_warnings?: boolean;
 }
 
 export interface ConversionStarted {
@@ -980,7 +992,110 @@ export interface ConversionFinished {
   elapsed_ms: number;
   output_path: string;
   output_size: number;
+  /** `<model>-mtp.jns`, when the converter wrote one. */
+  mtp_path: string | null;
+  mtp_size: number;
+  deleted_source: boolean;
+  warnings: string[];
   message: string;
+  /** `model` for a main conversion, `head` for a detached MTP head. */
+  kind: "model" | "head";
+}
+
+/** A detached MTP head to write beside a main model. */
+export interface HeadConvertRequest {
+  head: string;
+  model: string;
+  output: string;
+  overwrite: boolean;
+}
+
+/** A downloaded head and its main GGUF; the backend converts the model first
+ * when it has no `.jns` yet, then writes the sidecar. */
+export interface HeadAfterDownloadRequest {
+  head: string;
+  main: string;
+}
+
+/** One valid detached head found beside a `.jns` model. */
+export interface JnsMtpHead {
+  path: string;
+  file_name: string;
+  size_bytes: number;
+  kind: "block" | "gemma_assistant" | "jns";
+}
+
+/** The heads, sidecar name and current sidecar state for one `.jns` model. */
+export interface JnsMtpInspection {
+  main: string;
+  sidecar: string;
+  sidecar_exists: boolean;
+  heads: JnsMtpHead[];
+}
+
+/** The sidecar written by copying a native `.jns` head. */
+export interface JnsMtpPairResult {
+  output_path: string;
+  output_size: number;
+}
+
+/** The result of removing one model's MTP sidecar and saved MTP settings. */
+export interface MtpUnpairResult {
+  sidecar_path: string;
+  removed_sidecar: boolean;
+  settings_cleared: boolean;
+  warnings: string[];
+}
+
+/** What the conversion does with a bundled multi-token prediction block. */
+export interface MtpPlan {
+  expected: boolean;
+  path: string | null;
+  reason: string;
+}
+
+export interface PreflightReport {
+  architecture: string | null;
+  architecture_supported: boolean;
+  quantization: string | null;
+  engine_reads_quantization: boolean;
+  mtp: MtpPlan;
+  panels: boolean;
+  config_shards: number;
+  needed_bytes: number;
+  free_bytes: number | null;
+  warnings: string[];
+  errors: string[];
+  can_convert: boolean;
+  needs_acknowledgement: boolean;
+}
+
+/** One `janas-get` catalog entry routed to a Hugging Face repository. */
+export interface CatalogEntry {
+  id: string;
+  name: string;
+  architecture: string;
+  /** `jns` for a pre-converted build, `gguf` for weights that need gguf2jns. */
+  format: "jns" | "gguf" | string;
+  /** The repository this id downloads from. */
+  repo: string;
+  quant: string;
+  mtp: "in file" | "sidecar" | "separate repo" | "none" | "unknown" | string;
+  ram_gb: number;
+  notes: string;
+}
+
+export interface CatalogView {
+  entries: CatalogEntry[];
+  cli_installed: boolean;
+  /** Extra ids the installed `janas-get` knows. */
+  cli_count: number;
+  cli_error: string | null;
+}
+
+export interface CatalogListing {
+  repo: string;
+  quants: HfQuant[];
 }
 
 /** Everything the Engine Settings panel sends with a chat request, persisted
@@ -1136,6 +1251,16 @@ export interface LibraryModel {
   fit: ModelFitEstimate;
   /** A LoRA adapter GGUF: badged, and never launchable as a base model. */
   lora: boolean;
+  /** A vision projector (`--mmproj`), never a chat model. */
+  mmproj: boolean;
+  /** A `<model>-mtp.jns` companion. The Library hides it from the list. */
+  mtp_sidecar: boolean;
+  /** A downloaded detached MTP head (.gguf or .jns). Hidden from the list. */
+  mtp_head: boolean;
+  /** The saved engine settings still name this model's MTP sidecar. */
+  mtp_configured: boolean;
+  /** The sidecar beside this `.jns` main, when one exists. */
+  mtp_sidecar_path: string | null;
 }
 
 export type ModelRole =

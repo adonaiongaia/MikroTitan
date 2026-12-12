@@ -25,8 +25,16 @@ import type {
   ChatStoreStats,
   EngineKind,
   ManagedBinaryProbe,
+  CatalogListing,
+  CatalogView,
   ConversionStarted,
   ConvertRequest,
+  HeadConvertRequest,
+  HeadAfterDownloadRequest,
+  JnsMtpInspection,
+  JnsMtpPairResult,
+  MtpUnpairResult,
+  PreflightReport,
   DownloadRequest,
   DownloadStarted,
   EngineSnapshot,
@@ -227,7 +235,32 @@ export const api = {
 
   startConversion: (request: ConvertRequest) =>
     invoke<ConversionStarted>("start_conversion", { request }),
+  startHeadConversion: (request: HeadConvertRequest) =>
+    invoke<ConversionStarted>("start_head_conversion", { request }),
+  startHeadAfterDownload: (request: HeadAfterDownloadRequest) =>
+    invoke<ConversionStarted>("start_download_head_conversion", { request }),
+  inspectJnsMtp: (path: string, repo?: string | null) =>
+    invoke<JnsMtpInspection>("inspect_jns_mtp", {
+      path,
+      repo: repo ?? null,
+    }),
+  pairJnsMtpHead: (mainPath: string, headPath: string) =>
+    invoke<JnsMtpPairResult>("pair_jns_mtp_head", {
+      main_path: mainPath,
+      head_path: headPath,
+    }),
+  unpairJnsMtp: (mainPath: string) =>
+    invoke<MtpUnpairResult>("unpair_jns_mtp", {
+      main_path: mainPath,
+    }),
   cancelConversion: () => invoke<void>("cancel_conversion"),
+  conversionPreflight: (request: ConvertRequest) =>
+    invoke<PreflightReport>("conversion_preflight", { request }),
+
+  /** The built-in janas-get catalog plus the CLI's ids, when installed. */
+  janasCatalog: () => invoke<CatalogView>("get_janas_catalog"),
+  catalogQuants: (id: string) =>
+    invoke<CatalogListing>("catalog_quants", { id }),
 
   searchModels: (request: SearchRequest) =>
     invoke<HfModel[]>("search_models", { request }),

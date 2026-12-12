@@ -4,6 +4,30 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [0.3.1] - 2026-12-12
+
+### Added
+
+- **Detached MTP heads are paired from the Library.** A `.jns` main row now offers **Pair MTP**. The scan reads the model folder and its repository, opens each candidate's GGUF header and separates a real block head or Gemma 4 assistant from a full model. A native `.jns` head is copied to `<model>-mtp.jns`; the copy needs a head much smaller than the chosen main, so a second full model with an MTP name is refused. A `.gguf` head opens the Compiler and starts the head job with the sidecar output. A head downloaded from the Hub shows **Convert MTP head** in the tray; if the main GGUF has no `.jns` yet, the app converts the model first and the head after it. **Unpair MTP** deletes the sidecar and clears the saved MTP path, mode and bundle entries. The **MTP files** dialog lists the sidecar and every valid head for selective removal.
+- **GGUF → JNS pre-flight in the Compiler.** Before `gguf2jns` starts, the Compiler reads the architecture, tensor weight types, split-shard names, the `nextn_predict_layers` block and free space. Missing shards, a LoRA adapter or too little space block the run; an unknown architecture or weight type warns and needs **Convert anyway**. The user can keep or strip a detached MTP block (`--no-mtp`), and delete the source GGUF or full shard set after the `.jns` and its expected sidecar exist. Ternary panels follow the tensor types instead of a guess.
+- **Janas catalog and pre-converted `.jns` downloads.** Models now shows a built-in `janas-get` catalog for Qwen4, Qwen3.8, Qwen3.6/3.5, Qwen3, Gemma 4, DeepSeek V4, Nemotron and Inkling, with quantization, MTP placement and approximate memory for each entry. An installed `janas-get` adds its own IDs. **Pull** routes an entry to its Hugging Face repository. Hub search and the download dialog also accept pre-converted `.jns` repositories; those files download ready to load and skip the GGUF pre-flight, while a detached MTP head is listed as its own file.
+- **Setup installs the model tools.** Managed Janas setup now also downloads `janas-get`, `hf2jns_mtp`, `jns_planes`, `jns_check`, `lamq2jns` and `hf2jns_ds4`, so the catalog, MTP head conversion, ternary panels and output checks work after first-run setup.
+
+### Fixed
+
+- **A valid `.jns` main is no longer hidden as an MTP head.** The Library, local model scan, MTP inspection and Hub download list now decide by relation and size, not by `MTP` in the name. The exact `<model>-mtp.jns` sidecar is always a companion. Any other `.jns` file is hidden only when its name is an MTP hint and a related main is at least four times larger. A lone main stays visible, including `Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.jns` and a valid main named `...-MTP-Q4_K_M.jns`; a real head such as `qwen4-mtp-q4k.jns` beside a larger `qwen4.jns` stays out of the list.
+- **MTP files no longer appear as model rows.** Downloaded `.gguf` heads, native `.jns` heads and `...-mtp.jns` sidecars are hidden from the Library and Hub quantization lists. The files stay on disk until **MTP files** removes them; **Unpair MTP** removes the sidecar and its saved settings.
+- **The Compiler no longer starts on a sidecar or a later shard.** A projector, adapter or MTP head is refused as a main input, and a split model is redirected to its first shard before `gguf2jns` runs. A missing shard is named in the error before the job starts.
+- **A valid `-MTP-` GGUF main stays a download.** The Hub head list and quantization list now use the same relation-and-size rule as `.jns`: a `mtp-` prefix or `-mtp` suffix is a head, while a middle `-MTP-` file needs a related main at least four times larger. `...-Native-MTP-Preserved-Q4_K_M.gguf` and a `...-MTP-Q4_K_M.gguf` main stay in the download picker, and a real `qwen4-mtp-q4k.gguf` head stays out of it. The Library reads the GGUF header for its own MTP row, so a full model named `...-mtp.gguf` stays visible and a head with a neutral name stays hidden.
+- **The MTP scan is scoped to the selected model.** Pair MTP and the MTP files dialog only offer heads whose name belongs to the chosen main. A second model in the same folder or repository can no longer pair or delete the other model's head.
+- **Unpair no longer turns MTP off for every model.** The global Janas mode changes only when the removed sidecar is the configured one. Bundle entries for the unpaired model are still cleared.
+- **The chat model picker is complete on its first open.** The GGUF group used to fill after the popup had already opened, so it looked empty until a second click; the selector now waits for the scan and starts both scans together. Vision projectors and LoRA adapters no longer appear as chat models.
+- **Deleting a model no longer reports it as active.** The guard counted every saved path from both engines, so a model selected once in the other engine blocked removal. It now refuses only the file the running engine has loaded (main model or projector), then clears that model's saved paths, bundle slots and adapter entries so the next launch is clean.
+
+### Documentation
+
+- **The README covers MTP heads, the Janas catalog, pre-converted `.jns` downloads and the Converter pre-flight.** The release examples now name 0.3.1.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added
