@@ -7616,7 +7616,7 @@ pub fn agent_clear_handoff(workspace_path: String) -> AppResult<()> {
 // Sandboxing
 // ---------------------------------------------------------------------------
 
-fn prepare_workspace(raw: &str) -> Result<Option<PathBuf>, String> {
+pub(crate) fn prepare_workspace(raw: &str) -> Result<Option<PathBuf>, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(None);

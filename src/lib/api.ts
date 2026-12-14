@@ -40,6 +40,10 @@ import type {
   EngineSnapshot,
   GatewayStatus,
   GgufModelInfo,
+  GitBranchList,
+  GitCommitSummary,
+  GitReviewDiff,
+  GitStatusReport,
   HardwareProfile,
   ModelFitEstimate,
   HfModel,
@@ -530,6 +534,79 @@ export const api = {
     invoke<string | null>("agent_validate_workspace", { path }),
   agentApprovalRules: (workspace: string) =>
     invoke<string[]>("agent_approval_rules", { workspace }),
+
+  /** Workspace-scoped Git. Every command runs inside the pinned folder. */
+  gitStatus: (workspacePath: string) =>
+    invoke<GitStatusReport>("git_status", { workspace_path: workspacePath }),
+  gitDiff: (workspacePath: string, filePath: string | null, staged: boolean) =>
+    invoke<string>("git_diff", {
+      workspace_path: workspacePath,
+      file_path: filePath,
+      staged,
+    }),
+  /** One read for the Review tab: staged, unstaged and untracked diffs. */
+  gitReviewDiff: (workspacePath: string) =>
+    invoke<GitReviewDiff>("git_review_diff", {
+      workspace_path: workspacePath,
+    }),
+  /** Open one workspace file in a text editor. `null` tries the built-in list. */
+  gitOpenFile: (workspacePath: string, path: string, editor: string | null) =>
+    invoke<void>("git_open_file", {
+      workspace_path: workspacePath,
+      path,
+      editor,
+    }),
+  gitShow: (workspacePath: string, hash: string) =>
+    invoke<string>("git_show", { workspace_path: workspacePath, hash }),
+  gitStageFiles: (workspacePath: string, paths: string[]) =>
+    invoke<void>("git_stage_files", {
+      workspace_path: workspacePath,
+      paths,
+    }),
+  gitUnstageFiles: (workspacePath: string, paths: string[]) =>
+    invoke<void>("git_unstage_files", {
+      workspace_path: workspacePath,
+      paths,
+    }),
+  gitDiscardFile: (workspacePath: string, path: string) =>
+    invoke<void>("git_discard_file", {
+      workspace_path: workspacePath,
+      path,
+    }),
+  /** Delete one untracked file after the UI confirmed it. */
+  gitDiscardUntrackedFile: (workspacePath: string, path: string) =>
+    invoke<void>("git_discard_untracked_file", {
+      workspace_path: workspacePath,
+      path,
+    }),
+  gitCommit: (workspacePath: string, message: string) =>
+    invoke<GitCommitSummary>("git_commit", {
+      workspace_path: workspacePath,
+      message,
+    }),
+  /** Soft-reset the last commit; its changes stay staged. */
+  gitUndoLastCommit: (workspacePath: string) =>
+    invoke<void>("git_undo_last_commit", {
+      workspace_path: workspacePath,
+    }),
+  gitLog: (workspacePath: string, limit = 15) =>
+    invoke<GitCommitSummary[]>("git_log", {
+      workspace_path: workspacePath,
+      limit,
+    }),
+  gitBranches: (workspacePath: string) =>
+    invoke<GitBranchList>("git_branches", { workspace_path: workspacePath }),
+  gitCheckout: (workspacePath: string, branch: string, create: boolean) =>
+    invoke<void>("git_checkout", {
+      workspace_path: workspacePath,
+      branch,
+      create,
+    }),
+  /** One-shot subject draft from the running model; emits no chat events. */
+  gitDraftCommitMessage: (workspacePath: string) =>
+    invoke<string>("git_draft_commit_message", {
+      workspace_path: workspacePath,
+    }),
   forgetApprovalRule: (workspace: string, command: string) =>
     invoke<string[]>("agent_forget_approval_rule", { workspace, command }),
   clearApprovalRules: (workspace: string) =>

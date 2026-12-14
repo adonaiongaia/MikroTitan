@@ -1949,3 +1949,49 @@ export interface AgentNoticeEvent {
   conversation_id: string;
   message: string;
 }
+
+export interface GitFileChange {
+  /** Repository-relative path with forward slashes. */
+  path: string;
+  /** Porcelain status code: M, A, D, R, C, T or U. */
+  status: string;
+  /** The previous path of a rename or copy. */
+  original_path: string | null;
+}
+
+export interface GitCommitSummary {
+  hash: string;
+  subject: string;
+  author: string;
+  /** Git's own relative wording, e.g. "2 hours ago". */
+  relative_date: string;
+}
+
+export interface GitStatusReport {
+  git_available: boolean;
+  is_repo: boolean;
+  branch: string | null;
+  ahead: number;
+  behind: number;
+  staged: GitFileChange[];
+  unstaged: GitFileChange[];
+  untracked: string[];
+  last_commit: GitCommitSummary | null;
+  /** The pinned workspace is below the repository root, so a commit covers
+   * files outside it. */
+  is_subfolder: boolean;
+}
+
+export interface GitReviewDiff {
+  staged: string;
+  unstaged: string;
+  untracked: string;
+  /** Untracked files the backend could not read. */
+  skipped: number;
+}
+
+export interface GitBranchList {
+  /** HEAD is on a commit, not a branch. */
+  detached: boolean;
+  branches: string[];
+}

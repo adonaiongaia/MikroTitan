@@ -28,6 +28,7 @@ import { shortcutLabel } from "../../lib/shortcuts";
 import type { AgentHandoffInfo, WhisperStatus } from "../../types";
 import { Button } from "../ui/Button";
 import { ProgressBar } from "../ui/ProgressBar";
+import { GitBadge } from "./GitDrawer";
 import {
   ContextBreakdownPopover,
   type ContextBreakdownCategory,
@@ -106,6 +107,10 @@ interface ComposerProps {
   projectTokens: number;
   workspaceRoot: string;
   workspaceLocked: boolean;
+  /** Branch and change count when the pinned workspace is a Git repo. */
+  gitBadge?: { branch: string; changes: number } | null;
+  /** Opens the Git drawer from the workspace row. */
+  onOpenGit?: () => void;
   onPickProject: () => void;
   onClearProject: () => void;
   activity: string | null;
@@ -171,6 +176,8 @@ export function Composer({
   projectTokens,
   workspaceRoot,
   workspaceLocked,
+  gitBadge,
+  onOpenGit,
   onPickProject,
   onClearProject,
   activity,
@@ -981,14 +988,23 @@ export function Composer({
             >
               {workspaceRoot || "no agent workspace selected"}
             </span>
-            {workspaceLocked ? (
-              <span
-                className="ml-auto shrink-0 rounded border border-amber-400/20 bg-amber-400/5 px-1 py-px text-[8px] uppercase tracking-wider text-amber-300/80"
-                title="The agent workspace is pinned while a run or pending undo exists."
-              >
-                locked
-              </span>
-            ) : null}
+            <div className="ml-auto flex shrink-0 items-center gap-1">
+              {onOpenGit && gitBadge ? (
+                <GitBadge
+                  branch={gitBadge.branch}
+                  changes={gitBadge.changes}
+                  onClick={onOpenGit}
+                />
+              ) : null}
+              {workspaceLocked ? (
+                <span
+                  className="shrink-0 rounded border border-amber-400/20 bg-amber-400/5 px-1 py-px text-[8px] uppercase tracking-wider text-amber-300/80"
+                  title="The agent workspace is pinned while a run or pending undo exists."
+                >
+                  locked
+                </span>
+              ) : null}
+            </div>
           </div>
         ) : null}
 

@@ -20,6 +20,7 @@ import {
   updateStep,
 } from "../lib/chatSessions";
 import { estimateTokens, fitContext } from "../lib/contextBudget";
+import { notifyGitChanged } from "../lib/git";
 import {
   buildHandoffRequest,
   HANDOFF_RESUME_PROMPT,
@@ -1964,6 +1965,9 @@ export function useChat() {
       try {
         const result = await action();
         applyUndoResult(runId, result);
+        // A restored file changes the working tree, so the Git pill and drawer
+        // re-read the status now instead of on the next poll.
+        notifyGitChanged();
         return result;
       } catch (err) {
         const message = errorMessage(err);

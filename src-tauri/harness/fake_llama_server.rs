@@ -91,15 +91,17 @@ fn main() {
 
 fn handle(mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut buffer = [0u8; 8_192];
-    let read = stream.read(&mut buffer).unwrap_or(0);
-    let request = String::from_utf8_lossy(&buffer[..read]);
+    let request = read_request(&mut stream);
     let path = request
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|value| value.split('?').next())
         .unwrap_or("/");
+    // A one-shot request asks for `stream: false` and expects plain JSON; the
+    // streaming chat proxy keeps the SSE reply it has always received.
+    let streaming = !(request.contains("\"stream\":false")
+        || request.contains("\"stream\": false"));
 
     let (status, content_type, body): (&str, &str, String) = match path {
         "/health" => ("200 OK", "application/json", "{\"status\":\"ok\"}\n".into()),
@@ -119,10 +121,16 @@ fn handle(mut stream: TcpStream) {
             )
             .into(),
         ),
-        "/v1/chat/completions" => (
+        "/v1/chat/completions" if streaming => (
             "200 OK",
             "text/event-stream",
             "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+                .into(),
+        ),
+        "/v1/chat/completions" => (
+            "200 OK",
+            "application/json",
+            "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"feat: fake subject\"}}]}\n"
                 .into(),
         ),
         _ => ("404 Not Found", "text/plain", "not found\n".into()),
@@ -134,4 +142,36 @@ fn handle(mut stream: TcpStream) {
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+/// Read one request, waiting for its whole body. A commit prompt is larger than
+/// a single TCP read, so a fixed 8 KiB buffer is not enough.
+fn read_request(stream: &mut TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 8_192];
+    loop {
+        let read = match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        request.extend_from_slice(&buffer[..read]);
+        let Some(end) = request
+            .windows(4)
+            .position(|window| window == &b"\r\n\r\n"[..])
+        else {
+            continue;
+        };
+        let headers = String::from_utf8_lossy(&request[..end]).to_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        if request.len() >= end + 4 + length {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&request).to_string()
 }

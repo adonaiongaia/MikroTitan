@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Cpu,
   FolderOpen,
+  GitBranch,
   Loader2,
   PanelRight,
   Play,
@@ -14,6 +15,7 @@ import {
 import { type ChatController } from "../../hooks/useChat";
 import type { EngineController } from "../../hooks/useEngine";
 import { useAgentPreferences } from "../../hooks/useAgentPreferences";
+import { useGitWorkspace } from "../../hooks/useGitWorkspace";
 import {
   DEFAULT_ENGINE_PREFERENCES,
   useEnginePreferences,
@@ -43,6 +45,7 @@ import {
 } from "../../lib/artifacts";
 import { cn } from "../../lib/cn";
 import { errorMessage, basename } from "../../lib/format";
+import { gitBranchLabel, gitChangeCount } from "../../lib/git";
 import {
   ragFileLabel,
   ragScopeLabel,
@@ -97,6 +100,7 @@ import type {
   ContextBreakdownItem,
 } from "./ContextBreakdownPopover";
 import { EnginePanel } from "./EnginePanel";
+import { GitDrawer } from "./GitDrawer";
 import { McpLogDrawer } from "./McpLogDrawer";
 import { MessageBoundary } from "../MessageBoundary";
 import { MessageBubble } from "./MessageBubble";
@@ -393,6 +397,7 @@ export function ChatView({
   const [benchmarkBusy, setBenchmarkBusy] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
   const [docsOpen, setDocsOpen] = useState(false);
+  const [gitOpen, setGitOpen] = useState(false);
   const [collections, setCollections] = useState<KnowledgeCollection[]>([]);
   const [collectionsLoading, setCollectionsLoading] = useState(false);
   const [collectionsError, setCollectionsError] = useState<string | null>(null);
@@ -500,6 +505,18 @@ export function ChatView({
   const selectedKind = engine.selected;
   const workspaceRoot =
     chat.workspaceRoot || agent.preferences.workspaceRoot;
+  // Git reads only the pinned folder. A chat with no workspace never starts a
+  // Git process, and the pill stays hidden.
+  const git = useGitWorkspace(workspaceRoot);
+  const gitBranch = gitBranchLabel(git.report, git.branches);
+  const gitBadge = gitBranch
+    ? { branch: gitBranch, changes: gitChangeCount(git.report) }
+    : null;
+  // The drawer belongs to one chat and one folder. Switching either closes it,
+  // so an action cannot land in a repository the drawer no longer shows.
+  useEffect(() => {
+    setGitOpen(false);
+  }, [chat.activeId, workspaceRoot]);
   const handoffChatId = chat.activeSession?.id ?? "";
   const [handoffInfo, setHandoffInfo] = useState<AgentHandoffInfo | null>(null);
   const handoffResumeChat = isHandoffResumeChat(chat.messages);
@@ -1300,6 +1317,23 @@ export function ChatView({
     [setInput],
   );
 
+  // "Send Diff to Chat" appends to this chat's own draft instead of sending, so
+  // the user can add a question and review the diff before it costs tokens.
+  const sendGitDiffToChat = useCallback(
+    (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const current = inputRef.current;
+      const next = current.trim()
+        ? `${current.replace(/\s+$/, "")}\n\n${trimmed}`
+        : trimmed;
+      inputRef.current = next;
+      setInput(next);
+      setGitOpen(false);
+    },
+    [setInput],
+  );
+
   const sendVoiceTranscript = useCallback(
     (transcript: string) => {
       // Never discard a draft or queued images silently: only auto-send when
@@ -1723,6 +1757,20 @@ export function ChatView({
                 </span>
               </Button>
             ) : null}
+            {gitBadge ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setGitOpen(true)}
+                icon={<GitBranch className="h-3.5 w-3.5" />}
+                title={`Git · ${gitBadge.branch} · ${gitBadge.changes} changed`}
+              >
+                Git
+                <span className="ml-0.5 rounded border border-acid-400/25 bg-acid-400/10 px-1 py-px font-mono text-[8px] text-acid-200/90">
+                  {gitBadge.branch} • {gitBadge.changes}
+                </span>
+              </Button>
+            ) : null}
             <Button
               size="sm"
               variant="ghost"
@@ -1927,6 +1975,8 @@ export function ChatView({
           projectTokens={project?.tokens ?? 0}
           workspaceRoot={workspaceRoot}
           workspaceLocked={workspaceLocked}
+          gitBadge={gitBadge}
+          onOpenGit={() => setGitOpen(true)}
           onPickProject={() => void pickProject()}
           onClearProject={() => chat.setSessionProject(null)}
           activity={activity}
@@ -2090,6 +2140,19 @@ export function ChatView({
       />
 
       <RagSourceDrawer chunk={sourceChunk} onClose={() => setSourceChunk(null)} />
+
+      <GitDrawer
+        open={gitOpen}
+        onClose={() => setGitOpen(false)}
+        workspaceRoot={workspaceRoot}
+        report={git.report}
+        branches={git.branches}
+        loading={git.loading}
+        error={git.error}
+        onRefresh={git.refresh}
+        onSendDiff={sendGitDiffToChat}
+        engineReady={ready}
+      />
 
       <McpLogDrawer
         open={mcpOpen}

@@ -17,6 +17,7 @@ mod error;
 mod fit;
 mod gateway;
 mod gguf;
+mod git;
 mod gpu_doctor;
 mod huggingface;
 mod janas_catalog;
@@ -974,6 +975,21 @@ fn main() {
             agent::agent_write_handoff,
             agent::agent_read_handoff,
             agent::agent_clear_handoff,
+            git::git_status,
+            git::git_diff,
+            git::git_review_diff,
+            git::git_open_file,
+            git::git_show,
+            git::git_stage_files,
+            git::git_unstage_files,
+            git::git_discard_file,
+            git::git_discard_untracked_file,
+            git::git_undo_last_commit,
+            git::git_commit,
+            git::git_log,
+            git::git_branches,
+            git::git_checkout,
+            git::git_draft_commit_message,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build MikroTitan");

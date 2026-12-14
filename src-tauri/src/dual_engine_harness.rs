@@ -225,7 +225,7 @@ fn free_port() -> u16 {
     listener.local_addr().expect("ephemeral address").port()
 }
 
-fn build_fake_server(bin: &Path) -> PathBuf {
+pub(crate) fn build_fake_server(bin: &Path) -> PathBuf {
     let output = bin.join("llama-server");
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("harness")
