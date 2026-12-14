@@ -1307,13 +1307,21 @@ impl GatewayHost for AppHost {
         }
 
         let mut next = self.store.get();
+        let profile_warnings: Vec<String>;
         match target.engine {
-            EngineKind::Janas => next.model_path = target.path.clone(),
+            EngineKind::Janas => {
+                profile_warnings = crate::settings::activate_model(&mut next, &target.path)
+                    .map_err(|err| {
+                        GatewayFailure::bad_gateway(format!(
+                            "The gateway could not prepare the selected model: {err}"
+                        ))
+                    })?;
+            }
             // Same rule as the UI: a saved bundle comes with the model, and a
             // model without one drops the previous model's projector and
             // draft instead of launching llama.cpp with them.
             EngineKind::Llama => {
-                crate::companions::select_llama_model(&mut next, &target.path).map_err(|err| {
+                profile_warnings = crate::settings::activate_model(&mut next, &target.path).map_err(|err| {
                     GatewayFailure::bad_gateway(format!(
                         "The gateway could not prepare \"{}\" for llama.cpp: {err}",
                         target.id
@@ -1321,6 +1329,7 @@ impl GatewayHost for AppHost {
                 })?
             }
         }
+        crate::settings::emit_profile_notices(&self.app, &profile_warnings);
         self.store.save(next.clone()).map_err(|err| {
             GatewayFailure::bad_gateway(format!(
                 "The gateway could not save the selected model to settings: {err}"

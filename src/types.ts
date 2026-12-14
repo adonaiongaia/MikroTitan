@@ -332,6 +332,77 @@ export interface ImportResult {
   failed: ImportFailure[];
 }
 
+/**
+ * Sampling values a model profile adds on top of the global sampling. A key
+ * that is absent means the global value stays in use.
+ */
+export interface SamplingOverrides {
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+  minP?: number;
+  repeatPenalty?: number;
+  /** `null` means Unlimited, which is an override too. */
+  maxTokens?: number | null;
+}
+
+/**
+ * One model's remembered settings. A null field means the profile has no
+ * opinion and the launch keeps the global value.
+ */
+export interface ModelProfile {
+  /** Canonical file path when the model exists on disk. */
+  model_path: string;
+  /** Milliseconds since the Unix epoch. */
+  updated_at: number;
+  preferred_engine: EngineKind | null;
+  /** llama.cpp --n-gpu-layers: "auto" or a layer count. */
+  n_gpu_layers: string | null;
+  /** llama.cpp --ctx-size. Janas keeps janas_ctx. */
+  ctx_size: number | null;
+  flash_attn: string | null;
+  cache_type_k: string | null;
+  cache_type_v: string | null;
+  direct_cpu_moe: boolean | null;
+  max_cpu_moe_threads: number | null;
+  extra_llama_args: string | null;
+  janas_ctx: number | null;
+  janas_attn: string | null;
+  janas_kv: string | null;
+  /** Informational: Janas streams experts from disk by design. */
+  janas_ssd_streaming: boolean | null;
+  /** Janas --cache in GiB; null keeps the global value. 0 lets the engine choose. */
+  janas_cache_gib: number | null;
+  janas_extra_args: string | null;
+  /** Sampling overrides; null keeps the current slider value. */
+  temperature: number | null;
+  top_p: number | null;
+  top_k: number | null;
+  repeat_penalty: number | null;
+  min_p: number | null;
+  /** 0 is an explicit Unlimited reply; null keeps the global max reply. */
+  max_tokens: number | null;
+  /** Some("") clears a bound companion. */
+  mmproj_path: string | null;
+  draft_model_path: string | null;
+  lora_adapters: LoraAttachment[] | null;
+}
+
+/** The named presets for one model and the selected one. */
+export interface ModelPresetState {
+  names: string[];
+  active: string | null;
+}
+
+/** A preset command's answer: the saved settings, the values now in effect,
+ * and the fresh preset list, so the panel updates in one round trip. */
+export interface ModelPresetResult {
+  settings: AppSettings;
+  profile: ModelProfile | null;
+  names: string[];
+  active: string | null;
+}
+
 export interface AppSettings {
   engine_path: string;
   converter_path: string;
@@ -401,6 +472,10 @@ export interface AppSettings {
   model_bundles: ModelBundle[];
   /** The bundle the user last activated. */
   active_bundle_id: string;
+  /** Per-model settings profiles, keyed by canonical model file path. */
+  model_profiles: Record<string, ModelProfile>;
+  /** Baseline for new models and "Reset to Defaults"; null uses built-ins. */
+  default_profile: ModelProfile | null;
   /** Curated whisper.cpp model id used for local voice input. */
   whisper_model: string;
   /** whisper-cli -l value: "auto" or a language code such as "en". */

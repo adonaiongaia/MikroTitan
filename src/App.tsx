@@ -20,7 +20,7 @@ import { useChat } from "./hooks/useChat";
 import { useConverter } from "./hooks/useConverter";
 import { useDownloads } from "./hooks/useDownloads";
 import { useEngine } from "./hooks/useEngine";
-import { persistSettings } from "./hooks/useSettings";
+import { adoptSettings } from "./hooks/useSettings";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { api, Events } from "./lib/api";
 import { engineLabel } from "./lib/engine-controller";
@@ -219,19 +219,36 @@ export default function App() {
     };
   }, []);
 
+  // A profile can drop a companion file that no longer exists. The engine panel
+  // is not mounted while the Library is open, so the app shell shows the
+  // non-blocking warning instead.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ message: string }>(Events.modelProfileNotice, (event) => {
+      if (event.payload.message) setToast(event.payload.message);
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const useModel = async (path: string) => {
     const isGguf = path.toLowerCase().endsWith(".gguf");
     try {
-      // Activating a library model re-applies its saved bundle in the same
-      // click: the projector and draft model follow the main weights instead
-      // of whatever the previous model left behind, and a model without a
-      // bundle clears them. Rust owns that rule (companions::select_llama_model)
-      // so the local API gateway applies it too.
-      if (isGguf) {
-        await api.chooseLlamaModel(path);
-      } else {
-        await persistSettings({ model_path: path });
-      }
+      // Activating a library model re-applies its saved bundle and settings
+      // profile in the same click: the projector, draft model and engine flags
+      // follow the main weights instead of whatever the previous model left
+      // behind, and a model without a bundle clears them. Rust owns that rule
+      // (settings::activate_model) so the local API gateway applies it too.
+      const saved = await api.activateLocalModel(path);
+      adoptSettings(saved);
       if (engine.snapshot.pid !== null) await engine.stop();
       await engine.switchTo(isGguf ? "llama" : "janas");
       setView("chat");

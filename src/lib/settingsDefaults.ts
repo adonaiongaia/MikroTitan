@@ -51,6 +51,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   top_k: 40,
   model_bundles: [],
   active_bundle_id: "",
+  model_profiles: {},
+  default_profile: null,
   whisper_model: "base.en",
   whisper_language: "auto",
   voice_input_enabled: false,

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -7,8 +8,12 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use tauri::State;
 
-use crate::error::{AppError, AppResult};
+use crate::{
+    engines::EngineKind,
+    error::{AppError, AppResult},
+};
 
 /// `llama_gpu_layers` value that asks the launch adapter to fit the offload to
 /// this machine instead of pinning a layer count. It is the default because an
@@ -18,6 +23,449 @@ pub const AUTO_GPU_LAYERS: i32 = -1;
 /// Schema revision for one-time settings rewrites. A file written before the
 /// field existed deserializes to 0, which is what `migrate` acts on.
 pub const SETTINGS_REVISION: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// Per-model settings profiles
+// ---------------------------------------------------------------------------
+
+/// One model's remembered settings. Every field is optional: `None` means the
+/// profile has no opinion, so the launch keeps the global value. That is also
+/// what lets a profile written by an older build grow new fields without a
+/// rewrite.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelProfile {
+    /// Canonical file path when the model exists on disk; the profile key is
+    /// built from it. A moved model is matched by file name as a fallback.
+    pub model_path: String,
+    /// Milliseconds since the Unix epoch, for the "last updated" tooltip.
+    pub updated_at: u64,
+    /// The engine this model was last used with.
+    pub preferred_engine: Option<EngineKind>,
+    /// llama.cpp `--n-gpu-layers`: "auto" or a layer count.
+    pub n_gpu_layers: Option<String>,
+    /// llama.cpp `--ctx-size`. Janas keeps its own `janas_ctx` below.
+    pub ctx_size: Option<u32>,
+    /// llama.cpp `--flash-attn`: auto, on or off.
+    pub flash_attn: Option<String>,
+    /// llama.cpp `--cache-type-k`.
+    pub cache_type_k: Option<String>,
+    /// llama.cpp `--cache-type-v`.
+    pub cache_type_v: Option<String>,
+    /// llama.cpp only: MoE cache misses run on host experts.
+    pub direct_cpu_moe: Option<bool>,
+    /// llama.cpp only: CPU threads for direct MoE compute; 0 keeps the default.
+    pub max_cpu_moe_threads: Option<u32>,
+    /// llama.cpp only: additional llama-server flags.
+    pub extra_llama_args: Option<String>,
+    /// Janas `--ctx`.
+    pub janas_ctx: Option<u32>,
+    /// `JANAS_ATTN`: auto, exact or fast.
+    pub janas_attn: Option<String>,
+    /// `JANAS_KV`: auto, 8 or 16 bits.
+    pub janas_kv: Option<String>,
+    /// Informational: Janas streams experts from disk by design. The flag is
+    /// kept so the UI can show the model's last streaming choice, and it never
+    /// rewrites `cache_gib`.
+    pub janas_ssd_streaming: Option<bool>,
+    /// Janas `--cache`: GiB reserved for streamed experts. `None` keeps the
+    /// global value; 0 lets the engine choose from free memory.
+    pub janas_cache_gib: Option<f32>,
+    /// Janas only: additional janas-server arguments.
+    pub janas_extra_args: Option<String>,
+    /// Sampling overrides. The chat panel owns these values; the backend stores
+    /// them so they follow the model.
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub repeat_penalty: Option<f32>,
+    pub min_p: Option<f32>,
+    /// `None` keeps the global max reply. `Some(0)` is an explicit Unlimited
+    /// reply and must keep its own meaning, so it is not clamped away.
+    pub max_tokens: Option<u32>,
+    /// A vision projector bound to this model. `Some("")` clears the binding.
+    pub mmproj_path: Option<String>,
+    /// A speculative draft model bound to this model.
+    pub draft_model_path: Option<String>,
+    /// GGUF LoRA adapters bound to this model, with their scales.
+    pub lora_adapters: Option<Vec<crate::companions::LoraAttachment>>,
+}
+
+/// One named variation of a model's settings, for example "fast" or "long
+/// context". It stores the same fields as a profile, so selecting it applies
+/// engine values and sampling in one step.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelPreset {
+    pub name: String,
+    pub profile: ModelProfile,
+}
+
+/// Normalise an `--n-gpu-layers` profile value. "auto" and -1 both mean "fit
+/// the offload to this machine at launch".
+pub fn normalize_profile_gpu_layers(value: &str) -> String {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "auto" || lower == "-1" {
+        return "auto".into();
+    }
+    match lower.parse::<i32>() {
+        Ok(number) => number.clamp(AUTO_GPU_LAYERS, 999).to_string(),
+        Err(_) => "auto".into(),
+    }
+}
+
+/// True when the path names a llama.cpp model. Everything else is treated as a
+/// Janas `.jns` file, which is the only other loadable model type.
+pub fn model_is_gguf(path: &str) -> bool {
+    Path::new(path.trim())
+        .extension()
+        .map(|extension| extension.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false)
+}
+
+/// The canonical lookup key for a model file. A path that cannot be
+/// canonicalized (a moved file) keeps its expanded form so the entry survives.
+pub fn profile_key(model_path: &str) -> Option<String> {
+    let trimmed = model_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = expand_home(trimmed);
+    Some(
+        path.canonicalize()
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string(),
+    )
+}
+
+fn path_matches(value: &str, target: &Path) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = expand_home(trimmed);
+    if path == target {
+        return true;
+    }
+    path.canonicalize().ok().as_deref() == Some(target)
+}
+
+impl ModelProfile {
+    pub fn is_gguf(&self) -> bool {
+        model_is_gguf(&self.model_path)
+    }
+
+    /// Snapshot the engine values that fit this model's engine. Janas values
+    /// never land in a GGUF profile and llama.cpp values never land in a `.jns`
+    /// profile, so a switch can never leak a flag into the other engine.
+    pub fn from_settings(settings: &AppSettings, model_path: &str) -> Self {
+        let key = profile_key(model_path).unwrap_or_else(|| model_path.trim().to_string());
+        let gguf = model_is_gguf(&key);
+        Self {
+            model_path: key,
+            updated_at: crate::util::now_ms(),
+            preferred_engine: Some(if gguf {
+                EngineKind::Llama
+            } else {
+                EngineKind::Janas
+            }),
+            n_gpu_layers: gguf.then(|| settings.llama_gpu_layers.to_string()),
+            ctx_size: gguf.then_some(settings.llama_ctx_size),
+            flash_attn: gguf.then(|| settings.llama_flash_attn.clone()),
+            cache_type_k: gguf.then(|| settings.llama_kv_cache_k.clone()),
+            cache_type_v: gguf.then(|| settings.llama_kv_cache_v.clone()),
+            direct_cpu_moe: gguf.then_some(settings.llama_direct_cpu_moe),
+            max_cpu_moe_threads: gguf.then_some(settings.llama_cpu_threads),
+            extra_llama_args: gguf.then(|| settings.llama_extra_args.clone()),
+            janas_ctx: (!gguf).then_some(settings.ctx_size),
+            janas_attn: (!gguf).then(|| settings.janas_attention.clone()),
+            janas_kv: (!gguf).then(|| settings.janas_kv_cache.clone()),
+            janas_ssd_streaming: (!gguf).then_some(settings.cache_gib > 0.0),
+            janas_cache_gib: (!gguf).then_some(settings.cache_gib),
+            janas_extra_args: (!gguf).then(|| settings.extra_args.clone()),
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            repeat_penalty: None,
+            min_p: None,
+            max_tokens: None,
+            mmproj_path: gguf.then(|| settings.llama_mmproj_path.clone()),
+            draft_model_path: gguf.then(|| settings.llama_draft_path.clone()),
+            lora_adapters: gguf.then(|| settings.llama_loras.clone()),
+        }
+    }
+
+    /// Clamp every value so an edited settings.json can never build an invalid
+    /// launch argument.
+    pub fn normalize(&mut self) {
+        self.model_path = self.model_path.trim().to_string();
+        if let Some(value) = self.n_gpu_layers.as_deref() {
+            self.n_gpu_layers = Some(normalize_profile_gpu_layers(value));
+        }
+        if let Some(value) = self.flash_attn.as_deref() {
+            self.flash_attn = Some(normalize_flash_attn(value));
+        }
+        if let Some(value) = self.cache_type_k.as_deref() {
+            self.cache_type_k = Some(normalize_kv_cache(value));
+        }
+        if let Some(value) = self.cache_type_v.as_deref() {
+            self.cache_type_v = Some(normalize_kv_cache(value));
+        }
+        if let Some(value) = self.janas_attn.as_deref() {
+            self.janas_attn = Some(normalize_janas_attention(value));
+        }
+        if let Some(value) = self.janas_kv.as_deref() {
+            self.janas_kv = Some(normalize_janas_kv_cache(value));
+        }
+        if let Some(value) = self.janas_cache_gib {
+            self.janas_cache_gib = value.is_finite().then(|| value.max(0.0));
+        }
+        self.ctx_size = self.ctx_size.map(|value| value.clamp(512, 1_048_576));
+        self.janas_ctx = self.janas_ctx.map(|value| value.clamp(512, 1_048_576));
+        self.max_cpu_moe_threads = self.max_cpu_moe_threads.map(|value| value.min(256));
+        self.extra_llama_args = self
+            .extra_llama_args
+            .as_deref()
+            .map(|value| value.trim().to_string());
+        self.janas_extra_args = self
+            .janas_extra_args
+            .as_deref()
+            .map(|value| value.trim().to_string());
+        if let Some(value) = self.mmproj_path.as_deref() {
+            self.mmproj_path = Some(value.trim().to_string());
+        }
+        if let Some(value) = self.draft_model_path.as_deref() {
+            self.draft_model_path = Some(value.trim().to_string());
+        }
+        if let Some(loras) = self.lora_adapters.take() {
+            let kept = normalize_llama_loras(&loras);
+            self.lora_adapters = Some(kept);
+        }
+        if let Some(value) = self.temperature {
+            self.temperature = value.is_finite().then(|| value.clamp(0.0, 4.0));
+        }
+        if let Some(value) = self.top_p {
+            self.top_p = value.is_finite().then(|| value.clamp(0.0, 1.0));
+        }
+        if let Some(value) = self.min_p {
+            self.min_p = value.is_finite().then(|| value.clamp(0.0, 1.0));
+        }
+        if let Some(value) = self.repeat_penalty {
+            self.repeat_penalty = value.is_finite().then(|| value.clamp(0.0, 4.0));
+        }
+        self.top_k = self.top_k.map(|value| value.clamp(1, 100));
+        // 0 is the unlimited sentinel; only the upper bound is enforced.
+        self.max_tokens = self.max_tokens.map(|value| value.min(1_048_576));
+    }
+
+    /// A fresh baseline from one model's values. Sampling and companions belong
+    /// to the model or the chat panel, so they never enter the global baseline.
+    fn baseline_from(snapshot: &ModelProfile) -> ModelProfile {
+        let mut baseline = snapshot.clone();
+        baseline.model_path.clear();
+        baseline.updated_at = crate::util::now_ms();
+        baseline.clear_sampling();
+        baseline.mmproj_path = None;
+        baseline.draft_model_path = None;
+        baseline.lora_adapters = None;
+        baseline
+    }
+
+    /// Copy one engine's values from `other` into this profile. Companions and
+    /// sampling never move: they belong to one model or to the chat panel.
+    pub fn absorb_engine(&mut self, other: &ModelProfile) {
+        if other.is_gguf() {
+            self.n_gpu_layers = other.n_gpu_layers.clone();
+            self.ctx_size = other.ctx_size;
+            self.flash_attn = other.flash_attn.clone();
+            self.cache_type_k = other.cache_type_k.clone();
+            self.cache_type_v = other.cache_type_v.clone();
+            self.direct_cpu_moe = other.direct_cpu_moe;
+            self.max_cpu_moe_threads = other.max_cpu_moe_threads;
+            self.extra_llama_args = other.extra_llama_args.clone();
+        } else {
+            self.janas_ctx = other.janas_ctx;
+            self.janas_attn = other.janas_attn.clone();
+            self.janas_kv = other.janas_kv.clone();
+            self.janas_ssd_streaming = other.janas_ssd_streaming;
+            self.janas_cache_gib = other.janas_cache_gib;
+            self.janas_extra_args = other.janas_extra_args.clone();
+        }
+    }
+
+    /// Fill the fields this profile has no opinion on from `other`, for the
+    /// same engine. An untuned model, or a profile written before a field
+    /// existed, must get the global value, never the last model's value.
+    pub fn absorb_missing_engine(&mut self, other: &ModelProfile) {
+        if other.is_gguf() {
+            if self.n_gpu_layers.is_none() {
+                self.n_gpu_layers = other.n_gpu_layers.clone();
+            }
+            if self.ctx_size.is_none() {
+                self.ctx_size = other.ctx_size;
+            }
+            if self.flash_attn.is_none() {
+                self.flash_attn = other.flash_attn.clone();
+            }
+            if self.cache_type_k.is_none() {
+                self.cache_type_k = other.cache_type_k.clone();
+            }
+            if self.cache_type_v.is_none() {
+                self.cache_type_v = other.cache_type_v.clone();
+            }
+            if self.direct_cpu_moe.is_none() {
+                self.direct_cpu_moe = other.direct_cpu_moe;
+            }
+            if self.max_cpu_moe_threads.is_none() {
+                self.max_cpu_moe_threads = other.max_cpu_moe_threads;
+            }
+            if self.extra_llama_args.is_none() {
+                self.extra_llama_args = other.extra_llama_args.clone();
+            }
+        } else {
+            if self.janas_ctx.is_none() {
+                self.janas_ctx = other.janas_ctx;
+            }
+            if self.janas_attn.is_none() {
+                self.janas_attn = other.janas_attn.clone();
+            }
+            if self.janas_kv.is_none() {
+                self.janas_kv = other.janas_kv.clone();
+            }
+            if self.janas_ssd_streaming.is_none() {
+                self.janas_ssd_streaming = other.janas_ssd_streaming;
+            }
+            if self.janas_cache_gib.is_none() {
+                self.janas_cache_gib = other.janas_cache_gib;
+            }
+            if self.janas_extra_args.is_none() {
+                self.janas_extra_args = other.janas_extra_args.clone();
+            }
+        }
+    }
+
+    /// Drop the sampling values. The global baseline must not carry them: the
+    /// chat panel owns global sampling and never reads them from settings.json.
+    pub fn clear_sampling(&mut self) {
+        self.temperature = None;
+        self.top_p = None;
+        self.top_k = None;
+        self.repeat_penalty = None;
+        self.min_p = None;
+        self.max_tokens = None;
+    }
+
+    /// Drop companion files that no longer exist. A stale projector or draft in
+    /// a launch line is what makes llama-server exit at load, so the profile
+    /// forgets the path and the caller warns the user instead.
+    pub fn prune_missing_companions(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for (label, slot) in [
+            ("vision projector", &mut self.mmproj_path),
+            ("draft model", &mut self.draft_model_path),
+        ] {
+            if let Some(path) = slot.clone() {
+                if !path.trim().is_empty() && !expand_home(&path).is_file() {
+                    warnings.push(format!(
+                        "The {label} saved for this model is missing ({}). The profile no longer points at it.",
+                        path
+                    ));
+                    *slot = Some(String::new());
+                }
+            }
+        }
+        if let Some(loras) = self.lora_adapters.take() {
+            let total = loras.len();
+            let kept: Vec<crate::companions::LoraAttachment> = loras
+                .into_iter()
+                .filter(|lora| expand_home(&lora.path).is_file())
+                .collect();
+            if kept.len() != total {
+                warnings.push(
+                    "A LoRA adapter saved for this model is missing. The profile no longer points at it."
+                        .into(),
+                );
+            }
+            self.lora_adapters = Some(kept);
+        }
+        warnings
+    }
+
+    /// Apply this profile to the active settings. Only the fields that belong
+    /// to the model's own engine are read, which keeps a `.gguf` profile from
+    /// passing llama.cpp flags to janas-server (and the reverse).
+    pub fn apply_to(&mut self, settings: &mut AppSettings) -> Vec<String> {
+        let warnings = self.prune_missing_companions();
+        if self.is_gguf() {
+            if let Some(value) = self.n_gpu_layers.as_deref() {
+                settings.llama_gpu_layers = match value.trim().to_ascii_lowercase().as_str() {
+                    "" | "auto" | "-1" => AUTO_GPU_LAYERS,
+                    other => other
+                        .parse::<i32>()
+                        .map(|number| number.clamp(AUTO_GPU_LAYERS, 999))
+                        .unwrap_or(AUTO_GPU_LAYERS),
+                };
+            }
+            if let Some(value) = self.ctx_size {
+                settings.llama_ctx_size = value.clamp(512, 1_048_576);
+            }
+            if let Some(value) = self.flash_attn.as_deref() {
+                settings.llama_flash_attn = normalize_flash_attn(value);
+            }
+            if let Some(value) = self.cache_type_k.as_deref() {
+                settings.llama_kv_cache_k = normalize_kv_cache(value);
+            }
+            if let Some(value) = self.cache_type_v.as_deref() {
+                settings.llama_kv_cache_v = normalize_kv_cache(value);
+            }
+            if let Some(value) = self.direct_cpu_moe {
+                settings.llama_direct_cpu_moe = value;
+            }
+            if let Some(value) = self.max_cpu_moe_threads {
+                settings.llama_cpu_threads = value.min(256);
+            }
+            if let Some(value) = self.extra_llama_args.as_deref() {
+                settings.llama_extra_args = value.trim().to_string();
+            }
+            if let Some(value) = self.mmproj_path.as_deref() {
+                settings.llama_mmproj_path = value.trim().to_string();
+            }
+            // A plain draft and an MTP head share llama.cpp's one speculative
+            // slot. The profile does not model the MTP head, so a bound head
+            // always wins and is never cleared here.
+            if let Some(value) = self.draft_model_path.as_deref() {
+                if settings.llama_mtp_path.trim().is_empty() {
+                    settings.llama_draft_path = value.trim().to_string();
+                }
+            }
+            if let Some(loras) = self.lora_adapters.as_deref() {
+                settings.llama_loras = normalize_llama_loras(loras);
+            }
+        } else {
+            if let Some(value) = self.janas_ctx {
+                settings.ctx_size = value.clamp(512, 1_048_576);
+            }
+            if let Some(value) = self.janas_attn.as_deref() {
+                settings.janas_attention = normalize_janas_attention(value);
+            }
+            if let Some(value) = self.janas_kv.as_deref() {
+                settings.janas_kv_cache = normalize_janas_kv_cache(value);
+            }
+            if let Some(value) = self.janas_cache_gib {
+                if value.is_finite() && value >= 0.0 {
+                    settings.cache_gib = value;
+                }
+            }
+            if let Some(value) = self.janas_extra_args.as_deref() {
+                settings.extra_args = value.trim().to_string();
+            }
+            // `janas_ssd_streaming` stays informative: Janas reads experts from
+            // disk on every model. Only `janas_cache_gib` changes the budget.
+        }
+        warnings
+    }
+}
 
 /// Everything the studio needs to find and launch the Janas tools. Stored as
 /// JSON in the platform config directory and editable from the Settings view.
@@ -151,6 +599,20 @@ pub struct AppSettings {
     pub model_bundles: Vec<crate::companions::ModelBundle>,
     /// The bundle the user last activated.
     pub active_bundle_id: String,
+    /// Per-model settings, keyed by canonical model file path.
+    #[serde(default)]
+    pub model_profiles: HashMap<String, ModelProfile>,
+    /// The baseline a new model starts from and "Reset to Defaults" restores.
+    /// `None` means the app's built-in defaults.
+    #[serde(default)]
+    pub default_profile: Option<ModelProfile>,
+    /// Named variations for each model, keyed by canonical model path.
+    #[serde(default)]
+    pub model_presets: HashMap<String, Vec<ModelPreset>>,
+    /// The preset each model selected last. A missing entry uses the model's
+    /// base profile, or the global baseline when it has none.
+    #[serde(default)]
+    pub active_presets: HashMap<String, String>,
     /// Curated whisper.cpp model id used for voice input ("base.en", ...).
     pub whisper_model: String,
     /// whisper-cli `-l` value: "auto" or a language code such as "en".
@@ -241,6 +703,10 @@ impl Default for AppSettings {
             top_k: 40,
             model_bundles: Vec::new(),
             active_bundle_id: String::new(),
+            model_profiles: HashMap::new(),
+            default_profile: None,
+            model_presets: HashMap::new(),
+            active_presets: HashMap::new(),
             whisper_model: "base.en".into(),
             whisper_language: "auto".into(),
             voice_input_enabled: false,
@@ -336,6 +802,49 @@ impl AppSettings {
         {
             self.active_bundle_id.clear();
         }
+        self.model_profiles.retain(|_, profile| {
+            profile.normalize();
+            !profile.model_path.is_empty()
+        });
+        if let Some(profile) = &mut self.default_profile {
+            profile.normalize();
+            // Also strips sampling values saved by an older build.
+            profile.clear_sampling();
+        }
+        // Preset names are short labels. A blank or overlong name is dropped,
+        // and a duplicate keeps the values saved last.
+        let mut presets: HashMap<String, Vec<ModelPreset>> = HashMap::new();
+        for (key, list) in self.model_presets.drain() {
+            let mut kept: Vec<ModelPreset> = Vec::new();
+            for mut preset in list {
+                preset.name = preset.name.trim().to_string();
+                if preset.name.is_empty() || preset.name.chars().count() > 40 {
+                    continue;
+                }
+                preset.profile.normalize();
+                preset.profile.model_path = key.clone();
+                match kept
+                    .iter_mut()
+                    .find(|known| known.name.eq_ignore_ascii_case(&preset.name))
+                {
+                    Some(known) => *known = preset,
+                    None => kept.push(preset),
+                }
+            }
+            if kept.is_empty() {
+                continue;
+            }
+            kept.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            presets.insert(key, kept);
+        }
+        self.model_presets = presets;
+        let known = &self.model_presets;
+        self.active_presets.retain(|key, name| {
+            known
+                .get(key)
+                .map(|list| list.iter().any(|preset| &preset.name == name))
+                .unwrap_or(false)
+        });
         self.llama_extra_args = self.llama_extra_args.trim().to_string();
         self.llama_update_channel = normalize_llama_update_channel(&self.llama_update_channel);
         self.agent_sandbox_mode = crate::sandbox::SandboxMode::parse(&self.agent_sandbox_mode)
@@ -405,6 +914,438 @@ impl AppSettings {
                 .llama_gpu_layers
                 .min(layers.min(i32::MAX as u32) as i32);
         }
+    }
+
+    /// Find the saved profile for a model. A canonical path match wins. A model
+    /// that was moved or renamed falls back to its file name, but only when the
+    /// profile's own file is gone, so two models with the same file name in
+    /// different folders never share one profile.
+    pub fn find_model_profile(&self, model_path: &str) -> Option<ModelProfile> {
+        let key = profile_key(model_path)?;
+        if let Some(profile) = self.model_profiles.get(&key) {
+            return Some(profile.clone());
+        }
+        let target = expand_home(model_path.trim());
+        let file_name = target.file_name()?;
+        self.model_profiles
+            .values()
+            .find(|profile| {
+                let stored = expand_home(&profile.model_path);
+                stored.file_name() == Some(file_name) && !stored.is_file()
+            })
+            .cloned()
+    }
+
+    /// The values to apply for a model: its selected preset, else its base
+    /// profile. `None` means the model has no profile at all.
+    pub fn effective_model_profile(&self, model_path: &str) -> Option<ModelProfile> {
+        let key = profile_key(model_path)?;
+        if let Some(name) = self.active_presets.get(&key) {
+            if let Some(preset) = self
+                .model_presets
+                .get(&key)
+                .and_then(|list| list.iter().find(|preset| &preset.name == name))
+            {
+                return Some(preset.profile.clone());
+            }
+        }
+        self.find_model_profile(model_path)
+    }
+
+    /// The saved preset names for one model, sorted, and the selected name.
+    pub fn model_preset_list(&self, model_path: &str) -> (Vec<String>, Option<String>) {
+        let Some(key) = profile_key(model_path) else {
+            return (Vec::new(), None);
+        };
+        let names: Vec<String> = self
+            .model_presets
+            .get(&key)
+            .map(|list| list.iter().map(|preset| preset.name.clone()).collect())
+            .unwrap_or_default();
+        let active = self
+            .active_presets
+            .get(&key)
+            .filter(|name| names.contains(name))
+            .cloned();
+        (names, active)
+    }
+
+    /// The preset this model selected last, when it still exists.
+    pub fn active_preset(&self, model_path: &str) -> Option<String> {
+        self.model_preset_list(model_path).1
+    }
+
+    /// Validate a profile's model path and store it in canonical form.
+    fn canonical_profile(&self, profile: ModelProfile) -> AppResult<(String, ModelProfile)> {
+        let mut profile = profile;
+        profile.normalize();
+        if profile.model_path.trim().is_empty() {
+            return Err(AppError::message("Choose a model before saving its profile."));
+        }
+        let path = expand_home(&profile.model_path);
+        if !path.is_file() {
+            return Err(AppError::message(format!(
+                "That model no longer exists: {}",
+                path.display()
+            )));
+        }
+        let key = path.canonicalize().unwrap_or(path).to_string_lossy().to_string();
+        profile.model_path = key.clone();
+        Ok((key, profile))
+    }
+
+    /// Store one profile under its canonical model path. An entry for the same
+    /// file under another spelling is replaced, so one model has one profile.
+    pub fn upsert_model_profile(&mut self, profile: ModelProfile) -> AppResult<ModelProfile> {
+        let (key, profile) = self.canonical_profile(profile)?;
+        // Keep the entry being replaced and drop any other spelling of the
+        // same file, so one model never holds two profiles.
+        self.model_profiles.retain(|existing_key, existing| {
+            existing_key == &key || !path_matches(&existing.model_path, Path::new(&key))
+        });
+        self.model_profiles.insert(key, profile.clone());
+        Ok(profile)
+    }
+
+    /// Store edited values where they belong: the selected preset when this
+    /// model has one, otherwise its base profile.
+    pub fn save_profile_value(&mut self, profile: ModelProfile) -> AppResult<ModelProfile> {
+        let preset = profile_key(&profile.model_path)
+            .and_then(|key| self.active_presets.get(&key).cloned());
+        if let Some(name) = preset {
+            let (key, canonical) = self.canonical_profile(profile)?;
+            let mut landed = false;
+            if let Some(list) = self.model_presets.get_mut(&key) {
+                if let Some(existing) = list.iter_mut().find(|preset| preset.name == name) {
+                    existing.profile = canonical.clone();
+                    landed = true;
+                }
+            }
+            if landed {
+                return Ok(canonical);
+            }
+            // The preset vanished between the lookup and the write: keep the
+            // edit in the base profile instead of dropping it.
+            return self.upsert_model_profile(canonical);
+        }
+        self.upsert_model_profile(profile)
+    }
+
+    /// Save the edited values under a preset name and select it. The base
+    /// profile keeps its earlier values, so "Default" still restores them.
+    pub fn save_named_preset(
+        &mut self,
+        model_path: &str,
+        name: &str,
+        profile: ModelProfile,
+    ) -> AppResult<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AppError::message("Name the profile first."));
+        }
+        if name.chars().count() > 40 {
+            return Err(AppError::message(
+                "Use 40 characters or fewer for the profile name.",
+            ));
+        }
+        let requested = profile_key(model_path)
+            .ok_or_else(|| AppError::message("Choose a model before saving a profile."))?;
+        let (key, profile) = self.canonical_profile(profile)?;
+        if !path_matches(&requested, Path::new(&key)) {
+            return Err(AppError::message("That profile belongs to another model."));
+        }
+        let list = self.model_presets.entry(key.clone()).or_default();
+        match list
+            .iter_mut()
+            .find(|preset| preset.name.eq_ignore_ascii_case(name))
+        {
+            Some(existing) => {
+                existing.name = name.to_string();
+                existing.profile = profile;
+            }
+            None => list.push(ModelPreset {
+                name: name.to_string(),
+                profile,
+            }),
+        }
+        list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        self.active_presets.insert(key, name.to_string());
+        Ok(())
+    }
+
+    /// Save a named preset, remembering the pre-edit values as the global
+    /// baseline when this is the model's first profile of any kind.
+    pub fn save_first_preset(
+        &mut self,
+        model_path: &str,
+        name: &str,
+        profile: ModelProfile,
+    ) -> AppResult<()> {
+        if self.effective_model_profile(model_path).is_none() {
+            self.capture_global_baseline(model_path);
+        }
+        self.save_named_preset(model_path, name, profile)
+    }
+
+    /// Select a named preset (`None` = the base profile) and put its values on
+    /// the active settings.
+    pub fn select_model_preset(
+        &mut self,
+        model_path: &str,
+        name: Option<&str>,
+    ) -> AppResult<()> {
+        let key = profile_key(model_path)
+            .ok_or_else(|| AppError::message("Choose a model before selecting a profile."))?;
+        match name.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) => {
+                let exists = self
+                    .model_presets
+                    .get(&key)
+                    .map(|list| list.iter().any(|preset| preset.name == name))
+                    .unwrap_or(false);
+                if !exists {
+                    return Err(AppError::message("That profile no longer exists."));
+                }
+                self.active_presets.insert(key, name.to_string());
+            }
+            None => {
+                self.active_presets.remove(&key);
+            }
+        }
+        self.apply_profile_or_baseline(model_path);
+        Ok(())
+    }
+
+    /// Delete one preset. The model falls back to its base profile or the
+    /// global baseline.
+    pub fn delete_named_preset(&mut self, model_path: &str, name: &str) -> AppResult<()> {
+        let key = profile_key(model_path)
+            .ok_or_else(|| AppError::message("Choose a model before deleting a profile."))?;
+        let empty = match self.model_presets.get_mut(&key) {
+            Some(list) => {
+                list.retain(|preset| preset.name != name);
+                list.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.model_presets.remove(&key);
+        }
+        if self.active_presets.get(&key).map(String::as_str) == Some(name) {
+            self.active_presets.remove(&key);
+        }
+        self.apply_profile_or_baseline(model_path);
+        Ok(())
+    }
+
+    /// Delete one model's profiles: the base entry and every named preset.
+    /// Returns true when something was removed.
+    pub fn remove_model_profile(&mut self, model_path: &str) -> bool {
+        let mut removed = false;
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(found) = self.find_model_profile(model_path) {
+            let found_key = profile_key(&found.model_path)
+                .unwrap_or_else(|| found.model_path.clone());
+            let before = self.model_profiles.len();
+            self.model_profiles
+                .retain(|key, profile| key != &found_key && profile.model_path != found.model_path);
+            removed = self.model_profiles.len() != before;
+            keys.push(found_key);
+        }
+        if let Some(key) = profile_key(model_path) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        for key in &keys {
+            removed |= self.model_presets.remove(key).is_some();
+            if self.active_presets.remove(key).is_some() {
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    /// Apply a model's profile to the active values, when one exists. Returns
+    /// the non-blocking warnings the caller should show the user.
+    pub fn apply_model_profile(&mut self, model_path: &str) -> Vec<String> {
+        let Some(mut profile) = self.effective_model_profile(model_path) else {
+            return Vec::new();
+        };
+        // A field the profile has no opinion on uses the global baseline (or
+        // the built-in default), never the value the previous model left. The
+        // filled copy is applied but not saved, so the profile keeps its
+        // missing fields and still follows a later baseline change.
+        let inherited = self.baseline_profile(model_path);
+        let mut applied = profile.clone();
+        applied.absorb_missing_engine(&inherited);
+        let warnings = applied.apply_to(self);
+        // Persist the companion pruning, not the inherited values.
+        profile.mmproj_path = applied.mmproj_path;
+        profile.draft_model_path = applied.draft_model_path;
+        profile.lora_adapters = applied.lora_adapters;
+        // Write the pruned profile back where it came from so a missing
+        // companion is not retried on every launch.
+        let key = profile_key(&profile.model_path).unwrap_or_else(|| profile.model_path.clone());
+        if key.trim().is_empty() {
+            return warnings;
+        }
+        profile.model_path = key.clone();
+        if let Some(name) = self.active_preset(model_path) {
+            if let Some(existing) = self
+                .model_presets
+                .get_mut(&key)
+                .and_then(|list| list.iter_mut().find(|preset| preset.name == name))
+            {
+                existing.profile = profile;
+                return warnings;
+            }
+        }
+        self.model_profiles.insert(key, profile);
+        warnings
+    }
+
+    /// Remember the active engine values as the global baseline before a
+    /// model's first profile takes them over. The values are what every
+    /// untuned model of that engine used until now, so they must survive the
+    /// profile edit.
+    pub fn capture_global_baseline(&mut self, model_path: &str) {
+        let target = ModelProfile::from_settings(self, model_path);
+        self.capture_global_baseline_from(&target);
+    }
+
+    /// Same as [`capture_global_baseline`], with a snapshot taken earlier. A
+    /// caller that already changed the active values (Auto-Tune) passes the
+    /// snapshot from before the change.
+    pub fn capture_global_baseline_from(&mut self, snapshot: &ModelProfile) {
+        self.store_baseline_engine(snapshot);
+        // The other engine's values are global too, but only when its active
+        // model has no profile. A profiled model's values belong to it and must
+        // never leak across engines.
+        let (other_active, other_path) = if snapshot.is_gguf() {
+            (self.model_path.trim(), "/__global_baseline__.jns")
+        } else {
+            (self.llama_model_path.trim(), "/__global_baseline__.gguf")
+        };
+        if !other_active.is_empty() && self.find_model_profile(other_active).is_some() {
+            return;
+        }
+        let other = ModelProfile::from_settings(self, other_path);
+        self.fill_baseline_engine(&other);
+    }
+
+    /// Give a baseline written by an older build its missing engine half. The
+    /// active model of that engine has no profile, so its values are the global
+    /// values the user had before profiles existed.
+    pub fn fill_missing_baseline_engines(&mut self) {
+        let mut halves = Vec::new();
+        for path in [self.llama_model_path.clone(), self.model_path.clone()] {
+            let path = path.trim().to_string();
+            if path.is_empty() || self.find_model_profile(&path).is_some() {
+                continue;
+            }
+            halves.push(ModelProfile::from_settings(self, &path));
+        }
+        for half in halves {
+            self.fill_baseline_engine(&half);
+        }
+    }
+
+    /// Write one engine half into the baseline, replacing it.
+    fn store_baseline_engine(&mut self, snapshot: &ModelProfile) {
+        match self.default_profile.as_mut() {
+            Some(baseline) => baseline.absorb_engine(snapshot),
+            None => self.default_profile = Some(ModelProfile::baseline_from(snapshot)),
+        }
+    }
+
+    /// Fill the fields the baseline has no opinion on: a missing engine half,
+    /// or a field added after the baseline was written.
+    fn fill_baseline_engine(&mut self, snapshot: &ModelProfile) {
+        match self.default_profile.as_mut() {
+            Some(baseline) => baseline.absorb_missing_engine(snapshot),
+            None => self.default_profile = Some(ModelProfile::baseline_from(snapshot)),
+        }
+    }
+
+    /// The global baseline for a model's engine, with the built-in defaults for
+    /// any value the baseline never saved.
+    fn baseline_profile(&self, model_path: &str) -> ModelProfile {
+        let mut baseline = self.default_profile.clone().unwrap_or_default();
+        baseline.absorb_missing_engine(&ModelProfile::from_settings(
+            &AppSettings::default(),
+            model_path,
+        ));
+        baseline.model_path = model_path.trim().to_string();
+        baseline
+    }
+
+    /// Apply the model's own profile, or the global baseline when it has none.
+    /// The baseline is what "Save as Global Default" promotes, so a model that
+    /// has never been tuned starts from the tuned baseline.
+    pub fn apply_profile_or_baseline(&mut self, model_path: &str) -> Vec<String> {
+        if self.effective_model_profile(model_path).is_some() {
+            return self.apply_model_profile(model_path);
+        }
+        // An untuned model gets the global values of its own engine. When the
+        // baseline has no half for that engine, the built-in defaults are the
+        // only known global values, so they apply instead of leaving the last
+        // model's values in place.
+        let mut baseline = self.baseline_profile(model_path);
+        baseline.apply_to(self)
+    }
+
+    /// Copy the active companion paths into an existing profile. Pairing from
+    /// the Library drawer or rescaling a live LoRA must reach the saved
+    /// profile, or the next selection would put the old pairing back.
+    pub fn sync_profile_companions(&mut self, model_path: &str) {
+        let Some(mut profile) = self.find_model_profile(model_path) else {
+            return;
+        };
+        profile.updated_at = crate::util::now_ms();
+        profile.mmproj_path = Some(self.llama_mmproj_path.clone());
+        profile.draft_model_path = Some(self.llama_draft_path.clone());
+        profile.lora_adapters = Some(self.llama_loras.clone());
+        let key = profile_key(&profile.model_path).unwrap_or_else(|| profile.model_path.clone());
+        if key.trim().is_empty() {
+            return;
+        }
+        profile.model_path = key.clone();
+        self.model_profiles.insert(key, profile);
+    }
+
+    /// Promote one model's settings to the baseline that new models and
+    /// "Reset to Defaults" use.
+    pub fn promote_global_profile(&mut self, model_path: &str) -> AppResult<ModelProfile> {
+        let mut profile = match self.effective_model_profile(model_path) {
+            Some(profile) => profile,
+            None => {
+                let path = expand_home(model_path.trim());
+                if !path.is_file() {
+                    return Err(AppError::message(format!(
+                        "That model does not exist: {}",
+                        path.display()
+                    )));
+                }
+                ModelProfile::from_settings(self, &path.to_string_lossy())
+            }
+        };
+        // The baseline holds what the model actually ran with, including the
+        // values inherited from the previous baseline or the built-in default.
+        let inherited = self.baseline_profile(model_path);
+        profile.absorb_missing_engine(&inherited);
+        profile.model_path.clear();
+        profile.updated_at = crate::util::now_ms();
+        // Companions belong to one model, never to the baseline: a promoted
+        // projector would be applied to a model from another family.
+        profile.mmproj_path = None;
+        profile.draft_model_path = None;
+        profile.lora_adapters = None;
+        // Sampling belongs to the chat panel's own global store. A copy here
+        // would never be applied, so it must not be written.
+        profile.clear_sampling();
+        self.default_profile = Some(profile.clone());
+        Ok(profile)
     }
 }
 
@@ -631,6 +1572,41 @@ impl AppSettings {
                 remap_path(&mut lora.path, legacy_data_dir, data_dir);
             }
         }
+        // Profile keys are canonical paths, so the key and the paths inside the
+        // profile both move with the models folder.
+        let profiles = std::mem::take(&mut self.model_profiles);
+        let mut remapped = HashMap::with_capacity(profiles.len());
+        for (mut key, mut profile) in profiles {
+            remap_path(&mut key, legacy_data_dir, data_dir);
+            remap_path(&mut profile.model_path, legacy_data_dir, data_dir);
+            if let Some(value) = &mut profile.mmproj_path {
+                remap_path(value, legacy_data_dir, data_dir);
+            }
+            if let Some(value) = &mut profile.draft_model_path {
+                remap_path(value, legacy_data_dir, data_dir);
+            }
+            if let Some(loras) = &mut profile.lora_adapters {
+                for lora in loras {
+                    remap_path(&mut lora.path, legacy_data_dir, data_dir);
+                }
+            }
+            remapped.insert(key, profile);
+        }
+        self.model_profiles = remapped;
+        if let Some(profile) = &mut self.default_profile {
+            remap_path(&mut profile.model_path, legacy_data_dir, data_dir);
+            if let Some(value) = &mut profile.mmproj_path {
+                remap_path(value, legacy_data_dir, data_dir);
+            }
+            if let Some(value) = &mut profile.draft_model_path {
+                remap_path(value, legacy_data_dir, data_dir);
+            }
+            if let Some(loras) = &mut profile.lora_adapters {
+                for lora in loras {
+                    remap_path(&mut lora.path, legacy_data_dir, data_dir);
+                }
+            }
+        }
     }
 }
 
@@ -689,6 +1665,8 @@ impl SettingsStore {
                 settings.model_path = first.path;
             }
         }
+        // A baseline from an older build may cover one engine only.
+        settings.fill_missing_baseline_engines();
 
         let store = Self {
             path,
@@ -995,6 +1973,333 @@ pub fn scan_models(dir: &str, extra_file: Option<&str>, max_depth: usize) -> Vec
     found
 }
 
+// ---------------------------------------------------------------------------
+// Activation and cleanup helpers
+// ---------------------------------------------------------------------------
+
+/// Activate a local model and apply its profile. This is the one selection
+/// path every caller shares: Library `Use`, the composer picker, Auto-Tune
+/// follow-ups and the Local API Gateway's auto-switch.
+pub fn activate_model(settings: &mut AppSettings, path: &str) -> AppResult<Vec<String>> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::message("Choose a model to load."));
+    }
+    let resolved = expand_home(trimmed);
+    if !resolved.is_file() {
+        return Err(AppError::message(format!(
+            "That model does not exist: {}",
+            resolved.display()
+        )));
+    }
+    let text = resolved.to_string_lossy().to_string();
+    if model_is_gguf(&text) {
+        // llama.cpp owns the bundle rule and the profile companion override.
+        return crate::companions::select_llama_model(settings, &text);
+    }
+    settings.model_path = text.clone();
+    Ok(settings.apply_profile_or_baseline(&text))
+}
+
+/// Write the values Auto-Tune just computed into the model's profile, creating
+/// the profile when the model has none yet.
+pub fn record_tuned_profile(settings: &mut AppSettings, model_path: &str) {
+    let snapshot = ModelProfile::from_settings(settings, model_path);
+    let mut profile = settings
+        .effective_model_profile(model_path)
+        .unwrap_or_else(|| snapshot.clone());
+    profile.model_path = snapshot.model_path.clone();
+    profile.updated_at = snapshot.updated_at;
+    profile.preferred_engine = snapshot.preferred_engine;
+    // Engine values are what Auto-Tune changed. A sampling override or
+    // companion the profile already carries stays as it is.
+    if snapshot.is_gguf() {
+        profile.n_gpu_layers = snapshot.n_gpu_layers;
+        profile.ctx_size = snapshot.ctx_size;
+        profile.flash_attn = snapshot.flash_attn;
+        profile.cache_type_k = snapshot.cache_type_k;
+        profile.cache_type_v = snapshot.cache_type_v;
+        profile.direct_cpu_moe = snapshot.direct_cpu_moe;
+        profile.max_cpu_moe_threads = snapshot.max_cpu_moe_threads;
+        profile.extra_llama_args = snapshot.extra_llama_args;
+        if profile.mmproj_path.is_none() {
+            profile.mmproj_path = snapshot.mmproj_path;
+        }
+        if profile.draft_model_path.is_none() {
+            profile.draft_model_path = snapshot.draft_model_path;
+        }
+        if profile.lora_adapters.is_none() {
+            profile.lora_adapters = snapshot.lora_adapters;
+        }
+    } else {
+        profile.janas_ctx = snapshot.janas_ctx;
+        profile.janas_attn = snapshot.janas_attn;
+        profile.janas_kv = snapshot.janas_kv;
+        profile.janas_extra_args = snapshot.janas_extra_args;
+        profile.janas_ssd_streaming = snapshot.janas_ssd_streaming;
+        profile.janas_cache_gib = snapshot.janas_cache_gib;
+    }
+    // Keep a selected preset selected: the tuned values belong to it.
+    let _ = settings.save_profile_value(profile);
+}
+
+/// Remove every profile reference to a file that is about to be deleted. The
+/// profile of the deleted model disappears; other profiles lose a companion
+/// that pointed at it. Returns true when anything changed.
+pub fn forget_model_profile_paths(settings: &mut AppSettings, target: &Path) -> bool {
+    let before = settings.model_profiles.len();
+    settings
+        .model_profiles
+        .retain(|_, profile| !path_matches(&profile.model_path, target));
+    let mut changed = settings.model_profiles.len() != before;
+    // Presets belong to the deleted model too.
+    for key in settings.model_presets.keys().cloned().collect::<Vec<_>>() {
+        if path_matches(&key, target) {
+            settings.model_presets.remove(&key);
+            settings.active_presets.remove(&key);
+            changed = true;
+        }
+    }
+    for key in settings.model_presets.keys().cloned().collect::<Vec<_>>() {
+        let empty = {
+            let list = settings.model_presets.get_mut(&key).expect("known key");
+            let before = list.len();
+            list.retain(|preset| !path_matches(&preset.profile.model_path, target));
+            if list.len() != before {
+                changed = true;
+            }
+            list.is_empty()
+        };
+        if empty {
+            settings.model_presets.remove(&key);
+            settings.active_presets.remove(&key);
+        }
+    }
+
+    let mut prune = |profile: &mut ModelProfile| {
+        for slot in [&mut profile.mmproj_path, &mut profile.draft_model_path] {
+            if let Some(value) = slot.clone() {
+                if path_matches(&value, target) {
+                    *slot = Some(String::new());
+                    changed = true;
+                }
+            }
+        }
+        if let Some(loras) = &mut profile.lora_adapters {
+            let count = loras.len();
+            loras.retain(|lora| !path_matches(&lora.path, target));
+            changed |= loras.len() != count;
+        }
+    };
+    for profile in settings.model_profiles.values_mut() {
+        prune(profile);
+    }
+    if let Some(profile) = &mut settings.default_profile {
+        prune(profile);
+    }
+    changed
+}
+
+/// Send profile warnings to the UI. `chat://notice` matches the chat's notice
+/// event; `model://profile-notice` reaches the app shell, which is mounted even
+/// when the Library started the selection.
+pub fn emit_profile_notices(app: &tauri::AppHandle, warnings: &[String]) {
+    use tauri::Emitter;
+    for warning in warnings.iter().filter(|warning| !warning.trim().is_empty()) {
+        let _ = app.emit(
+            "chat://notice",
+            serde_json::json!({
+                "request_id": "",
+                "message": warning,
+                "level": "warning",
+            }),
+        );
+        let _ = app.emit(
+            "model://profile-notice",
+            serde_json::json!({ "message": warning, "level": "warning" }),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+/// The preset names for one model and the selected one, for the profile bar.
+#[derive(Serialize)]
+pub struct ModelPresetState {
+    pub names: Vec<String>,
+    pub active: Option<String>,
+}
+
+/// A preset command's answer: the saved settings, the values now in effect,
+/// and the fresh preset list, so the panel updates in one round trip.
+#[derive(Serialize)]
+pub struct ModelPresetResult {
+    pub settings: AppSettings,
+    pub profile: Option<ModelProfile>,
+    pub names: Vec<String>,
+    pub active: Option<String>,
+}
+
+fn preset_result(settings: AppSettings, model_path: &str) -> ModelPresetResult {
+    let (names, active) = settings.model_preset_list(model_path);
+    let profile = settings.effective_model_profile(model_path);
+    ModelPresetResult {
+        settings,
+        profile,
+        names,
+        active,
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn get_model_profile(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    model_path: String,
+) -> Option<ModelProfile> {
+    store.get().effective_model_profile(&model_path)
+}
+
+#[tauri::command]
+pub fn save_model_profile(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    profile: ModelProfile,
+) -> AppResult<()> {
+    let mut settings = store.get();
+    // The first profile for a model takes over values that were global until
+    // now. Remember the values from before the edit, so an untuned model can
+    // still get them back. The panel saves the profile before it writes the
+    // edited settings for this reason.
+    if settings.effective_model_profile(&profile.model_path).is_none() {
+        settings.capture_global_baseline(&profile.model_path);
+    }
+    settings.save_profile_value(profile)?;
+    store.save(settings).map(|_| ())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn list_model_presets(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    model_path: String,
+) -> ModelPresetState {
+    let (names, active) = store.get().model_preset_list(&model_path);
+    ModelPresetState { names, active }
+}
+
+/// Save the current values as a named preset and select it.
+#[tauri::command(rename_all = "snake_case")]
+pub fn save_model_preset(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    model_path: String,
+    name: String,
+    profile: ModelProfile,
+) -> AppResult<ModelPresetResult> {
+    let mut settings = store.get();
+    settings.save_first_preset(&model_path, &name, profile)?;
+    // Put the preset's values on the active settings right away.
+    settings.apply_profile_or_baseline(&model_path);
+    let saved = store.save(settings)?;
+    Ok(preset_result(saved, &model_path))
+}
+
+/// Switch to one preset without editing it.
+#[tauri::command(rename_all = "snake_case")]
+pub fn activate_model_preset(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    model_path: String,
+    name: Option<String>,
+) -> AppResult<ModelPresetResult> {
+    let mut settings = store.get();
+    settings.select_model_preset(&model_path, name.as_deref())?;
+    let saved = store.save(settings)?;
+    Ok(preset_result(saved, &model_path))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn delete_model_preset(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    model_path: String,
+    name: String,
+) -> AppResult<ModelPresetResult> {
+    let mut settings = store.get();
+    settings.delete_named_preset(&model_path, &name)?;
+    let saved = store.save(settings)?;
+    Ok(preset_result(saved, &model_path))
+}
+
+/// Delete a model's profile and put the global baseline back on the active
+/// settings. A model that has no profile is reset too, so the button always
+/// has an effect; with no saved baseline the built-in engine defaults apply.
+/// Returns true when a profile entry was removed.
+pub fn reset_profile(settings: &mut AppSettings, model_path: &str) -> bool {
+    let removed = settings.remove_model_profile(model_path);
+    let target = model_path.trim().to_string();
+    if target.is_empty() {
+        return removed;
+    }
+    // A missing engine half, or a field added after the baseline was written,
+    // gets the built-in value, so Reset always has something to restore. The
+    // baseline belongs to the model's engine, exactly like a profile.
+    let mut baseline = settings.baseline_profile(&target);
+    let _ = baseline.apply_to(settings);
+    removed
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn reset_model_profile(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    model_path: String,
+) -> AppResult<AppSettings> {
+    let mut settings = store.get();
+    reset_profile(&mut settings, &model_path);
+    store.save(settings)
+}
+
+#[tauri::command]
+pub fn list_model_profiles(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+) -> HashMap<String, ModelProfile> {
+    let settings = store.get();
+    let mut all = settings.model_profiles.clone();
+    // A model whose only profile is a named preset must still show its badge.
+    for (key, list) in &settings.model_presets {
+        if !all.contains_key(key) {
+            if let Some(preset) = list.first() {
+                all.insert(key.clone(), preset.profile.clone());
+            }
+        }
+    }
+    all
+}
+
+/// Activate a `.gguf` or `.jns` model for the UI. The Library's Use action
+/// calls this, so a profile is applied for both engines and never only for
+/// llama.cpp.
+#[tauri::command]
+pub fn activate_local_model(
+    app: tauri::AppHandle,
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    path: String,
+) -> AppResult<AppSettings> {
+    let mut settings = store.get();
+    let warnings = activate_model(&mut settings, &path)?;
+    let saved = store.save(settings)?;
+    emit_profile_notices(&app, &warnings);
+    Ok(saved)
+}
+
+/// Promote the active model's settings to the baseline for new models.
+#[tauri::command(rename_all = "snake_case")]
+pub fn save_global_default_profile(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    model_path: String,
+) -> AppResult<AppSettings> {
+    let mut settings = store.get();
+    settings.promote_global_profile(&model_path)?;
+    store.save(settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,6 +2336,831 @@ mod tests {
         current.llama_gpu_layers = 0;
         current.migrate();
         assert_eq!(current.llama_gpu_layers, 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn profile_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "janas-profile-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create profile test root");
+        root
+    }
+
+    #[test]
+    fn a_profile_round_trips_through_json_and_fills_missing_fields() {
+        let profile = ModelProfile {
+            model_path: "/models/qwen.gguf".into(),
+            updated_at: 42,
+            preferred_engine: Some(EngineKind::Llama),
+            n_gpu_layers: Some("auto".into()),
+            ctx_size: Some(8_192),
+            temperature: Some(0.4),
+            ..ModelProfile::default()
+        };
+        let json = serde_json::to_string(&profile).expect("encode profile");
+        let decoded: ModelProfile = serde_json::from_str(&json).expect("decode profile");
+        assert_eq!(decoded, profile);
+
+        // A profile written before newer fields existed still loads.
+        let partial: ModelProfile =
+            serde_json::from_str("{\"model_path\":\"/models/old.gguf\"}").expect("decode old profile");
+        assert_eq!(partial.model_path, "/models/old.gguf");
+        assert_eq!(partial.ctx_size, None);
+        assert_eq!(partial.lora_adapters, None);
+    }
+
+    #[test]
+    fn an_unlimited_max_reply_survives_normalisation() {
+        let mut unlimited = ModelProfile {
+            model_path: "/models/x.gguf".into(),
+            max_tokens: Some(0),
+            ..ModelProfile::default()
+        };
+        unlimited.normalize();
+        assert_eq!(unlimited.max_tokens, Some(0), "0 means Unlimited");
+
+        // No opinion stays absent, so the global max reply keeps applying.
+        let mut unset = ModelProfile::default();
+        unset.normalize();
+        assert_eq!(unset.max_tokens, None);
+
+        let mut bounded = ModelProfile {
+            max_tokens: Some(9_999_999),
+            ..ModelProfile::default()
+        };
+        bounded.normalize();
+        assert_eq!(bounded.max_tokens, Some(1_048_576));
+    }
+
+    #[test]
+    fn a_profile_applies_only_its_own_engine_values() {
+        let root = profile_root("engine");
+        let gguf = root.join("a.gguf");
+        let jns = root.join("b.jns");
+        fs::write(&gguf, b"gguf").expect("write gguf");
+        fs::write(&jns, b"jns").expect("write jns");
+        let gguf_text = gguf.to_string_lossy().to_string();
+        let jns_text = jns.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        for path in [&gguf_text, &jns_text] {
+            settings.model_profiles.insert(
+                profile_key(path).expect("profile key"),
+                ModelProfile {
+                    model_path: path.clone(),
+                    updated_at: 1,
+                    ctx_size: Some(4_096),
+                    janas_ctx: Some(2_048),
+                    flash_attn: Some("on".into()),
+                    janas_attn: Some("exact".into()),
+                    ..ModelProfile::default()
+                },
+            );
+        }
+        settings.llama_ctx_size = 16_384;
+        settings.ctx_size = 16_384;
+        settings.llama_flash_attn = "auto".into();
+        settings.janas_attention = "auto".into();
+
+        assert!(settings.apply_model_profile(&gguf_text).is_empty());
+        assert_eq!(settings.llama_ctx_size, 4_096);
+        assert_eq!(settings.llama_flash_attn, "on");
+        assert_eq!(settings.ctx_size, 16_384, "a GGUF profile must not move Janas");
+        assert_eq!(settings.janas_attention, "auto");
+
+        assert!(settings.apply_model_profile(&jns_text).is_empty());
+        assert_eq!(settings.ctx_size, 2_048);
+        assert_eq!(settings.janas_attention, "exact");
+        assert_eq!(
+            settings.llama_ctx_size, 4_096,
+            "a .jns profile must not touch llama.cpp"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_companion_is_pruned_with_a_warning() {
+        let root = profile_root("missing");
+        let main = root.join("main.gguf");
+        let missing = root.join("gone-mmproj.gguf");
+        fs::write(&main, b"gguf").expect("write main");
+        let main_text = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.llama_mmproj_path = "stale".into();
+        settings.model_profiles.insert(
+            profile_key(&main_text).expect("profile key"),
+            ModelProfile {
+                model_path: main_text.clone(),
+                mmproj_path: Some(missing.to_string_lossy().to_string()),
+                ..ModelProfile::default()
+            },
+        );
+
+        let warnings = settings.apply_model_profile(&main_text);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("vision projector"), "{}", warnings[0]);
+        assert!(settings.llama_mmproj_path.is_empty());
+        let stored = settings
+            .find_model_profile(&main_text)
+            .expect("profile stays");
+        assert_eq!(stored.mmproj_path, Some(String::new()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleting_a_model_removes_its_profile_and_its_companion_references() {
+        let root = profile_root("delete");
+        let main = root.join("main.gguf");
+        let projector = root.join("mmproj.gguf");
+        fs::write(&main, b"main").expect("write main");
+        fs::write(&projector, b"mmproj").expect("write projector");
+        let main_text = main.to_string_lossy().to_string();
+        let projector_text = projector.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.model_profiles.insert(
+            profile_key(&main_text).expect("main key"),
+            ModelProfile {
+                model_path: main_text.clone(),
+                mmproj_path: Some(projector_text.clone()),
+                ..ModelProfile::default()
+            },
+        );
+        settings.model_profiles.insert(
+            profile_key(&projector_text).expect("projector key"),
+            ModelProfile {
+                model_path: projector_text.clone(),
+                ..ModelProfile::default()
+            },
+        );
+
+        let target = projector.canonicalize().expect("canonical projector");
+        assert!(forget_model_profile_paths(&mut settings, &target));
+        assert!(!settings.model_profiles.values().any(|profile| profile.model_path == projector_text));
+        let main_profile = settings
+            .find_model_profile(&main_text)
+            .expect("the main profile stays");
+        assert_eq!(main_profile.mmproj_path, Some(String::new()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_moved_model_still_finds_its_profile_by_file_name() {
+        let root = profile_root("moved");
+        let original = root.join("sub").join("model.gguf");
+        fs::create_dir_all(original.parent().expect("parent")).expect("create sub");
+        fs::write(&original, b"gguf").expect("write original");
+        let original_text = original.to_string_lossy().to_string();
+        let mut settings = AppSettings::default();
+        settings.model_profiles.insert(
+            profile_key(&original_text).expect("key"),
+            ModelProfile {
+                model_path: original_text,
+                ctx_size: Some(4_096),
+                ..ModelProfile::default()
+            },
+        );
+
+        let moved = root.join("model.gguf");
+        fs::rename(&original, &moved).expect("move model");
+        let found = settings
+            .find_model_profile(&moved.to_string_lossy())
+            .expect("fallback by file name");
+        assert_eq!(found.ctx_size, Some(4_096));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resetting_a_profile_restores_the_global_baseline() {
+        let root = profile_root("reset");
+        let main = root.join("main.gguf");
+        fs::write(&main, b"gguf").expect("write main");
+        let main_text = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.llama_ctx_size = 2_048;
+        settings.default_profile = Some(ModelProfile {
+            ctx_size: Some(8_192),
+            flash_attn: Some("on".into()),
+            ..ModelProfile::default()
+        });
+        settings.model_profiles.insert(
+            profile_key(&main_text).expect("key"),
+            ModelProfile {
+                model_path: main_text.clone(),
+                ctx_size: Some(1_024),
+                ..ModelProfile::default()
+            },
+        );
+
+        assert!(reset_profile(&mut settings, &main_text));
+        assert!(settings.find_model_profile(&main_text).is_none());
+        assert_eq!(settings.llama_ctx_size, 8_192);
+        assert_eq!(settings.llama_flash_attn, "on");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_first_profile_keeps_the_previous_global_values_for_untuned_models() {
+        let root = profile_root("capture");
+        let tuned = root.join("tuned.gguf");
+        let other = root.join("other.gguf");
+        fs::write(&tuned, b"gguf").expect("write tuned");
+        fs::write(&other, b"gguf").expect("write other");
+        let tuned_text = tuned.to_string_lossy().to_string();
+        let other_text = other.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.llama_ctx_size = 4_096;
+        settings.llama_flash_attn = "on".into();
+
+        // The panel saves the profile before it writes the edited settings.
+        settings.capture_global_baseline(&tuned_text);
+        settings
+            .upsert_model_profile(ModelProfile {
+                model_path: tuned_text.clone(),
+                ctx_size: Some(32_768),
+                ..ModelProfile::default()
+            })
+            .expect("profile");
+        settings.llama_ctx_size = 32_768;
+
+        // An untuned model gets the values from before the first profile.
+        settings.apply_profile_or_baseline(&other_text);
+        assert_eq!(settings.llama_ctx_size, 4_096);
+        assert_eq!(settings.llama_flash_attn, "on");
+
+        // The tuned model gets its own value back.
+        settings.apply_profile_or_baseline(&tuned_text);
+        assert_eq!(settings.llama_ctx_size, 32_768);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn named_presets_apply_their_own_engine_and_sampling_values() {
+        let root = profile_root("presets");
+        let main = root.join("presets.gguf");
+        fs::write(&main, b"gguf").expect("write main");
+        let main_text = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings
+            .upsert_model_profile(ModelProfile {
+                model_path: main_text.clone(),
+                ctx_size: Some(4_096),
+                ..ModelProfile::default()
+            })
+            .expect("base profile");
+        settings
+            .save_named_preset(
+                &main_text,
+                "fast",
+                ModelProfile {
+                    model_path: main_text.clone(),
+                    ctx_size: Some(2_048),
+                    temperature: Some(0.2),
+                    ..ModelProfile::default()
+                },
+            )
+            .expect("fast preset");
+        settings
+            .save_named_preset(
+                &main_text,
+                "long context",
+                ModelProfile {
+                    model_path: main_text.clone(),
+                    ctx_size: Some(32_768),
+                    temperature: Some(0.9),
+                    ..ModelProfile::default()
+                },
+            )
+            .expect("long preset");
+
+        let (names, active) = settings.model_preset_list(&main_text);
+        assert_eq!(names, vec!["fast".to_string(), "long context".to_string()]);
+        assert_eq!(active.as_deref(), Some("long context"));
+
+        settings
+            .select_model_preset(&main_text, Some("fast"))
+            .expect("select fast");
+        assert_eq!(settings.llama_ctx_size, 2_048);
+        assert_eq!(
+            settings
+                .effective_model_profile(&main_text)
+                .expect("fast values")
+                .temperature,
+            Some(0.2)
+        );
+
+        settings
+            .select_model_preset(&main_text, Some("long context"))
+            .expect("select long");
+        assert_eq!(settings.llama_ctx_size, 32_768);
+        assert_eq!(
+            settings
+                .effective_model_profile(&main_text)
+                .expect("long values")
+                .temperature,
+            Some(0.9)
+        );
+
+        // Default means the model's base profile.
+        settings.select_model_preset(&main_text, None).expect("base");
+        assert_eq!(settings.llama_ctx_size, 4_096);
+        assert_eq!(
+            settings
+                .effective_model_profile(&main_text)
+                .expect("base values")
+                .temperature,
+            None
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_first_preset_keeps_the_previous_global_values_for_untuned_models() {
+        let root = profile_root("first-preset");
+        let main = root.join("first.gguf");
+        let other = root.join("other.gguf");
+        fs::write(&main, b"gguf").expect("write main");
+        fs::write(&other, b"gguf").expect("write other");
+        let main_text = main.to_string_lossy().to_string();
+        let other_text = other.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.llama_ctx_size = 4_096;
+        settings.llama_flash_attn = "on".into();
+
+        // The model's first profile of any kind is a named preset.
+        settings
+            .save_first_preset(
+                &main_text,
+                "fast",
+                ModelProfile {
+                    model_path: main_text.clone(),
+                    ctx_size: Some(2_048),
+                    ..ModelProfile::default()
+                },
+            )
+            .expect("preset");
+        settings.apply_profile_or_baseline(&main_text);
+        assert_eq!(settings.llama_ctx_size, 2_048);
+
+        // Another model still gets the values from before the preset.
+        settings.apply_profile_or_baseline(&other_text);
+        assert_eq!(settings.llama_ctx_size, 4_096);
+        assert_eq!(settings.llama_flash_attn, "on");
+        assert_eq!(
+            settings
+                .default_profile
+                .clone()
+                .expect("baseline")
+                .ctx_size,
+            Some(4_096)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_edit_while_a_preset_is_active_updates_only_that_preset() {
+        let root = profile_root("preset-edit");
+        let main = root.join("edit.gguf");
+        fs::write(&main, b"gguf").expect("write main");
+        let main_text = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings
+            .upsert_model_profile(ModelProfile {
+                model_path: main_text.clone(),
+                ctx_size: Some(4_096),
+                ..ModelProfile::default()
+            })
+            .expect("base profile");
+        for (name, ctx) in [("fast", 2_048), ("long context", 32_768)] {
+            settings
+                .save_named_preset(
+                    &main_text,
+                    name,
+                    ModelProfile {
+                        model_path: main_text.clone(),
+                        ctx_size: Some(ctx),
+                        ..ModelProfile::default()
+                    },
+                )
+                .expect("preset");
+        }
+        settings
+            .select_model_preset(&main_text, Some("fast"))
+            .expect("select fast");
+
+        settings
+            .save_profile_value(ModelProfile {
+                model_path: main_text.clone(),
+                ctx_size: Some(1_024),
+                ..ModelProfile::default()
+            })
+            .expect("save edit");
+
+        settings
+            .select_model_preset(&main_text, Some("long context"))
+            .expect("long");
+        assert_eq!(settings.llama_ctx_size, 32_768);
+        settings
+            .select_model_preset(&main_text, Some("fast"))
+            .expect("fast");
+        assert_eq!(settings.llama_ctx_size, 1_024);
+        settings.select_model_preset(&main_text, None).expect("base");
+        assert_eq!(settings.llama_ctx_size, 4_096);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resetting_a_model_removes_its_named_presets() {
+        let root = profile_root("preset-reset");
+        let main = root.join("reset.gguf");
+        fs::write(&main, b"gguf").expect("write main");
+        let main_text = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings
+            .save_named_preset(
+                &main_text,
+                "fast",
+                ModelProfile {
+                    model_path: main_text.clone(),
+                    ctx_size: Some(2_048),
+                    ..ModelProfile::default()
+                },
+            )
+            .expect("preset");
+        assert!(reset_profile(&mut settings, &main_text));
+        let (names, active) = settings.model_preset_list(&main_text);
+        assert!(names.is_empty());
+        assert_eq!(active, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_fills_an_engine_half_the_baseline_never_saved() {
+        let mut settings = AppSettings::default();
+        settings.llama_ctx_size = 32_768;
+        settings.default_profile = Some(ModelProfile {
+            janas_ctx: Some(8_192),
+            ..ModelProfile::default()
+        });
+
+        reset_profile(&mut settings, "/models/reset.gguf");
+
+        assert_eq!(
+            settings.llama_ctx_size, 16_384,
+            "Reset must restore the context even when the baseline has no llama half"
+        );
+    }
+
+    #[test]
+    fn the_expert_cache_follows_the_model_profile() {
+        let root = profile_root("expert-cache");
+        let big = root.join("big.jns");
+        let small = root.join("small.jns");
+        fs::write(&big, b"jns").expect("write big");
+        fs::write(&small, b"jns").expect("write small");
+        let big_text = big.to_string_lossy().to_string();
+        let small_text = small.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.cache_gib = 0.0;
+        settings
+            .upsert_model_profile(ModelProfile {
+                model_path: big_text.clone(),
+                janas_ctx: Some(16_384),
+                janas_cache_gib: Some(12.0),
+                ..ModelProfile::default()
+            })
+            .expect("big profile");
+        settings.default_profile = Some(ModelProfile {
+            janas_ctx: Some(16_384),
+            janas_cache_gib: Some(2.0),
+            ..ModelProfile::default()
+        });
+
+        settings.apply_profile_or_baseline(&big_text);
+        assert_eq!(settings.cache_gib, 12.0);
+
+        // The small model has no profile: it gets the global cache, not 12.
+        settings.apply_profile_or_baseline(&small_text);
+        assert_eq!(settings.cache_gib, 2.0);
+
+        // Reset the big model: the baseline cache comes back.
+        assert!(reset_profile(&mut settings, &big_text));
+        assert_eq!(settings.cache_gib, 2.0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_profile_without_a_cache_uses_the_baseline_not_the_last_model() {
+        let mut settings = AppSettings::default();
+        settings.cache_gib = 12.0;
+        settings.default_profile = Some(ModelProfile {
+            janas_ctx: Some(8_192),
+            janas_cache_gib: Some(0.0),
+            ..ModelProfile::default()
+        });
+        let key = profile_key("/models/small.jns").expect("key");
+        settings.model_profiles.insert(
+            key,
+            ModelProfile {
+                model_path: "/models/small.jns".into(),
+                janas_ctx: Some(4_096),
+                ..ModelProfile::default()
+            },
+        );
+
+        let warnings = settings.apply_model_profile("/models/small.jns");
+
+        assert!(warnings.is_empty());
+        assert_eq!(settings.ctx_size, 4_096);
+        assert_eq!(
+            settings.cache_gib, 0.0,
+            "a missing cache follows the baseline, not the last model"
+        );
+    }
+
+    #[test]
+    fn an_untuned_model_of_either_engine_gets_the_global_values() {
+        let root = profile_root("cross-engine");
+        let janas = root.join("tuned.jns");
+        let gguf = root.join("untuned.gguf");
+        let other_janas = root.join("untuned.jns");
+        fs::write(&janas, b"jns").expect("write janas");
+        fs::write(&gguf, b"gguf").expect("write gguf");
+        fs::write(&other_janas, b"jns").expect("write other janas");
+        let janas_text = janas.to_string_lossy().to_string();
+        let gguf_text = gguf.to_string_lossy().to_string();
+        let other_text = other_janas.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.llama_ctx_size = 4_096;
+        settings.llama_flash_attn = "on".into();
+        settings.ctx_size = 8_192;
+
+        // The Janas model gets its first profile. The values from before that
+        // edit become the global baseline for both engines.
+        settings.capture_global_baseline(&janas_text);
+        settings
+            .upsert_model_profile(ModelProfile {
+                model_path: janas_text.clone(),
+                janas_ctx: Some(32_768),
+                ..ModelProfile::default()
+            })
+            .expect("profile");
+        settings.ctx_size = 32_768;
+
+        // The edited Janas values must not reach a model of the other engine.
+        settings.apply_profile_or_baseline(&janas_text);
+        assert_eq!(settings.ctx_size, 32_768);
+        settings.llama_ctx_size = 9_999;
+        settings.llama_flash_attn = "off".into();
+
+        // The untuned GGUF model gets the global llama.cpp values.
+        settings.apply_profile_or_baseline(&gguf_text);
+        assert_eq!(settings.llama_ctx_size, 4_096);
+        assert_eq!(settings.llama_flash_attn, "on");
+
+        // The profiled Janas model keeps its own value.
+        settings.apply_profile_or_baseline(&janas_text);
+        assert_eq!(settings.ctx_size, 32_768);
+
+        // An untuned Janas model gets the global Janas values.
+        settings.apply_profile_or_baseline(&other_text);
+        assert_eq!(settings.ctx_size, 8_192);
+
+        let baseline = settings.default_profile.clone().expect("baseline");
+        assert_eq!(baseline.ctx_size, Some(4_096));
+        assert_eq!(baseline.janas_ctx, Some(8_192));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_profiled_model_of_the_other_engine_does_not_leak_into_the_baseline() {
+        let root = profile_root("no-leak");
+        let profiled = root.join("profiled.gguf");
+        let fresh = root.join("fresh.gguf");
+        let janas = root.join("tuned.jns");
+        fs::write(&profiled, b"gguf").expect("write profiled");
+        fs::write(&fresh, b"gguf").expect("write fresh");
+        fs::write(&janas, b"jns").expect("write janas");
+        let profiled_text = profiled.to_string_lossy().to_string();
+        let fresh_text = fresh.to_string_lossy().to_string();
+        let janas_text = janas.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = profiled_text.clone();
+        settings.llama_ctx_size = 99_999;
+        settings.llama_flash_attn = "off".into();
+        settings.ctx_size = 8_192;
+        settings.model_profiles.insert(
+            profile_key(&profiled_text).expect("key"),
+            ModelProfile {
+                model_path: profiled_text.clone(),
+                ctx_size: Some(99_999),
+                flash_attn: Some("off".into()),
+                ..ModelProfile::default()
+            },
+        );
+
+        // The Janas model gets its first profile while the active GGUF model
+        // has a profile. Its values must not enter the global baseline.
+        settings.capture_global_baseline(&janas_text);
+        let baseline = settings.default_profile.clone().expect("baseline");
+        assert_eq!(baseline.janas_ctx, Some(8_192));
+        assert_eq!(
+            baseline.ctx_size, None,
+            "a profiled model's values must not leak across engines"
+        );
+
+        // An untuned GGUF model gets the built-in global values, not the
+        // profiled model's values.
+        settings.apply_profile_or_baseline(&fresh_text);
+        assert_eq!(settings.llama_ctx_size, 16_384);
+        assert_eq!(settings.llama_flash_attn, "auto");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_older_baseline_gains_the_missing_engine_from_an_untuned_model() {
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = "/models/active.gguf".into();
+        settings.llama_ctx_size = 4_096;
+        settings.llama_flash_attn = "on".into();
+        settings.default_profile = Some(ModelProfile {
+            janas_ctx: Some(8_192),
+            ..ModelProfile::default()
+        });
+
+        settings.fill_missing_baseline_engines();
+
+        let baseline = settings.default_profile.expect("baseline");
+        assert_eq!(baseline.janas_ctx, Some(8_192), "the saved half stays");
+        assert_eq!(baseline.ctx_size, Some(4_096));
+        assert_eq!(baseline.flash_attn.as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn reset_without_a_profile_restores_the_baseline() {
+        let mut settings = AppSettings::default();
+        settings.llama_ctx_size = 2_048;
+        settings.llama_flash_attn = "off".into();
+        settings.default_profile = Some(ModelProfile {
+            ctx_size: Some(8_192),
+            flash_attn: Some("on".into()),
+            ..ModelProfile::default()
+        });
+
+        assert!(!reset_profile(&mut settings, "/models/never-saved.gguf"));
+        assert_eq!(settings.llama_ctx_size, 8_192);
+        assert_eq!(settings.llama_flash_attn, "on");
+    }
+
+    #[test]
+    fn a_fresh_model_starts_from_the_promoted_global_baseline() {
+        let root = profile_root("baseline");
+        let main = root.join("fresh.gguf");
+        let projector = root.join("mmproj.gguf");
+        fs::write(&main, b"gguf").expect("write main");
+        fs::write(&projector, b"mmproj").expect("write projector");
+        let main_text = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.llama_ctx_size = 16_384;
+        settings.model_profiles.insert(
+            profile_key(&main_text).expect("key"),
+            ModelProfile {
+                model_path: main_text.clone(),
+                ctx_size: Some(12_288),
+                flash_attn: Some("on".into()),
+                temperature: Some(0.4),
+                max_tokens: Some(0),
+                mmproj_path: Some(projector.to_string_lossy().to_string()),
+                ..ModelProfile::default()
+            },
+        );
+        settings
+            .promote_global_profile(&main_text)
+            .expect("promote baseline");
+        let baseline = settings.default_profile.clone().expect("baseline saved");
+        assert_eq!(baseline.ctx_size, Some(12_288));
+        assert_eq!(baseline.mmproj_path, None, "companions stay per model");
+        assert_eq!(
+            baseline.temperature, None,
+            "the chat panel owns global sampling"
+        );
+        assert_eq!(baseline.max_tokens, None);
+
+        // A model that has never been tuned now starts from the baseline.
+        let fresh = root.join("other.gguf");
+        fs::write(&fresh, b"gguf").expect("write fresh");
+        let fresh_text = fresh.to_string_lossy().to_string();
+        assert!(settings.apply_profile_or_baseline(&fresh_text).is_empty());
+        assert_eq!(settings.llama_ctx_size, 12_288);
+        assert_eq!(settings.llama_flash_attn, "on");
+        assert!(settings.llama_mmproj_path.is_empty());
+        assert!(
+            settings.find_model_profile(&fresh_text).is_none(),
+            "selecting a model does not create a profile by itself"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_saved_baseline_drops_its_sampling_values() {
+        let mut settings = AppSettings::default();
+        settings.default_profile = Some(ModelProfile {
+            ctx_size: Some(8_192),
+            temperature: Some(0.9),
+            top_p: Some(0.5),
+            top_k: Some(10),
+            min_p: Some(0.1),
+            repeat_penalty: Some(1.2),
+            max_tokens: Some(0),
+            ..ModelProfile::default()
+        });
+
+        settings.normalize();
+
+        let baseline = settings.default_profile.expect("baseline stays");
+        assert_eq!(baseline.ctx_size, Some(8_192), "engine values stay");
+        assert_eq!(baseline.temperature, None);
+        assert_eq!(baseline.top_p, None);
+        assert_eq!(baseline.top_k, None);
+        assert_eq!(baseline.min_p, None);
+        assert_eq!(baseline.repeat_penalty, None);
+        assert_eq!(baseline.max_tokens, None);
+    }
+
+    #[test]
+    fn a_profile_survives_a_settings_store_round_trip() {
+        let root = profile_root("store");
+        let config = root.join("config");
+        let data = root.join("data");
+        let models = data.join("models");
+        fs::create_dir_all(&models).expect("create models");
+        let model = models.join("m.gguf");
+        fs::write(&model, b"gguf").expect("write model");
+        let model_text = model.to_string_lossy().to_string();
+
+        let store = SettingsStore::load(config.clone(), data.clone(), None).expect("load store");
+        let mut settings = store.get();
+        settings.models_dir = models.to_string_lossy().to_string();
+        settings
+            .upsert_model_profile(ModelProfile {
+                model_path: model_text.clone(),
+                ctx_size: Some(4_096),
+                temperature: Some(0.3),
+                max_tokens: Some(0),
+                ..ModelProfile::default()
+            })
+            .expect("upsert profile");
+        settings
+            .save_named_preset(
+                &model_text,
+                "fast",
+                ModelProfile {
+                    model_path: model_text.clone(),
+                    ctx_size: Some(2_048),
+                    ..ModelProfile::default()
+                },
+            )
+            .expect("save preset");
+        store.save(settings).expect("save settings");
+
+        let reloaded = SettingsStore::load(config, data, None).expect("reload store");
+        let (names, active) = reloaded.get().model_preset_list(&model_text);
+        assert_eq!(names, vec!["fast".to_string()]);
+        assert_eq!(active.as_deref(), Some("fast"));
+        assert_eq!(
+            reloaded
+                .get()
+                .effective_model_profile(&model_text)
+                .expect("preset survives a restart")
+                .ctx_size,
+            Some(2_048)
+        );
+        let found = reloaded
+            .get()
+            .find_model_profile(&model_text)
+            .expect("profile survives a restart");
+        assert_eq!(found.ctx_size, Some(4_096));
+        assert_eq!(found.temperature, Some(0.3));
+        assert_eq!(
+            found.max_tokens,
+            Some(0),
+            "an Unlimited reply survives a restart"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1152,5 +3282,33 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
-}
 
+    #[test]
+    fn promoting_a_profile_keeps_the_values_it_inherited() {
+        let root = profile_root("promote-inherit");
+        let model = root.join("model.jns");
+        fs::write(&model, b"jns").expect("write model");
+        let path = model.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.default_profile = Some(ModelProfile {
+            janas_ctx: Some(8_192),
+            janas_cache_gib: Some(6.0),
+            ..ModelProfile::default()
+        });
+        settings
+            .upsert_model_profile(ModelProfile {
+                model_path: path.clone(),
+                // The profile never chose a cache: it inherited the baseline.
+                janas_cache_gib: None,
+                ..ModelProfile::default()
+            })
+            .expect("profile");
+
+        settings.promote_global_profile(&path).expect("promote");
+        let promoted = settings.default_profile.expect("baseline");
+        assert_eq!(promoted.janas_cache_gib, Some(6.0));
+        assert_eq!(promoted.janas_ctx, Some(8_192));
+        let _ = fs::remove_dir_all(&root);
+    }
+}

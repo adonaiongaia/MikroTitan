@@ -10,6 +10,9 @@ interface SliderProps {
   rightHint?: string;
   description?: string;
   disabled?: boolean;
+  /** Small marker next to the label, e.g. "from profile". */
+  badge?: string;
+  badgeTitle?: string;
 }
 
 export function Slider({
@@ -24,11 +27,23 @@ export function Slider({
   rightHint,
   description,
   disabled = false,
+  badge,
+  badgeTitle,
 }: SliderProps) {
   return (
     <div className="space-y-2.5">
       <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-slate-300">{label}</span>
+        <span className="flex items-center gap-1.5">
+          <span className="text-xs font-medium text-slate-300">{label}</span>
+          {badge ? (
+            <span
+              title={badgeTitle}
+              className="rounded border border-sky-400/25 bg-sky-400/10 px-1 py-0.5 text-[8px] text-sky-300"
+            >
+              {badge}
+            </span>
+          ) : null}
+        </span>
         <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 font-mono text-[11px] text-acid-200">
           {formatValue(value)}
         </span>

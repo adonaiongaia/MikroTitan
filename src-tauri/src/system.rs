@@ -2450,6 +2450,11 @@ fn forget_model_paths(settings: &mut AppSettings, target: &Path) -> bool {
             settings.active_bundle_id.clear();
         }
     }
+    // The deleted model's profile must not outlive the file, and no other
+    // profile may keep a companion path that now points at nothing.
+    if crate::settings::forget_model_profile_paths(settings, target) {
+        changed = true;
+    }
     changed
 }
 

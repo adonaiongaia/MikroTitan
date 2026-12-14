@@ -59,6 +59,9 @@ import type {
   LoraApplyResult,
   LoraAttachment,
   ModelBundle,
+  ModelPresetResult,
+  ModelPresetState,
+  ModelProfile,
   BundleCheck,
   LibraryModel,
   LibraryDisk,
@@ -117,6 +120,7 @@ export const Events = {
   appUpdateProgress: "app://update-progress",
   appUpdateAvailable: "app://update-available",
   modelImportProgress: "model-import://progress",
+  modelProfileNotice: "model://profile-notice",
 } as const;
 
 export const api = {
@@ -437,6 +441,48 @@ export const api = {
     invoke<AppSettings>("apply_model_bundle", { id }),
   chooseLlamaModel: (path: string) =>
     invoke<AppSettings>("choose_llama_model", { path }),
+  /** Activate a .gguf or .jns model and apply its saved profile. */
+  activateLocalModel: (path: string) =>
+    invoke<AppSettings>("activate_local_model", { path }),
+
+  /** The saved settings profile for one model, or null when it uses globals. */
+  getModelProfile: (modelPath: string) =>
+    invoke<ModelProfile | null>("get_model_profile", {
+      model_path: modelPath,
+    }),
+  saveModelProfile: (profile: ModelProfile) =>
+    invoke<void>("save_model_profile", { profile }),
+  /** Delete the profile and put the global baseline back on the settings. */
+  resetModelProfile: (modelPath: string) =>
+    invoke<AppSettings>("reset_model_profile", { model_path: modelPath }),
+  /** The named presets for one model and the selected one. */
+  listModelPresets: (modelPath: string) =>
+    invoke<ModelPresetState>("list_model_presets", { model_path: modelPath }),
+  /** Save the current values under a name and select it. */
+  saveModelPreset: (modelPath: string, name: string, profile: ModelProfile) =>
+    invoke<ModelPresetResult>("save_model_preset", {
+      model_path: modelPath,
+      name,
+      profile,
+    }),
+  /** Select a preset; null goes back to the model's base profile. */
+  activateModelPreset: (modelPath: string, name: string | null) =>
+    invoke<ModelPresetResult>("activate_model_preset", {
+      model_path: modelPath,
+      name,
+    }),
+  deleteModelPreset: (modelPath: string, name: string) =>
+    invoke<ModelPresetResult>("delete_model_preset", {
+      model_path: modelPath,
+      name,
+    }),
+  listModelProfiles: () =>
+    invoke<Record<string, ModelProfile>>("list_model_profiles"),
+  /** Promote the active model's settings to the baseline for new models. */
+  saveGlobalDefaultProfile: (modelPath: string) =>
+    invoke<AppSettings>("save_global_default_profile", {
+      model_path: modelPath,
+    }),
   pairModelCompanions: (
     mainPath: string,
     mmprojPath?: string | null,

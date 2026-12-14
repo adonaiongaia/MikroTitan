@@ -31,7 +31,7 @@ use crate::{
     companions::LoraAttachment,
     error::{AppError, AppResult},
     provision,
-    settings::{expand_home, AppSettings, SettingsStore},
+    settings::{expand_home, AppSettings, ModelProfile, SettingsStore},
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -583,6 +583,9 @@ pub async fn auto_tune_for_model(
     .map_err(|err| AppError::message(format!("The Auto-Tune task failed: {err}")))?;
 
     let mut next = store.get();
+    // Keep the pre-tune values: the first profile for this model must not turn
+    // them into per-model values for every other untuned model.
+    let before_tune = next.clone();
     let mut changed: Vec<String> = Vec::new();
 
     // A GGUF above RAM has nothing to tune: llama.cpp cannot load it, and a
@@ -644,6 +647,17 @@ pub async fn auto_tune_for_model(
     let saved = if changed.is_empty() {
         next
     } else {
+        // Auto-Tune is a deliberate action for this model, so its computed
+        // context, Flash Attention and offload belong in the model's profile.
+        // When this is the model's first profile, the values from before the
+        // tune become the global baseline for untuned models.
+        if next.find_model_profile(&display).is_none() {
+            next.capture_global_baseline_from(&ModelProfile::from_settings(
+                &before_tune,
+                &display,
+            ));
+        }
+        crate::settings::record_tuned_profile(&mut next, &display);
         store.save(next)?
     };
     let requires_engine_switch = is_gguf && estimate.uses_ssd_streaming;

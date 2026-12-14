@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   TriangleAlert,
@@ -36,6 +37,7 @@ import type {
   LibraryCompanions,
   LibraryDisk,
   LibraryModel,
+  ModelProfile,
   ModelVerification,
   MtpUnpairResult,
 } from "../../types";
@@ -136,18 +138,24 @@ export function ModelLibraryView({
   } | null>(null);
   const [cleaningMtp, setCleaningMtp] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  // Profiles are keyed by canonical path; rows are keyed by the scanned path.
+  const [profiles, setProfiles] = useState<Record<string, ModelProfile>>({});
+  const [resettingProfile, setResettingProfile] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const [nextModels, nextDisk, nextCompanions] = await Promise.all([
-        api.libraryModels(),
-        api.libraryDisk(),
-        api.libraryCompanions().catch(() => null),
-      ]);
+      const [nextModels, nextDisk, nextCompanions, nextProfiles] =
+        await Promise.all([
+          api.libraryModels(),
+          api.libraryDisk(),
+          api.libraryCompanions().catch(() => null),
+          api.listModelProfiles().catch(() => ({})),
+        ]);
       setModels(nextModels);
       setDisk(nextDisk);
       setCompanions(nextCompanions);
+      setProfiles(nextProfiles);
       setError(null);
     } catch (err) {
       setError(errorMessage(err));
@@ -253,6 +261,44 @@ export function ModelLibraryView({
     () => models.filter(isLibraryModelVisible),
     [models],
   );
+
+  /** True when a row's model has saved custom settings. Matching falls back to
+   * the file name because a saved key is canonical while a scan path may not
+   * be. */
+  const profileByPath = useMemo(() => {
+    const map = new Map<string, ModelProfile>();
+    const byName = new Map<string, ModelProfile>();
+    for (const profile of Object.values(profiles)) {
+      byName.set(basename(profile.model_path), profile);
+    }
+    for (const model of models) {
+      const match =
+        Object.values(profiles).find(
+          (profile) => profile.model_path === model.path,
+        ) ?? byName.get(model.name);
+      if (match) map.set(model.path, match);
+    }
+    return map;
+  }, [models, profiles]);
+
+  const resetProfile = async (model: LibraryModel) => {
+    const confirmed = await ask(
+      `Reset the saved settings profile for “${model.name}”?\n\nThe model goes back to the global settings. This cannot be undone.`,
+      { title: "Reset model profile", kind: "warning" },
+    );
+    if (!confirmed) return;
+    setResettingProfile(model.path);
+    setError(null);
+    try {
+      await api.resetModelProfile(model.path);
+      onNotify?.("Profile cleared. The model uses the global settings again.");
+      await refresh();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setResettingProfile(null);
+    }
+  };
 
   const pairHead = async (model: LibraryModel) => {
     if (!onPairMtpHead) return;
@@ -581,6 +627,16 @@ export function ModelLibraryView({
                       <p className="truncate text-[11.5px] text-slate-300">
                         {model.name}
                       </p>
+                      {profileByPath.get(model.path) ? (
+                        <span
+                          title={`This model has saved engine, sampling and companion settings. Last updated ${new Date(
+                            profileByPath.get(model.path)!.updated_at,
+                          ).toLocaleString()}.`}
+                          className="shrink-0 rounded border border-sky-400/25 bg-sky-400/10 px-1 py-0.5 text-[8px] text-sky-300"
+                        >
+                          profile
+                        </span>
+                      ) : null}
                     </div>
                     <p className="mt-0.5 truncate text-[9px] text-slate-600">
                       {model.repo ?? model.path}
@@ -719,6 +775,25 @@ export function ModelLibraryView({
                       )}
                       Delete
                     </button>
+                    {profileByPath.has(model.path) ? (
+                      <button
+                        type="button"
+                        title="Delete this model's saved settings profile and use the global settings"
+                        onClick={() => void resetProfile(model)}
+                        disabled={
+                          resettingProfile === model.path ||
+                          deleting === model.path
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-sky-400/20 bg-sky-400/5 px-1.5 py-0.5 text-[9px] text-sky-300 transition hover:bg-sky-400/10 disabled:opacity-40"
+                      >
+                        {resettingProfile === model.path ? (
+                          <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                        ) : (
+                          <SlidersHorizontal className="h-2.5 w-2.5" />
+                        )}
+                        Reset profile
+                      </button>
+                    ) : null}
                     {pairingByMain.has(model.path) ? (
                       <button
                         type="button"

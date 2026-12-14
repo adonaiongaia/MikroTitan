@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ask } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertTriangle,
@@ -32,6 +33,12 @@ import {
 } from "../../lib/engine-controller";
 import { basename, errorMessage, formatBytes } from "../../lib/format";
 import {
+  isSamplingKey,
+  profileMaxTokens,
+  profileSampling,
+  SAMPLING_KEYS,
+} from "../../lib/modelSampling";
+import {
   adapterWarningView,
   fallbackLabel,
 } from "../../lib/llamaHardening";
@@ -51,7 +58,10 @@ import type {
   EngineStatus,
   EngineTelemetry,
   LoraAttachment,
+  ModelPresetResult,
+  ModelProfile,
   Persona,
+  SamplingOverrides,
 } from "../../types";
 import { Slider } from "../ui/Slider";
 import { GpuOffloadControl } from "../ui/GpuOffloadControl";
@@ -63,6 +73,8 @@ interface EnginePanelProps {
   collapsed: boolean;
   onToggle: () => void;
   preferences: EnginePreferences;
+  /** The global values the profile overrides layer on top of. */
+  globalPreferences: EnginePreferences;
   onUpdate: <K extends keyof EnginePreferences>(
     key: K,
     value: EnginePreferences[K],
@@ -81,6 +93,13 @@ interface EnginePanelProps {
   onOpenModelLibrary: () => void;
   onSwitchEngine: (engine: EngineKind) => Promise<void>;
   onApplyEngineSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  /** Adopt a full settings document a command already persisted. */
+  onAdoptSettings: (next: AppSettings) => void;
+  /** Sampling overrides from the active model's profile; null means none. */
+  samplingOverrides: SamplingOverrides | null;
+  onSamplingOverridesChange: (next: SamplingOverrides | null) => void;
+  /** Copy the effective sampling values into the global defaults. */
+  onPromoteGlobalSampling: () => void;
   /** Re-read settings.json after a command wrote it outside the UI queue. */
   onRefreshSettings: () => Promise<void>;
   onRestartEngine: () => Promise<void>;
@@ -195,6 +214,7 @@ export function EnginePanel({
   collapsed,
   onToggle,
   preferences,
+  globalPreferences,
   onUpdate,
   settings,
   activeEngine,
@@ -208,6 +228,10 @@ export function EnginePanel({
   onOpenModelLibrary,
   onSwitchEngine,
   onApplyEngineSettings,
+  onAdoptSettings,
+  samplingOverrides,
+  onSamplingOverridesChange,
+  onPromoteGlobalSampling,
   onRefreshSettings,
   onRestartEngine,
   onReset,
@@ -245,6 +269,22 @@ export function EnginePanel({
   const [tuneSwitch, setTuneSwitch] = useState(false);
   const [personaId, setPersonaId] = useState("");
   const [personaDraft, setPersonaDraft] = useState<PersonaDraft | null>(null);
+  // The saved settings profile for the active model. `null` means the model
+  // uses the global values.
+  const [profile, setProfile] = useState<ModelProfile | null>(null);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const [profileDirty, setProfileDirty] = useState(false);
+  // A sampling edit belongs to the profile only when the model has one.
+  const [samplingDirty, setSamplingDirty] = useState(false);
+  const [profileNotice, setProfileNotice] = useState<string | null>(null);
+  // Named variants for the active model, such as "fast" or "long context".
+  const [presetNames, setPresetNames] = useState<string[]>([]);
+  const [activePreset, setActivePreset] = useState<string | null>(null);
+  const [presetDraft, setPresetDraft] = useState("");
+  const [presetBusy, setPresetBusy] = useState(false);
+  // The last edit that is waiting for the debounce to save it.
+  const pendingProfile = useRef<ModelProfile | null>(null);
+  const pendingTimer = useRef<number | null>(null);
   // The picker keeps its own selection, so a persona stays editable after the
   // chat prompt has been changed away from its text.
   const selectedPersona = personas.find((persona) => persona.id === personaId);
@@ -261,19 +301,6 @@ export function EnginePanel({
     );
   }, [form, settings]);
 
-  const capabilities = useBackendCapabilities(
-    `${activeEngine ?? "none"}:${engineStatus}`,
-  );
-  const hiddenParameters = SAMPLING_PARAMETERS.filter(
-    (parameter) => capabilities[parameter.key] === false,
-  );
-  const adapterNotice =
-    adapterWarning && adapterWarning.engine === activeEngine
-      ? adapterWarningView(adapterWarning)
-      : null;
-  const fallbackStep =
-    adapterNotice?.kind === "fallback" ? (adapterWarning?.step ?? null) : null;
-
   // The selected engine decides which runtime controls exist at all. With no
   // child running the panel follows the last selection, so a stopped llama.cpp
   // keeps showing llama.cpp settings instead of falling back to Janas. The
@@ -286,6 +313,187 @@ export function EnginePanel({
   const activeModelName = activeModelPath
     ? basename(activeModelPath)
     : "No model selected";
+  // Badge a sampling slider only when the model's profile sets a value that is
+  // different from the global default. A value equal to the global adds no
+  // information, and a null (Unlimited) counts only when the global differs.
+  const differsFromGlobal = (key: keyof SamplingOverrides) => {
+    const value = samplingOverrides?.[key];
+    return value !== undefined && value !== globalPreferences[key];
+  };
+  const profileOverrideCount = SAMPLING_KEYS.filter(differsFromGlobal).length;
+  const overrideBadge = (key: keyof SamplingOverrides) =>
+    differsFromGlobal(key) ? "from profile" : undefined;
+  const overrideTitle =
+    "This model's profile sets a different value. Clear the profile to use the global value again.";
+
+  /** A sampling edit belongs to the model's profile when it has one. The
+   * chat view owns the merge with the global values. */
+  const updateSampling = <K extends keyof EnginePreferences>(
+    key: K,
+    value: EnginePreferences[K],
+  ) => {
+    if (profile !== null && isSamplingKey(key)) setSamplingDirty(true);
+    onUpdate(key, value);
+  };
+
+  // Load the profile status for the bar. The backend already applied its
+  // engine and companion values when the model was selected.
+  useEffect(() => {
+    setProfile(null);
+    setProfileNotice(null);
+    setProfileDirty(false);
+    setSamplingDirty(false);
+    setPresetNames([]);
+    setActivePreset(null);
+    setPresetDraft("");
+    if (!activeModelPath) return;
+    let cancelled = false;
+    void api
+      .getModelProfile(activeModelPath)
+      .then((found) => {
+        if (cancelled || !found) return;
+        setProfile(found);
+      })
+      .catch(() => undefined);
+    void api
+      .listModelPresets(activeModelPath)
+      .then((state) => {
+        if (cancelled) return;
+        setPresetNames(state.names);
+        setActivePreset(state.active);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeModelPath]);
+
+  /** Build the profile payload from the current form and sampling values. */
+  const buildProfile = useCallback(
+    (path: string, captureEffectiveSampling = false): ModelProfile => {
+      const gguf = path.toLowerCase().endsWith(".gguf");
+      // A named preset must carry the sampler values the user sees. The
+      // automatic save keeps null = "global value" instead.
+      const sampling = captureEffectiveSampling
+        ? {
+            temperature: preferences.temperature,
+            topP: preferences.topP,
+            topK: preferences.topK,
+            minP: preferences.minP,
+            repeatPenalty: preferences.repeatPenalty,
+            maxTokens: preferences.maxTokens,
+          }
+        : samplingOverrides;
+      return {
+        model_path: path,
+        updated_at: Date.now(),
+        preferred_engine: gguf ? "llama" : "janas",
+        n_gpu_layers: gguf ? String(form.llama_gpu_layers) : null,
+        ctx_size: gguf ? form.llama_ctx_size : null,
+        flash_attn: gguf ? form.llama_flash_attn : null,
+        cache_type_k: gguf ? form.llama_kv_cache_k : null,
+        cache_type_v: gguf ? form.llama_kv_cache_v : null,
+        direct_cpu_moe: gguf ? form.llama_direct_cpu_moe : null,
+        max_cpu_moe_threads: gguf ? form.llama_cpu_threads : null,
+        extra_llama_args: gguf ? form.llama_extra_args : null,
+        janas_ctx: gguf ? null : form.ctx_size,
+        janas_attn: gguf ? null : form.janas_attention,
+        janas_kv: gguf ? null : form.janas_kv_cache,
+        janas_ssd_streaming: gguf ? null : form.cache_gib > 0,
+        janas_cache_gib: gguf ? null : form.cache_gib,
+        janas_extra_args: gguf ? null : (settings?.extra_args ?? ""),
+        temperature: sampling?.temperature ?? null,
+        top_p: sampling?.topP ?? null,
+        top_k: sampling?.topK ?? null,
+        repeat_penalty: sampling?.repeatPenalty ?? null,
+        min_p: sampling?.minP ?? null,
+        max_tokens: profileMaxTokens(sampling),
+        mmproj_path: gguf ? form.llama_mmproj_path : null,
+        draft_model_path: gguf
+          ? form.llama_draft_path
+          : (settings?.draft_path ?? ""),
+        lora_adapters: gguf ? form.llama_loras : null,
+      };
+    },
+    [form, preferences, samplingOverrides, settings],
+  );
+
+  // Debounced write: a slider drag or a typed context size updates the model's
+  // profile once the user stops moving.
+  useEffect(() => {
+    if (!activeModelPath || profileBusy) return;
+    // A sampling edit is saved to the profile only when the model has one;
+    // otherwise the chat view already wrote it to the global values.
+    if (!profileDirty && !(samplingDirty && profile !== null)) return;
+    const next = buildProfile(activeModelPath);
+    // Keep the last unsaved profile, so a model switch flushes it.
+    pendingProfile.current = next;
+    const timer = window.setTimeout(() => {
+      if (pendingTimer.current === timer) pendingTimer.current = null;
+      setProfileDirty(false);
+      setSamplingDirty(false);
+      pendingProfile.current = null;
+      void (async () => {
+        // Save the profile first: when this is the model's first profile, the
+        // backend remembers the pre-edit settings as the global baseline for
+        // untuned models. The edited settings are written after that.
+        try {
+          await api.saveModelProfile(next);
+          setProfile(next);
+          // A model that had no profile now has one, so later sampling edits
+          // belong to it. The values themselves still come from the globals.
+          if (samplingOverrides === null) onSamplingOverridesChange({});
+        } catch (err) {
+          setProfileNotice(`Could not save the profile: ${errorMessage(err)}`);
+        }
+        try {
+          await onApplyEngineSettings(form);
+        } catch {
+          // Settings stay in the panel; the next edit retries.
+        }
+      })();
+    }, 700);
+    pendingTimer.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (pendingTimer.current === timer) pendingTimer.current = null;
+    };
+  }, [
+    activeModelPath,
+    buildProfile,
+    form,
+    onApplyEngineSettings,
+    onSamplingOverridesChange,
+    profile,
+    profileBusy,
+    profileDirty,
+    samplingDirty,
+    samplingOverrides,
+  ]);
+
+  // A model switch must not drop the last 700 ms of edits. Save the pending
+  // profile to the model that owned it before the next model loads.
+  useEffect(() => {
+    return () => {
+      const pending = pendingProfile.current;
+      if (!pending) return;
+      pendingProfile.current = null;
+      void api.saveModelProfile(pending).catch(() => undefined);
+    };
+  }, [activeModelPath]);
+
+  const capabilities = useBackendCapabilities(
+    `${activeEngine ?? "none"}:${engineStatus}`,
+  );
+  const hiddenParameters = SAMPLING_PARAMETERS.filter(
+    (parameter) => capabilities[parameter.key] === false,
+  );
+  const adapterNotice =
+    adapterWarning && adapterWarning.engine === activeEngine
+      ? adapterWarningView(adapterWarning)
+      : null;
+  const fallbackStep =
+    adapterNotice?.kind === "fallback" ? (adapterWarning?.step ?? null) : null;
 
   if (collapsed) {
     return (
@@ -307,18 +515,174 @@ export function EnginePanel({
     );
   }
 
-  const update = <K extends keyof EngineForm>(key: K, value: EngineForm[K]) =>
+  const update = <K extends keyof EngineForm>(key: K, value: EngineForm[K]) => {
+    setProfileDirty(true);
     setForm((previous) => ({ ...previous, [key]: value }));
+  };
 
   const apply = async () => {
     if (!settings) return;
     setSaving(true);
     try {
+      // An explicit save also stores this model's profile, so the values come
+      // back the next time the model is selected. The profile goes first, so
+      // its creation keeps the pre-edit values as the global baseline.
+      if (activeModelPath) {
+        const next = buildProfile(activeModelPath);
+        try {
+          await api.saveModelProfile(next);
+          setProfile(next);
+          if (samplingOverrides === null) onSamplingOverridesChange({});
+        } catch (err) {
+          setProfileNotice(`Could not save the profile: ${errorMessage(err)}`);
+        }
+        setProfileDirty(false);
+        setSamplingDirty(false);
+      }
       await onApplyEngineSettings(form);
       setSaved(true);
       window.setTimeout(() => setSaved(false), 2_000);
     } finally {
       setSaving(false);
+    }
+  };
+
+  /** Drop an edit that has not been saved yet. A preset action owns the
+   * values from here on, so a late debounce cannot recreate or overwrite it. */
+  const cancelPendingProfile = () => {
+    if (pendingTimer.current !== null) {
+      window.clearTimeout(pendingTimer.current);
+      pendingTimer.current = null;
+    }
+    pendingProfile.current = null;
+  };
+
+  /** Put a preset command's answer on screen and in the profile bar. */
+  const adoptPreset = (result: ModelPresetResult) => {
+    onAdoptSettings(result.settings);
+    setForm(formFrom(result.settings));
+    setProfile(result.profile);
+    setPresetNames(result.names);
+    setActivePreset(result.active);
+    setPresetDraft("");
+    setProfileDirty(false);
+    setSamplingDirty(false);
+    onSamplingOverridesChange(profileSampling(result.profile));
+    const restart = engineRunning
+      ? " Restart the engine to use its engine values."
+      : "";
+    setProfileNotice(
+      result.active
+        ? `Using the "${result.active}" profile.${restart}`
+        : `Using the model's default profile.${restart}`,
+    );
+  };
+
+  const selectPreset = async (name: string | null) => {
+    if (!activeModelPath || presetBusy) return;
+    cancelPendingProfile();
+    setPresetBusy(true);
+    try {
+      adoptPreset(await api.activateModelPreset(activeModelPath, name));
+    } catch (err) {
+      setProfileNotice(errorMessage(err));
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  const savePreset = async () => {
+    if (!activeModelPath || presetBusy) return;
+    const name = presetDraft.trim();
+    if (!name) return;
+    cancelPendingProfile();
+    setPresetBusy(true);
+    try {
+      adoptPreset(
+        await api.saveModelPreset(
+          activeModelPath,
+          name,
+          buildProfile(activeModelPath, true),
+        ),
+      );
+    } catch (err) {
+      setProfileNotice(errorMessage(err));
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  const deletePreset = async () => {
+    if (!activeModelPath || !activePreset || presetBusy) return;
+    const confirmed = await ask(
+      `Delete the "${activePreset}" profile for ${activeModelName}?`,
+      { title: "Delete profile", kind: "warning" },
+    );
+    if (!confirmed) return;
+    cancelPendingProfile();
+    setPresetBusy(true);
+    try {
+      adoptPreset(await api.deleteModelPreset(activeModelPath, activePreset));
+    } catch (err) {
+      setProfileNotice(errorMessage(err));
+    } finally {
+      setPresetBusy(false);
+    }
+  };
+
+  const resetProfile = async () => {
+    if (!activeModelPath || profileBusy) return;
+    const hadProfile = profile !== null;
+    const confirmed = await ask(
+      hadProfile
+        ? `Reset the saved profile for ${activeModelName}?\n\nIts engine and sampling settings go back to the global defaults. This cannot be undone.`
+        : `Restore the global defaults for ${activeModelName}?\n\nIt has no saved profile. Its engine settings go back to the global defaults.`,
+      { title: "Reset to defaults", kind: "warning" },
+    );
+    if (!confirmed) return;
+    cancelPendingProfile();
+    setProfileBusy(true);
+    setProfileNotice(null);
+    try {
+      const next = await api.resetModelProfile(activeModelPath);
+      onAdoptSettings(next);
+      setForm(formFrom(next));
+      setProfile(null);
+      setProfileDirty(false);
+      setSamplingDirty(false);
+      // Drop the profile's sampling layer, so the global values show again.
+      onSamplingOverridesChange(null);
+      setPresetNames([]);
+      setActivePreset(null);
+      setPresetDraft("");
+      setProfileNotice(
+        hadProfile
+          ? "Profile cleared. This model uses the global defaults."
+          : "Global defaults restored.",
+      );
+    } catch (err) {
+      setProfileNotice(errorMessage(err));
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const promoteProfile = async () => {
+    if (!activeModelPath || profileBusy) return;
+    setProfileBusy(true);
+    setProfileNotice(null);
+    try {
+      const next = await api.saveGlobalDefaultProfile(activeModelPath);
+      onAdoptSettings(next);
+      // The tuned sampling values become the global baseline too.
+      onPromoteGlobalSampling();
+      setProfileNotice(
+        "Saved as the global default. New models and Reset to Defaults use these values.",
+      );
+    } catch (err) {
+      setProfileNotice(errorMessage(err));
+    } finally {
+      setProfileBusy(false);
     }
   };
 
@@ -464,6 +828,141 @@ export function EnginePanel({
           startedAtMs={startedAtMs}
         />
 
+        {/* Per-model profile: what this model remembers. */}
+        <section className="space-y-1.5">
+          <SectionTitle>Model profile</SectionTitle>
+          <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-2.5 py-2">
+            <div className="flex items-center gap-1.5">
+              {profile ? (
+                <ShieldCheck className="h-3 w-3 shrink-0 text-sky-300" />
+              ) : (
+                <Sparkles className="h-3 w-3 shrink-0 text-slate-500" />
+              )}
+              <span
+                className={cn(
+                  "min-w-0 flex-1 truncate text-[10.5px] font-medium",
+                  profile ? "text-sky-200" : "text-slate-300",
+                )}
+                title={
+                  profile
+                    ? `Last updated ${new Date(
+                        profile.updated_at,
+                      ).toLocaleString()}`
+                    : "This model uses the global engine, sampling and companion settings."
+                }
+              >
+                {activePreset
+                  ? `Profile: ${activePreset}`
+                  : profile
+                    ? "Custom Profile Active"
+                    : "Using Global Defaults"}
+              </span>
+            </div>
+            <p
+              className="mt-0.5 truncate text-[9px] text-slate-600"
+              title={activeModelPath || undefined}
+            >
+              {activeModelPath
+                ? activeModelName
+                : "Select a model to start a profile"}
+            </p>
+            {activeModelPath ? (
+              <div className="mt-1.5 space-y-1">
+                <div className="flex items-center gap-1">
+                  <select
+                    value={activePreset ?? ""}
+                    onChange={(event) =>
+                      void selectPreset(event.target.value || null)
+                    }
+                    disabled={presetBusy}
+                    className="field min-w-0 flex-1 !py-1 text-[10px]"
+                    aria-label="Model profile preset"
+                  >
+                    <option value="">Default</option>
+                    {presetNames.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                  {activePreset ? (
+                    <button
+                      type="button"
+                      onClick={() => void deletePreset()}
+                      disabled={presetBusy}
+                      className="rounded-md border border-white/10 bg-white/5 p-1 text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-40"
+                      aria-label="Delete this profile preset"
+                      title="Delete this preset"
+                    >
+                      <Trash2 className="h-2.5 w-2.5" />
+                    </button>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-1">
+                  <input
+                    value={presetDraft}
+                    onChange={(event) => setPresetDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void savePreset();
+                    }}
+                    maxLength={40}
+                    placeholder="New preset name"
+                    aria-label="New preset name"
+                    className="field min-w-0 flex-1 !py-1 text-[10px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void savePreset()}
+                    disabled={presetBusy || !presetDraft.trim()}
+                    className="rounded-md border border-white/10 bg-white/5 px-1.5 py-1 text-[9px] text-slate-300 transition hover:bg-white/10 disabled:opacity-40"
+                    title="Save the current values under this name"
+                  >
+                    Save as preset
+                  </button>
+                </div>
+              </div>
+            ) : null}
+            <div className="mt-1.5 flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => void resetProfile()}
+                disabled={profileBusy || !activeModelPath}
+                className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[9px] text-slate-300 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+                title={
+                  profile
+                    ? "Delete this model's profile and restore the global defaults"
+                    : "Restore the global defaults for this model"
+                }
+              >
+                {profileBusy ? (
+                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                ) : (
+                  <Trash2 className="h-2.5 w-2.5" />
+                )}
+                Reset to Defaults
+              </button>
+              <button
+                type="button"
+                onClick={() => void promoteProfile()}
+                disabled={!activeModelPath || profileBusy}
+                className="inline-flex items-center gap-1 rounded-md border border-acid-400/20 bg-acid-400/5 px-1.5 py-0.5 text-[9px] text-acid-200 transition hover:bg-acid-400/10 disabled:cursor-not-allowed disabled:opacity-40"
+                title="Make these values the baseline for new models"
+              >
+                <Save className="h-2.5 w-2.5" />
+                Save as Global Default
+              </button>
+            </div>
+            {profileNotice ? (
+              <p
+                className="mt-1.5 text-[9px] leading-4 text-slate-400"
+                role="status"
+              >
+                {profileNotice}
+              </p>
+            ) : null}
+          </div>
+        </section>
+
         {/* Shared: engine switch and live status. */}
         <section className="space-y-2">
           <SectionTitle>Engine</SectionTitle>
@@ -552,6 +1051,13 @@ export function EnginePanel({
         {/* Shared: capability-aware sampling. */}
         <section className="space-y-3">
           <SectionTitle>Sampling</SectionTitle>
+          {profileOverrideCount > 0 ? (
+            <p className="text-[9px] leading-4 text-sky-300/80" role="status">
+              {profileOverrideCount} value
+              {profileOverrideCount === 1 ? "" : "s"} come from this model's
+              profile. The others use your global sampling.
+            </p>
+          ) : null}
           <div className="sampling-stack">
             <div className="param-slot" data-param="temperature">
               <Slider
@@ -560,9 +1066,11 @@ export function EnginePanel({
                 min={0}
                 max={2}
                 step={0.05}
-                onChange={(value) => onUpdate("temperature", value)}
+                onChange={(value) => updateSampling("temperature", value)}
                 leftHint="0 · greedy"
                 rightHint="2 · wild"
+                badge={overrideBadge("temperature")}
+                badgeTitle={overrideTitle}
               />
             </div>
             <div className="param-slot" data-param="top_p">
@@ -572,9 +1080,11 @@ export function EnginePanel({
                 min={0}
                 max={1}
                 step={0.01}
-                onChange={(value) => onUpdate("topP", value)}
+                onChange={(value) => updateSampling("topP", value)}
                 leftHint="0 · narrow"
                 rightHint="1 · full"
+                badge={overrideBadge("topP")}
+                badgeTitle={overrideTitle}
               />
             </div>
             <div className="param-slot" data-param="top_k">
@@ -585,10 +1095,12 @@ export function EnginePanel({
                 max={100}
                 step={1}
                 formatValue={(value) => String(Math.round(value))}
-                onChange={(value) => onUpdate("topK", Math.round(value))}
+                onChange={(value) => updateSampling("topK", Math.round(value))}
                 leftHint="1 · narrowest"
                 rightHint="100 · widest"
                 description="How many of the most likely tokens survive sampling. Sent as the integer top_k field."
+                badge={overrideBadge("topK")}
+                badgeTitle={overrideTitle}
               />
             </div>
             <div className="param-slot" data-param="min_p">
@@ -598,11 +1110,13 @@ export function EnginePanel({
                 min={0}
                 max={0.5}
                 step={0.005}
-                onChange={(value) => onUpdate("minP", value)}
+                onChange={(value) => updateSampling("minP", value)}
                 formatValue={(value) => value.toFixed(3)}
                 leftHint="0 · keep all"
                 rightHint="0.5 · keep likely"
                 description="Drops tokens below this fraction of the top token's probability."
+                badge={overrideBadge("minP")}
+                badgeTitle={overrideTitle}
               />
             </div>
             <div className="param-slot" data-param="repeat_penalty">
@@ -612,22 +1126,34 @@ export function EnginePanel({
                 min={0.8}
                 max={1.8}
                 step={0.01}
-                onChange={(value) => onUpdate("repeatPenalty", value)}
+                onChange={(value) => updateSampling("repeatPenalty", value)}
                 leftHint="0.8 · permissive"
                 rightHint="1.8 · strict"
+                badge={overrideBadge("repeatPenalty")}
+                badgeTitle={overrideTitle}
               />
             </div>
             <div
               className="param-slot flex items-center justify-between gap-2"
               data-param="max_tokens"
             >
-              <span className="text-xs font-medium text-slate-300">
-                Max reply
+              <span className="flex items-center gap-1.5">
+                <span className="text-xs font-medium text-slate-300">
+                  Max reply
+                </span>
+                {overrideBadge("maxTokens") ? (
+                  <span
+                    title={overrideTitle}
+                    className="rounded border border-sky-400/25 bg-sky-400/10 px-1 py-0.5 text-[8px] text-sky-300"
+                  >
+                    from profile
+                  </span>
+                ) : null}
               </span>
               <select
                 value={preferences.maxTokens ?? 0}
                 onChange={(event) =>
-                  onUpdate(
+                  updateSampling(
                     "maxTokens",
                     Number(event.target.value) > 0
                       ? Number(event.target.value)

@@ -24,6 +24,13 @@ import { usePersonas } from "../../hooks/usePersonas";
 import { useSettings } from "../../hooks/useSettings";
 import { api } from "../../lib/api";
 import {
+  isSamplingKey,
+  mergeEnginePreferences,
+  profileSampling,
+  SAMPLING_KEYS,
+  withSamplingOverride,
+} from "../../lib/modelSampling";
+import {
   HANDOFF_RESUME_PROMPT,
   handoffBannerState,
   isHandoffResumeChat,
@@ -67,11 +74,13 @@ import type {
   Citation,
   CompanionPairing,
   EngineKind,
+  EnginePreferences,
   KnowledgeCollection,
   LibraryModel,
   LocalModel,
   McpServerConfig,
   RagChunk,
+  SamplingOverrides,
   StorageBenchmark,
   WhisperStatus,
 } from "../../types";
@@ -155,7 +164,74 @@ export function ChatView({
     settings?.whisper_model,
     settings?.whisper_language,
   ]);
-  const { preferences, update, setPreferences } = useEnginePreferences();
+  const {
+    preferences: globalPreferences,
+    update: updateGlobal,
+    setPreferences: setGlobalPreferences,
+  } = useEnginePreferences();
+  // A model profile's sampling values layer over the global ones. The global
+  // values are never overwritten, so an untuned model or a reset profile shows
+  // them again.
+  const [samplingOverrides, setSamplingOverrides] =
+    useState<SamplingOverrides | null>(null);
+  const preferences = useMemo(
+    () => mergeEnginePreferences(globalPreferences, samplingOverrides),
+    [globalPreferences, samplingOverrides],
+  );
+  const loadedProfileFor = useRef<string | null>(null);
+
+  // Load the active model's sampling overrides whenever the selected model
+  // changes. No profile means no overrides, so the global values apply.
+  useEffect(() => {
+    const path =
+      (
+        engine.selected === "llama"
+          ? settings?.llama_model_path
+          : settings?.model_path
+      )?.trim() ?? "";
+    if (!path) {
+      loadedProfileFor.current = null;
+      setSamplingOverrides(null);
+      return;
+    }
+    if (loadedProfileFor.current === path) return;
+    loadedProfileFor.current = path;
+    setSamplingOverrides(null);
+    let cancelled = false;
+    void api
+      .getModelProfile(path)
+      .then((profile) => {
+        if (cancelled || loadedProfileFor.current !== path) return;
+        setSamplingOverrides(profileSampling(profile));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [engine.selected, settings?.llama_model_path, settings?.model_path]);
+
+  /** A sampling edit goes to the model's profile when it has one; otherwise it
+   * changes the global value that every untuned model uses. */
+  const update = useCallback(
+    <K extends keyof EnginePreferences>(key: K, value: EnginePreferences[K]) => {
+      if (samplingOverrides !== null && isSamplingKey(key)) {
+        setSamplingOverrides((previous) =>
+          withSamplingOverride(previous, key, value as number | null),
+        );
+        return;
+      }
+      updateGlobal(key, value);
+    },
+    [samplingOverrides, updateGlobal],
+  );
+
+  /** Promote the effective sampling values to the global defaults. */
+  const promoteGlobalSampling = useCallback(() => {
+    for (const key of SAMPLING_KEYS) {
+      updateGlobal(key, preferences[key]);
+    }
+  }, [preferences, updateGlobal]);
+
   const agent = useAgentPreferences();
   const memory = useMemory();
 
@@ -603,7 +679,9 @@ export function ChatView({
       setSwitchingModel(true);
       setModelError(null);
       try {
-        await save({ model_path: path });
+        // Activation applies the target's profile or the global baseline. A
+        // plain path save would leave the previous model's values in place.
+        adoptSettings(await api.activateLocalModel(path));
         await loadModels();
         if (engine.snapshot.pid !== null) await engine.stop();
         await engine.switchTo("janas");
@@ -613,7 +691,7 @@ export function ChatView({
         setSwitchingModel(false);
       }
     },
-    [engine, loadModels, save, settings],
+    [adoptSettings, engine, loadModels, settings],
   );
 
   const chooseLlamaModel = useCallback(
@@ -880,10 +958,13 @@ export function ChatView({
       if (!settings) return;
       try {
         await save(runtime);
-        setPreferences((previous) => ({
+        setGlobalPreferences((previous) => ({
           ...DEFAULT_ENGINE_PREFERENCES,
           internet: previous.internet,
         }));
+        // The reset also clears a model's sampling overrides, so the fresh
+        // global values are what the panel shows.
+        setSamplingOverrides(null);
         chat.setSessionSystemPrompt(null);
         setDefaultSystemPrompt("");
       } catch (err) {
@@ -894,16 +975,34 @@ export function ChatView({
       chat,
       save,
       setDefaultSystemPrompt,
-      setPreferences,
+      setGlobalPreferences,
       settings,
     ],
   );
 
   const switchEngine = useCallback(
     async (kind: EngineKind) => {
+      // Re-apply the target engine's model profile (or the global baseline)
+      // before the switch. Otherwise the engine that was running leaves its
+      // values behind for the model the other engine loads next.
+      const path = (
+        kind === "llama" ? settings?.llama_model_path : settings?.model_path
+      )?.trim();
+      if (path) {
+        try {
+          adoptSettings(await api.activateLocalModel(path));
+        } catch {
+          // A missing file must not block the switch; the engine reports it.
+        }
+      }
       await engine.switchTo(kind);
     },
-    [engine],
+    [
+      adoptSettings,
+      engine,
+      settings?.llama_model_path,
+      settings?.model_path,
+    ],
   );
 
   const configuredContextMax =
@@ -1923,6 +2022,7 @@ export function ChatView({
         collapsed={engineCollapsed}
         onToggle={() => setEngineCollapsed((value) => !value)}
         preferences={preferences}
+        globalPreferences={globalPreferences}
         onUpdate={update}
         settings={settings}
         activeEngine={engine.selected}
@@ -1936,6 +2036,10 @@ export function ChatView({
         onOpenModelLibrary={onOpenModelLibrary}
         onSwitchEngine={switchEngine}
         onApplyEngineSettings={applyEngineSettings}
+        onAdoptSettings={adoptSettings}
+        samplingOverrides={samplingOverrides}
+        onSamplingOverridesChange={setSamplingOverrides}
+        onPromoteGlobalSampling={promoteGlobalSampling}
         onRefreshSettings={refreshSettings}
         onRestartEngine={restartEngine}
         onReset={resetEnginePanel}

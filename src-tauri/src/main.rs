@@ -65,8 +65,15 @@ fn get_settings(store: State<'_, Arc<SettingsStore>>) -> AppSettings {
 #[tauri::command]
 fn save_settings(
     store: State<'_, Arc<SettingsStore>>,
-    next: AppSettings,
+    mut next: AppSettings,
 ) -> AppResult<AppSettings> {
+    // Model profiles have their own commands and their own writer. A webview
+    // snapshot taken before a profile write must never delete it.
+    let current = store.get();
+    next.model_profiles = current.model_profiles;
+    next.default_profile = current.default_profile;
+    next.model_presets = current.model_presets;
+    next.active_presets = current.active_presets;
     store.save(next)
 }
 
@@ -818,6 +825,16 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            settings::get_model_profile,
+            settings::save_model_profile,
+            settings::reset_model_profile,
+            settings::list_model_profiles,
+            settings::save_global_default_profile,
+            settings::list_model_presets,
+            settings::save_model_preset,
+            settings::activate_model_preset,
+            settings::delete_model_preset,
+            settings::activate_local_model,
             probe_binary,
             scan_local_models,
             inspect_gguf_model,

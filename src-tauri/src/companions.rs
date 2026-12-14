@@ -2797,6 +2797,7 @@ pub fn persist_live_lora_scales(
             bundle.updated_at_ms = now_ms();
         }
     }
+    settings.sync_profile_companions(main_model_path);
     store.save(settings)
 }
 
@@ -2830,6 +2831,7 @@ pub fn save_model_bundle(
     }
     settings.active_bundle_id = bundle.id.clone();
     apply_bundle(&mut settings, &bundle)?;
+    settings.sync_profile_companions(&bundle.main_model_path);
     store.save(settings)
 }
 
@@ -2859,7 +2861,8 @@ pub fn apply_model_bundle(
         .cloned()
         .ok_or_else(|| AppError::message("That model bundle no longer exists."))?;
     apply_bundle(&mut settings, &bundle)?;
-    settings.active_bundle_id = bundle.id;
+    settings.active_bundle_id = bundle.id.clone();
+    settings.sync_profile_companions(&bundle.main_model_path);
     store.save(settings)
 }
 
@@ -2868,8 +2871,13 @@ pub fn apply_model_bundle(
 /// Every caller that activates a GGUF goes through here: a saved bundle is
 /// re-applied in one step, and a model without one drops the previous model's
 /// projector, draft and MTP head. Without that, llama.cpp either loads another
-/// model's vision projector or exits on a draft it cannot pair.
-pub fn select_llama_model(settings: &mut AppSettings, path: &str) -> AppResult<()> {
+/// model's vision projector or exits on a draft it cannot pair. A model with a
+/// settings profile then applies that profile on top, so the projector, draft
+/// and LoRAs the model remembers win over whatever the bundle held.
+///
+/// Returns the non-blocking warnings the caller should show (for example a
+/// companion file that was deleted from disk).
+pub fn select_llama_model(settings: &mut AppSettings, path: &str) -> AppResult<Vec<String>> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(AppError::message("Choose a .gguf model to load."));
@@ -2893,7 +2901,8 @@ pub fn select_llama_model(settings: &mut AppSettings, path: &str) -> AppResult<(
         let before = settings.clone();
         if apply_bundle(settings, &bundle).is_ok() {
             settings.active_bundle_id = bundle.id;
-            return Ok(());
+            let warnings = settings.apply_profile_or_baseline(&main_text);
+            return Ok(warnings);
         }
         // A saved bundle can outlive a projector or draft file the user
         // deleted. Loading the main model still beats refusing the primary
@@ -2901,16 +2910,17 @@ pub fn select_llama_model(settings: &mut AppSettings, path: &str) -> AppResult<(
         // the Library then shows the missing companion and the pairing drawer
         // can repair it.
         *settings = before;
-        settings.llama_model_path = main_text;
+        settings.llama_model_path = main_text.clone();
         clear_llama_companions(settings);
-        return Ok(());
+        let warnings = settings.apply_profile_or_baseline(&main_text);
+        return Ok(warnings);
     }
 
-    settings.llama_model_path = main_text;
+    settings.llama_model_path = main_text.clone();
     if !same_model {
         clear_llama_companions(settings);
     }
-    Ok(())
+    Ok(settings.apply_profile_or_baseline(&main_text))
 }
 
 /// Drop companion paths that belong to another main model.
@@ -2924,14 +2934,19 @@ fn clear_llama_companions(settings: &mut AppSettings) {
 }
 
 /// Activate a GGUF for llama.cpp from the UI (Library, composer model picker).
+/// The model's profile, when one exists, is applied before the supervisor
+/// launches the engine.
 #[tauri::command]
 pub fn choose_llama_model(
+    app: tauri::AppHandle,
     store: State<'_, std::sync::Arc<SettingsStore>>,
     path: String,
 ) -> AppResult<AppSettings> {
     let mut settings = store.get();
-    select_llama_model(&mut settings, &path)?;
-    store.save(settings)
+    let warnings = select_llama_model(&mut settings, &path)?;
+    let saved = store.save(settings)?;
+    crate::settings::emit_profile_notices(&app, &warnings);
+    Ok(saved)
 }
 
 /// One-click pairing used by the composer guardrail and the library drawer.
@@ -3005,6 +3020,7 @@ pub fn pair_model_companions(
     }
     settings.active_bundle_id = bundle.id.clone();
     apply_bundle(&mut settings, &bundle)?;
+    settings.sync_profile_companions(&bundle.main_model_path);
     store.save(settings)
 }
 
