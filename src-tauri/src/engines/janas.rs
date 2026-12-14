@@ -53,7 +53,7 @@ impl JanasRunner {
         let path = Self::binary_candidate(app, settings)?;
         let managed_bin = super::managed_bin_dir(app)?;
         let output = run_cli_probe(&path, Some(&managed_bin)).await?;
-        let (layout, mut warnings) = janas_layout(&output, settings);
+        let (layout, mut warnings) = janas_layout(&output);
         if output.version_line.is_none() {
             warnings.push(
                 "Janas did not report a version; the launcher will use the native flag layout and keep unknown options out of the command."
@@ -86,47 +86,66 @@ impl JanasRunner {
             return effective;
         };
 
-        if layout.ctx_flag == "--ctx-size"
-            && !extra.iter().any(|argument| argument == "--ctx-size")
-        {
+        if layout.ctx_flag == "--ctx-size" && !has_flag(&extra, "--ctx-size") {
             extra.push("--ctx-size".into());
             extra.push(settings.ctx_size.clamp(512, 1_048_576).to_string());
         }
-        if layout.ssd_streaming
-            && settings.ssd_streaming
-            && !extra.iter().any(|argument| argument == "--ssd-streaming")
-        {
-            extra.push("--ssd-streaming".into());
-        }
-        if layout.ssd_cache {
-            let cache = settings.ssd_cache_dir.trim();
-            if !cache.is_empty()
-                && !extra
-                    .iter()
-                    .any(|argument| argument == "--ssd-cache-dir")
+
+        // Janas keeps its own files in `--cache-dir`: what it learns about
+        // this machine and its models, the NPU graphs and the GPU's
+        // self-check. The flag arrived in v2026.12.10 together with
+        // JANAS_CACHE_DIR, so a build whose help does not list the flag still
+        // gets the directory through the environment.
+        let cache = settings.janas_cache_dir.trim();
+        if !cache.is_empty() && !has_flag(&extra, "--cache-dir") {
+            let path = settings::expand_home(cache)
+                .to_string_lossy()
+                .to_string();
+            if layout.cache_dir {
+                extra.push("--cache-dir".into());
+                extra.push(path);
+            } else if !effective
+                .launch_env
+                .iter()
+                .any(|(name, _)| name == "JANAS_CACHE_DIR")
             {
-                extra.push("--ssd-cache-dir".into());
-                extra.push(
-                    settings::expand_home(cache)
-                        .to_string_lossy()
-                        .to_string(),
-                );
+                effective.launch_env.push(("JANAS_CACHE_DIR".into(), path));
             }
         }
+
+        // `/metrics` is only served with `--monitor`; the telemetry monitor
+        // reads the same counters the engine's own page shows.
+        if layout.monitor && !has_flag(&extra, "--monitor") {
+            extra.push("--monitor".into());
+        }
+
         effective.extra_args = shell_words::join(&extra);
         effective
     }
+}
+
+/// True when the arguments already set `flag`, in either the `--flag value`
+/// or the `--flag=value` spelling.
+fn has_flag(arguments: &[String], flag: &str) -> bool {
+    arguments.iter().any(|argument| {
+        argument == flag
+            || argument
+                .strip_prefix(flag)
+                .is_some_and(|rest| rest.starts_with('='))
+    })
 }
 
 #[derive(Debug, Clone)]
 struct JanasLayout {
     adapter: String,
     ctx_flag: &'static str,
-    ssd_streaming: bool,
-    ssd_cache: bool,
+    /// The build advertises `--cache-dir` (Janas v2026.12.10 and later).
+    cache_dir: bool,
+    /// The build advertises `--monitor`, which also serves `/metrics`.
+    monitor: bool,
 }
 
-fn janas_layout(output: &ProbeOutput, settings: &AppSettings) -> (JanasLayout, Vec<String>) {
+fn janas_layout(output: &ProbeOutput) -> (JanasLayout, Vec<String>) {
     let help = output.help_text.as_str();
     let mut warnings = Vec::new();
     let ctx_flag = if advertises(help, "--ctx-size") {
@@ -134,21 +153,9 @@ fn janas_layout(output: &ProbeOutput, settings: &AppSettings) -> (JanasLayout, V
     } else {
         "--ctx"
     };
-    let ssd_streaming = advertises(help, "--ssd-streaming");
-    let ssd_cache = advertises(help, "--ssd-cache-dir");
+    let cache_dir = advertises(help, "--cache-dir");
+    let monitor = advertises(help, "--monitor");
 
-    if settings.ssd_streaming && !ssd_streaming {
-        warnings.push(
-            "This Janas build does not advertise `--ssd-streaming`; the SSD streaming toggle will be ignored."
-                .into(),
-        );
-    }
-    if !settings.ssd_cache_dir.trim().is_empty() && !ssd_cache {
-        warnings.push(
-            "This Janas build does not advertise `--ssd-cache-dir`; the cache directory will be ignored."
-                .into(),
-        );
-    }
     if !help.trim().is_empty() && !advertises(help, "--cache") {
         warnings.push(
             "This Janas build did not advertise `--cache`; the expert-cache size setting may be ignored."
@@ -160,8 +167,8 @@ fn janas_layout(output: &ProbeOutput, settings: &AppSettings) -> (JanasLayout, V
         JanasLayout {
             adapter: "janas-server/native".into(),
             ctx_flag,
-            ssd_streaming,
-            ssd_cache,
+            cache_dir,
+            monitor,
         },
         warnings,
     )
@@ -177,6 +184,7 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
         let (_output, layout, probe) = self.probe_full(app, settings).await?;
         let effective = Self::effective_settings(app, settings, &layout);
         let context_window = effective.ctx_size.clamp(512, 1_048_576);
+        let api_key = effective.api_key.trim().to_string();
         let engine = self.engine.clone();
         let app_for_start = app.clone();
         let snapshot = tokio::task::spawn_blocking(move || engine.start(&app_for_start, &effective))
@@ -201,7 +209,8 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
             mmproj_path: None,
             started_at_ms: snapshot.started_at_ms.unwrap_or_else(now_ms),
             probe,
-            metrics_enabled: false,
+            metrics_enabled: layout.monitor,
+            api_key,
             // Janas owns its own device selection; the GPU ladder is llama-only.
             fallbacks: Vec::new(),
             exit_rx: None,
@@ -225,7 +234,14 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
         app: &AppHandle<R>,
         launch: EngineLaunch,
     ) -> AppResult<()> {
-        let mut previous: Option<(Instant, u64, u64)> = None;
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let metrics_url = format!("http://{}:{}/metrics", launch.host, launch.port);
+        let api_key = launch.api_key.clone();
+        let mut previous: Option<(Instant, u64, u64, u64)> = None;
+
         loop {
             if !pid_alive(launch.pid) {
                 if let Some(supervisor) = supervisor_handle(app) {
@@ -235,37 +251,183 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
             }
 
             let now = Instant::now();
+            let metrics = if launch.metrics_enabled {
+                fetch_metrics(&client, &metrics_url, &api_key).await
+            } else {
+                JanasMetrics::default()
+            };
             let (read_bytes, read_ops, rss_bytes) = process_counters(launch.pid);
-            let (read_bytes_per_sec, read_ops_per_sec) =
-                if let Some((at, last_read, last_ops)) = previous {
+            let (tokens_per_second, read_bytes_per_sec, read_ops_per_sec) =
+                if let Some((at, last_predicted, last_read, last_ops)) = previous {
                     let seconds = now.duration_since(at).as_secs_f64().max(0.001);
                     (
+                        metrics
+                            .predicted_tokens
+                            .saturating_sub(last_predicted) as f64
+                            / seconds,
                         read_bytes.saturating_sub(last_read) as f64 / seconds,
                         read_ops.saturating_sub(last_ops) as f64 / seconds,
                     )
                 } else {
-                    (0.0, 0.0)
+                    (0.0, 0.0, 0.0)
                 };
-            previous = Some((now, read_bytes, read_ops));
+            previous = Some((now, metrics.predicted_tokens, read_bytes, read_ops));
 
             let _ = app.emit(
                 "engine://telemetry",
                 EngineTelemetry {
                     engine: EngineKind::Janas,
                     pid: Some(launch.pid),
-                    tokens_per_second: 0.0,
-                    prompt_tokens_total: 0,
-                    completion_tokens_total: 0,
+                    tokens_per_second: round2(tokens_per_second),
+                    prompt_tokens_total: metrics.prompt_tokens,
+                    completion_tokens_total: metrics.predicted_tokens,
                     kv_cache_usage: 0.0,
                     read_bytes_per_sec: read_bytes_per_sec.round() as u64,
                     read_ops_per_sec: read_ops_per_sec.round() as u64,
                     rss_bytes,
+                    replies_total: metrics.replies,
+                    expert_cache_bytes: metrics.cache_bytes,
+                    expert_cache_hit_ratio: metrics.hit_ratio,
+                    expert_preload_done: metrics.preload_done,
+                    expert_preload_total: metrics.preload_total,
+                    gpu_tier_bytes: metrics.tier_bytes,
                     sampled_at_ms: now_ms(),
                 },
             );
 
             tokio::time::sleep(Duration::from_millis(1_500)).await;
         }
+    }
+}
+
+/// The subset of `GET /metrics` this app shows. Janas writes Prometheus text
+/// with the `janas:` prefix once `--monitor` is set.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct JanasMetrics {
+    replies: u64,
+    prompt_tokens: u64,
+    predicted_tokens: u64,
+    cache_bytes: u64,
+    hit_ratio: f64,
+    preload_done: u64,
+    preload_total: u64,
+    tier_bytes: u64,
+}
+
+async fn fetch_metrics(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+) -> JanasMetrics {
+    let mut request = client.get(url).timeout(Duration::from_secs(2));
+    if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key.trim());
+    }
+    let Ok(response) = request.send().await else {
+        return JanasMetrics::default();
+    };
+    if !response.status().is_success() {
+        return JanasMetrics::default();
+    }
+    let Ok(text) = response.text().await else {
+        return JanasMetrics::default();
+    };
+    parse_metrics(&text)
+}
+
+fn parse_metrics(text: &str) -> JanasMetrics {
+    let mut metrics = JanasMetrics::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(name) = parts.next().and_then(|name| name.strip_prefix("janas:")) else {
+            continue;
+        };
+        let Some(value) = parts.next().and_then(|value| value.parse::<f64>().ok()) else {
+            continue;
+        };
+        let value = value.max(0.0);
+        match name {
+            "replies_total" => metrics.replies = value as u64,
+            "prompt_tokens_total" => metrics.prompt_tokens = value as u64,
+            "tokens_predicted_total" => metrics.predicted_tokens = value as u64,
+            "expert_cache_bytes" => metrics.cache_bytes = value as u64,
+            "expert_cache_hit_ratio" => metrics.hit_ratio = value.clamp(0.0, 1.0),
+            "expert_preload_done" => metrics.preload_done = value as u64,
+            "expert_preload_total" => metrics.preload_total = value as u64,
+            "gpu_tier_bytes" => metrics.tier_bytes = value as u64,
+            _ => {}
+        }
+    }
+    metrics
+}
+
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_prometheus_counters_with_the_janas_prefix() {
+        let text = "# HELP janas:replies_total Replies\n# TYPE janas:replies_total counter\njanas:replies_total 7\njanas:prompt_tokens_total 1200\njanas:tokens_predicted_total 340\njanas:expert_cache_bytes 8589934592\njanas:expert_cache_hit_ratio 0.9375\njanas:expert_preload_done 900\njanas:expert_preload_total 1000\njanas:gpu_tier_bytes 1073741824\n# a comment\nllama:prompt_tokens_total 99\n";
+        let metrics = parse_metrics(text);
+        assert_eq!(metrics.replies, 7);
+        assert_eq!(metrics.prompt_tokens, 1_200);
+        assert_eq!(metrics.predicted_tokens, 340);
+        assert_eq!(metrics.cache_bytes, 8_589_934_592);
+        assert!((metrics.hit_ratio - 0.9375).abs() < f64::EPSILON);
+        assert_eq!(metrics.preload_done, 900);
+        assert_eq!(metrics.preload_total, 1_000);
+        assert_eq!(metrics.tier_bytes, 1_073_741_824);
+    }
+
+    #[test]
+    fn an_empty_or_foreign_metrics_body_is_zeroed() {
+        assert_eq!(parse_metrics(""), JanasMetrics::default());
+        assert_eq!(
+            parse_metrics("llama:prompt_tokens_total 5\njanas:unknown 4\n"),
+            JanasMetrics::default()
+        );
+    }
+
+    #[test]
+    fn only_flags_the_build_lists_are_used() {
+        let native = ProbeOutput {
+            help_text: "--ctx-size --cache-dir --monitor --cache".into(),
+            ..ProbeOutput::default()
+        };
+        let (layout, warnings) = janas_layout(&native);
+        assert!(layout.cache_dir);
+        assert!(layout.monitor);
+        assert!(warnings.is_empty());
+
+        let legacy = ProbeOutput {
+            help_text: "--ctx --cache".into(),
+            ..ProbeOutput::default()
+        };
+        let (layout, _) = janas_layout(&legacy);
+        assert_eq!(layout.ctx_flag, "--ctx");
+        assert!(!layout.cache_dir);
+        assert!(!layout.monitor);
+    }
+
+    #[test]
+    fn extra_arguments_win_over_the_adapter() {
+        let arguments = vec![
+            "--cache-dir=/models/cache".to_string(),
+            "--monitor".to_string(),
+            "--ctx-size".to_string(),
+        ];
+        assert!(has_flag(&arguments, "--cache-dir"));
+        assert!(has_flag(&arguments, "--monitor"));
+        assert!(has_flag(&arguments, "--ctx-size"));
+        assert!(!has_flag(&arguments, "--cache"));
     }
 }
 

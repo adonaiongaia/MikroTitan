@@ -152,8 +152,7 @@ interface EngineForm {
   llama_direct_cpu_moe: boolean;
   llama_cpu_threads: number;
   llama_extra_args: string;
-  ssd_streaming: boolean;
-  ssd_cache_dir: string;
+  janas_cache_dir: string;
 }
 
 function formFrom(settings: AppSettings | null): EngineForm {
@@ -188,8 +187,7 @@ function formFrom(settings: AppSettings | null): EngineForm {
     llama_direct_cpu_moe: settings?.llama_direct_cpu_moe ?? false,
     llama_cpu_threads: settings?.llama_cpu_threads ?? 0,
     llama_extra_args: settings?.llama_extra_args ?? "",
-    ssd_streaming: settings?.ssd_streaming ?? false,
-    ssd_cache_dir: settings?.ssd_cache_dir ?? "",
+    janas_cache_dir: settings?.janas_cache_dir ?? "",
   };
 }
 
@@ -1889,22 +1887,18 @@ function JanasEngineSection({
           engine to apply them.
         </p>
 
-        <SectionTitle>SSD streaming</SectionTitle>
-        <Toggle
-          checked={form.ssd_streaming}
-          onChange={(value) => update("ssd_streaming", value)}
-          label="SSD streaming"
-          description="Passed only when the probed Janas build advertises --ssd-streaming; otherwise the adapter keeps it out of the command."
-        />
+        <SectionTitle>Engine cache</SectionTitle>
         <TextField
-          label="SSD cache directory"
-          value={form.ssd_cache_dir}
-          onChange={(value) => update("ssd_cache_dir", value)}
-          placeholder="optional cache path for streamed experts"
+          label="Cache directory"
+          value={form.janas_cache_dir}
+          onChange={(value) => update("janas_cache_dir", value)}
+          placeholder="optional path for Janas's own files"
         />
         <p className="text-[9px] leading-4 text-slate-600">
-          Cache streamed experts on a fast local disk. Leave it empty to use
-          Janas's own default location.
+          Where Janas keeps what it learns about this machine and its models:
+          tuning data, NPU graphs and the GPU's self-check. Passed as
+          --cache-dir, or JANAS_CACHE_DIR on builds without the flag. Empty
+          uses ~/.cache/janas.
         </p>
       </EngineCard>
 
@@ -2039,16 +2033,22 @@ function JanasEngineSection({
           telemetry
             ? [
                 {
-                  label: "SSD read",
-                  value: `${formatBytes(telemetry.read_bytes_per_sec)}/s`,
+                  label: "Tokens/s",
+                  value: telemetry.tokens_per_second.toFixed(1),
                 },
                 {
-                  label: "IOPS",
-                  value: telemetry.read_ops_per_sec.toLocaleString(),
+                  label: "Expert hit",
+                  value:
+                    telemetry.expert_cache_hit_ratio > 0
+                      ? `${Math.round(telemetry.expert_cache_hit_ratio * 100)}%`
+                      : "—",
                 },
                 {
-                  label: "KV cache",
-                  value: `${Math.round(telemetry.kv_cache_usage * 100)}%`,
+                  label: "Card experts",
+                  value:
+                    telemetry.gpu_tier_bytes > 0
+                      ? formatBytes(telemetry.gpu_tier_bytes)
+                      : "—",
                 },
               ]
             : null

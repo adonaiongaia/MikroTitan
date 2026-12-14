@@ -752,9 +752,9 @@ fn target_launch_settings(
             settings.mtp_mode = "auto".into();
             settings.mtp_path = String::new();
             settings.draft_path = String::new();
-            if !base.ssd_cache_dir.trim().is_empty() {
+            if !base.janas_cache_dir.trim().is_empty() {
                 warnings.push(
-                    "The global Janas SSD cache directory is active. A cold run may read pages left by an earlier run, so clear the cache directory in Settings when a true cold measurement matters."
+                    "The global Janas cache directory is active. A cold run may reuse what an earlier run wrote there, so clear the cache directory in Settings when a true cold measurement matters."
                         .into(),
                 );
             }
@@ -2076,8 +2076,7 @@ mod real_suite {
         settings.mtp_mode = "auto".into();
         settings.mtp_path.clear();
         settings.draft_path.clear();
-        settings.ssd_streaming = false;
-        settings.ssd_cache_dir.clear();
+        settings.janas_cache_dir.clear();
         settings.llama_mmproj_path.clear();
         settings.llama_mtp_path.clear();
         settings.llama_loras.clear();

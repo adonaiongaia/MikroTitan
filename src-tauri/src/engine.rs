@@ -201,6 +201,10 @@ pub struct EngineManager {
     cancelled: Mutex<HashMap<String, Arc<AtomicBool>>>,
     approvals: Mutex<HashMap<String, oneshot::Sender<ChatApproval>>>,
     http: reqwest::Client,
+    /// True once this launch printed a `janas-server: state:` line. From then
+    /// on the log words are only a fallback for older builds and must not
+    /// override the engine's own state machine.
+    explicit_state: AtomicBool,
 }
 
 impl EngineManager {
@@ -222,6 +226,7 @@ impl EngineManager {
             cancelled: Mutex::new(HashMap::new()),
             approvals: Mutex::new(HashMap::new()),
             http,
+            explicit_state: AtomicBool::new(false),
         }
     }
 
@@ -279,6 +284,14 @@ impl EngineManager {
         self.publish(app);
     }
 
+    fn mark_explicit_state(&self) {
+        self.explicit_state.store(true, Ordering::Relaxed);
+    }
+
+    fn has_explicit_state(&self) -> bool {
+        self.explicit_state.load(Ordering::Relaxed)
+    }
+
     /// Promote the state only forward (Indexing → Loading → Ready) so a noisy
     /// server log line cannot overwrite a later stage.
     fn note_status<R: Runtime>(&self, app: &AppHandle<R>, status: EngineStatus, detail: &str) {
@@ -306,6 +319,7 @@ impl EngineManager {
         if self.is_running() {
             return Ok(self.snapshot());
         }
+        self.explicit_state.store(false, Ordering::Relaxed);
 
         let binary = settings::resolve_binary(&settings.engine_path)
             .ok_or_else(|| AppError::BinaryNotFound {
@@ -1246,8 +1260,37 @@ fn spawn_log_reader<R: Runtime>(
                     timestamp_ms: now_ms(),
                 },
             );
-            if let Some(status) = classify_log_line(&line) {
-                engine.note_status(&app, status, line.trim());
+            if let Some(state) = janas_state_line(&line) {
+                engine.mark_explicit_state();
+                match state {
+                    JanasState::Opening => engine.note_status(
+                        &app,
+                        EngineStatus::LoadingModel,
+                        "Opening the model with janas-server…",
+                    ),
+                    JanasState::Ready => {
+                        let port = engine.snapshot().port;
+                        engine.set_state(
+                            &app,
+                            EngineStatus::Ready,
+                            format!("Janas is ready on port {port}"),
+                        );
+                    }
+                    JanasState::Failed => engine.set_state(
+                        &app,
+                        EngineStatus::Disconnected,
+                        "janas-server could not open the model. Check the engine log for the reason.",
+                    ),
+                    // The exit watcher publishes the stop once the child is
+                    // gone, with its exit code.
+                    JanasState::Stopping => {}
+                }
+            } else if !engine.has_explicit_state() {
+                // Older builds print no state lines; keep the word-based
+                // fallback for them alone.
+                if let Some(status) = classify_log_line(&line) {
+                    engine.note_status(&app, status, line.trim());
+                }
             }
         }
     });
@@ -1269,9 +1312,6 @@ fn spawn_health_probe<R: Runtime>(app: AppHandle<R>, host: String, port: u16) {
             if !engine.is_running() {
                 return;
             }
-            if engine.snapshot().status == EngineStatus::Ready {
-                return;
-            }
             if let Ok(response) = client
                 .get(&url)
                 .timeout(Duration::from_secs(2))
@@ -1279,17 +1319,82 @@ fn spawn_health_probe<R: Runtime>(app: AppHandle<R>, host: String, port: u16) {
                 .await
             {
                 if response.status().is_success() && engine.is_running() {
-                    engine.set_state(
-                        &app,
-                        EngineStatus::Ready,
-                        format!("Janas is ready on {host}:{port}"),
-                    );
-                    return;
+                    // The server listens only once the model is open. `state`
+                    // and `preload` say whether it is still filling the expert
+                    // cache or calibrating; requests are answered either way.
+                    let health = response
+                        .text()
+                        .await
+                        .ok()
+                        .and_then(|text| parse_janas_health(&text))
+                        .unwrap_or_default();
+                    let detail = janas_health_detail(&health, &host, port);
+                    let snapshot = engine.snapshot();
+                    if snapshot.status != EngineStatus::Ready || snapshot.detail != detail {
+                        engine.set_state(&app, EngineStatus::Ready, detail);
+                    }
+                    if health.state == "ready" {
+                        return;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(1_000)).await;
         }
     });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JanasHealth {
+    state: String,
+    preload_done: u64,
+    preload_total: u64,
+}
+
+impl Default for JanasHealth {
+    fn default() -> Self {
+        Self {
+            state: "ready".into(),
+            preload_done: 0,
+            preload_total: 0,
+        }
+    }
+}
+
+fn parse_janas_health(text: &str) -> Option<JanasHealth> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let state = value
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .map(|state| state.trim().to_ascii_lowercase())
+        .filter(|state| !state.is_empty())
+        .unwrap_or_else(|| "ready".into());
+    let preload = value.get("preload");
+    let preload_done = preload
+        .and_then(|preload| preload.get("done"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let preload_total = preload
+        .and_then(|preload| preload.get("total"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Some(JanasHealth {
+        state,
+        preload_done,
+        preload_total,
+    })
+}
+
+fn janas_health_detail(health: &JanasHealth, host: &str, port: u16) -> String {
+    match health.state.as_str() {
+        "warming" => format!(
+            "Janas is ready on {host}:{port} and warming the expert cache ({} of {} experts preloaded). Replies are served meanwhile.",
+            health.preload_done, health.preload_total
+        ),
+        "calibrating" => format!(
+            "Janas is ready on {host}:{port} and calibrating the model for this machine. Replies are served meanwhile."
+        ),
+        _ => format!("Janas is ready on {host}:{port}"),
+    }
 }
 
 fn spawn_exit_watcher<R: Runtime>(app: AppHandle<R>, engine: Arc<EngineManager>) {
@@ -1412,6 +1517,29 @@ fn rank(status: EngineStatus) -> u8 {
         EngineStatus::Indexing => 1,
         EngineStatus::LoadingModel => 2,
         EngineStatus::Ready => 3,
+    }
+}
+
+/// The state words janas-server has printed since v2026.12.14. They are a
+/// contract with the program that starts it, unlike the older free-form log
+/// text the fallback below reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JanasState {
+    Opening,
+    Ready,
+    Failed,
+    Stopping,
+}
+
+fn janas_state_line(line: &str) -> Option<JanasState> {
+    let rest = line.trim().strip_prefix("janas-server: state:")?.trim();
+    let word = rest.split_whitespace().next()?;
+    match word {
+        "opening" => Some(JanasState::Opening),
+        "ready" => Some(JanasState::Ready),
+        "failed" => Some(JanasState::Failed),
+        "stopping" => Some(JanasState::Stopping),
+        _ => None,
     }
 }
 
@@ -2825,6 +2953,47 @@ mod tests {
             tools_schema(&[])[0]["function"]["name"],
             "save_to_memory_bank"
         );
+    }
+
+    #[test]
+    fn reads_the_state_lines_janas_prints() {
+        assert_eq!(
+            janas_state_line("janas-server: state: opening"),
+            Some(JanasState::Opening)
+        );
+        assert_eq!(
+            janas_state_line("  janas-server: state: ready  "),
+            Some(JanasState::Ready)
+        );
+        assert_eq!(
+            janas_state_line("janas-server: state: failed"),
+            Some(JanasState::Failed)
+        );
+        assert_eq!(
+            janas_state_line("janas-server: state: stopping"),
+            Some(JanasState::Stopping)
+        );
+        assert_eq!(janas_state_line("janas-server: state: unknown"), None);
+        assert_eq!(janas_state_line("loading model weights"), None);
+    }
+
+    #[test]
+    fn reads_the_health_state_and_preload_progress() {
+        let health = parse_janas_health(
+            r#"{"status":"ok","state":"warming","preload":{"done":900,"total":1000}}"#,
+        )
+        .expect("health document");
+        assert_eq!(health.state, "warming");
+        assert_eq!(health.preload_done, 900);
+        assert_eq!(health.preload_total, 1_000);
+
+        let old = parse_janas_health(r#"{"status":"ok"}"#).expect("old health document");
+        assert_eq!(old.state, "ready");
+
+        assert!(parse_janas_health("not json").is_none());
+        let detail = janas_health_detail(&health, "127.0.0.1", 8080);
+        assert!(detail.contains("900 of 1000"));
+        assert!(detail.contains("127.0.0.1:8080"));
     }
 
     #[test]

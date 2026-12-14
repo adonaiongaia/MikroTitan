@@ -4,6 +4,17 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [0.3.2] - 2026-12-14
+
+### Added
+
+- **Janas v2026.12.14 engine reports drive the panel.** The adapter reads the `janas-server: state:` lines (`opening`, `ready`, `failed`, `stopping`) the server now prints, so readiness comes from the engine instead of guessed words in the log; older builds keep the word-based fallback. `GET /health` adds the `warming` (expert-cache preload) and `calibrating` states with the preload progress, which the status line shows while replies are still served. When the probed build advertises `--monitor`, the adapter passes it and the telemetry monitor reads `GET /metrics` in Prometheus format: replies, prompt and predicted tokens, expert-cache bytes and hit ratio, the card's expert tier and the preload counters. The Janas telemetry card shows tokens/s, expert-cache hit ratio and the card's expert bytes.
+- **Janas sampling capabilities come from `/v1/models`.** The capability probe reads the `supported_parameters` and `default_sampling` keys Janas v2026.12.14 adds, and merges them over the safe defaults, so Min-P and the other advertised fields appear without an app update.
+
+### Changed
+
+- **One Janas cache directory replaces the dead SSD streaming controls.** janas-server has no `--ssd-streaming` or `--ssd-cache-dir` options, so the toggle and the warning about them are gone. Settings now offers a single **Cache directory**, passed as `--cache-dir` when the build lists it and as `JANAS_CACHE_DIR` otherwise (available since Janas v2026.12.10); it holds tuning data, NPU graphs and the GPU's self-check, and an empty value leaves `~/.cache/janas`. An existing `ssd_cache_dir` value is read into the new setting.
+
 ## [0.3.1] - 2026-12-12
 
 ### Added

@@ -1,10 +1,11 @@
 //! Sampling capability discovery for the active engine.
 //!
-//! llama.cpp exposes generation defaults at `/props`. janas-server currently
-//! exposes only the OpenAI model surface, so the same parser also understands
-//! capability metadata future Janas builds may attach to `/v1/models`. When no
-//! engine advertises a parameter, the studio returns a deliberately safe map:
-//! Min-P stays hidden while the established sampling controls remain visible.
+//! llama.cpp exposes generation defaults at `/props`. janas-server v2026.12.14
+//! lists `supported_parameters` and `default_sampling` on `/v1/models`; the
+//! same parser reads both, and keeps understanding any capability metadata a
+//! later build may attach. When no engine advertises a parameter, the studio
+//! returns a deliberately safe map: Min-P stays hidden while the established
+//! sampling controls remain visible.
 
 use std::{
     collections::BTreeMap,
@@ -328,6 +329,7 @@ fn is_capability_collection(key: &str) -> bool {
         "capabilities"
             | "supported_parameters"
             | "supported_sampling_parameters"
+            | "default_sampling"
             | "sampling_parameters"
             | "sampling"
             | "sampling_params"
@@ -512,6 +514,53 @@ mod tests {
         assert!(capabilities["min_p"]);
         assert!(capabilities["max_tokens"]);
         assert!(capabilities["top_k"]);
+    }
+
+    #[test]
+    fn janas_supported_parameters_and_default_sampling_unlock_the_panel() {
+        let value = json!({
+            "object": "list",
+            "data": [{
+                "id": "qwen3-4b",
+                "supported_parameters": [
+                    "temperature", "top_p", "top_k", "min_p",
+                    "repeat_penalty", "max_tokens", "stop"
+                ],
+                "default_sampling": {
+                    "temperature": 0.7,
+                    "top_k": 40,
+                    "top_p": 0.9,
+                    "min_p": 0.02,
+                    "repeat_penalty": 1.08
+                }
+            }]
+        });
+        let capabilities = parse_capabilities(&value, true).expect("capability map");
+        for key in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repeat_penalty",
+            "max_tokens",
+        ] {
+            assert!(capabilities[key], "{key} should be advertised");
+        }
+    }
+
+    #[test]
+    fn default_sampling_alone_names_a_capability_source() {
+        let value = json!({
+            "data": [{
+                "id": "qwen3-4b",
+                "default_sampling": { "temperature": 0.6, "min_p": 0.05 }
+            }]
+        });
+        let capabilities = parse_capabilities(&value, true).expect("capability map");
+        assert!(capabilities["temperature"]);
+        assert!(capabilities["min_p"]);
+        // Overlay keeps the safe defaults for keys the engine omits.
+        assert!(capabilities["top_p"]);
     }
 
     #[test]

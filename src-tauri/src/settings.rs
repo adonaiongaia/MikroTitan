@@ -138,10 +138,12 @@ pub struct AppSettings {
     /// `-nkvo`, "cpu" retries with `--device none`.
     #[serde(skip)]
     pub llama_launch_step: String,
-    /// Janas: request/keep the SSD streaming path when the build advertises it.
-    pub ssd_streaming: bool,
-    /// Janas: optional SSD cache directory, when the build advertises it.
-    pub ssd_cache_dir: String,
+    /// Janas: `--cache-dir` (or JANAS_CACHE_DIR) for what the engine learns
+    /// about this machine and its models, the NPU graphs and the GPU's
+    /// self-check. Empty keeps Janas's own `~/.cache/janas`. The old key is
+    /// read so an existing settings.json keeps its chosen directory.
+    #[serde(alias = "ssd_cache_dir")]
+    pub janas_cache_dir: String,
     /// Server-side default Top-K, mirrored from the sampling panel.
     pub top_k: u32,
     /// Saved (main, projector, draft) bundles. The library can activate one
@@ -235,8 +237,7 @@ impl Default for AppSettings {
             llama_update_channel: "baseline".into(),
             agent_sandbox_mode: "off".into(),
             llama_launch_step: "auto".into(),
-            ssd_streaming: false,
-            ssd_cache_dir: String::new(),
+            janas_cache_dir: String::new(),
             top_k: 40,
             model_bundles: Vec::new(),
             active_bundle_id: String::new(),
@@ -341,7 +342,7 @@ impl AppSettings {
             .as_str()
             .to_string();
         self.llama_launch_step = normalize_llama_launch_step(&self.llama_launch_step);
-        self.ssd_cache_dir = self.ssd_cache_dir.trim().to_string();
+        self.janas_cache_dir = self.janas_cache_dir.trim().to_string();
         self.hf_token = self.hf_token.trim().to_string();
         // Tokens never contain whitespace. Strip line breaks and spaces from a
         // pasted value so the HTTP header builder cannot reject it.
@@ -610,7 +611,7 @@ impl AppSettings {
             &mut self.llama_draft_path,
             &mut self.mtp_path,
             &mut self.draft_path,
-            &mut self.ssd_cache_dir,
+            &mut self.janas_cache_dir,
         ] {
             remap_path(value, legacy_data_dir, data_dir);
         }

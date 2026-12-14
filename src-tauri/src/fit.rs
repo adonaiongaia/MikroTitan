@@ -611,10 +611,6 @@ pub async fn auto_tune_for_model(
             next.ctx_size = estimate.recommended_ctx_size;
             changed.push(format!("context size → {}", estimate.recommended_ctx_size));
         }
-        if estimate.uses_ssd_streaming && !next.ssd_streaming {
-            next.ssd_streaming = true;
-            changed.push("SSD streaming → on".into());
-        }
     }
 
     // A GGUF cannot stream until it is compiled, so the raw tier sentence

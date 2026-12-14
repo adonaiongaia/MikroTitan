@@ -534,6 +534,7 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             started_at_ms: now_ms(),
             probe,
             metrics_enabled: layout.metrics,
+            api_key: settings.api_key.trim().to_string(),
             fallbacks,
             exit_rx: Some(exit_rx),
         };
@@ -639,6 +640,12 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
                 read_bytes_per_sec: read_bytes_per_sec.round() as u64,
                 read_ops_per_sec: read_ops_per_sec.round() as u64,
                 rss_bytes,
+                replies_total: 0,
+                expert_cache_bytes: 0,
+                expert_cache_hit_ratio: 0.0,
+                expert_preload_done: 0,
+                expert_preload_total: 0,
+                gpu_tier_bytes: 0,
                 sampled_at_ms: now_ms(),
             };
             let _ = app.emit("engine://telemetry", payload);

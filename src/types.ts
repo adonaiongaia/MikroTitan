@@ -51,6 +51,17 @@ export interface EngineTelemetry {
   read_bytes_per_sec: number;
   read_ops_per_sec: number;
   rss_bytes: number;
+  /** Replies the engine has finished (`janas:replies_total`). */
+  replies_total: number;
+  /** Bytes in the expert cache's slots. */
+  expert_cache_bytes: number;
+  /** Share of expert lookups found in memory, 0 to 1. */
+  expert_cache_hit_ratio: number;
+  /** Experts the background preload has loaded and the number it means to. */
+  expert_preload_done: number;
+  expert_preload_total: number;
+  /** Bytes of the card's own memory holding experts. */
+  gpu_tier_bytes: number;
   sampled_at_ms: number;
 }
 
@@ -383,8 +394,8 @@ export interface AppSettings {
   llama_update_channel: LlamaUpdateChannel;
   /** Optional OS-level isolation for the agent's shell tool. */
   agent_sandbox_mode: AgentSandboxMode;
-  ssd_streaming: boolean;
-  ssd_cache_dir: string;
+  /** Janas: --cache-dir (or JANAS_CACHE_DIR); empty keeps its own default. */
+  janas_cache_dir: string;
   top_k: number;
   /** Saved main + projector + draft bundles. */
   model_bundles: ModelBundle[];

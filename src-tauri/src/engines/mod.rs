@@ -114,8 +114,11 @@ pub struct EngineLaunch {
     pub started_at_ms: u64,
     pub probe: EngineProbe,
     /// True when the binary can expose Prometheus metrics and the adapter
-    /// enabled them. Janas reports through `/proc` only for now.
+    /// enabled them. Janas needs `--monitor` for its `/metrics` route.
     pub metrics_enabled: bool,
+    /// The key this launch passed to the engine, kept only for the private
+    /// `/metrics` scrape. It is never serialized, logged or published.
+    pub api_key: String,
     /// Fallback rungs still available for this process. The supervisor walks
     /// them only when the child exits before `/health` answers, so a binary
     /// that cannot host a GPU KV cache never leaves the app with a dead
@@ -173,6 +176,17 @@ pub struct EngineTelemetry {
     pub read_bytes_per_sec: u64,
     pub read_ops_per_sec: u64,
     pub rss_bytes: u64,
+    /// Replies the engine has finished (`janas:replies_total`).
+    pub replies_total: u64,
+    /// Bytes in the expert cache's slots (`janas:expert_cache_bytes`).
+    pub expert_cache_bytes: u64,
+    /// Share of expert lookups found in memory, 0 to 1.
+    pub expert_cache_hit_ratio: f64,
+    /// Experts the background preload has loaded and the number it means to.
+    pub expert_preload_done: u64,
+    pub expert_preload_total: u64,
+    /// Bytes of the card's own memory holding experts.
+    pub gpu_tier_bytes: u64,
     pub sampled_at_ms: u64,
 }
 
