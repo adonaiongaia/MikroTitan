@@ -57,6 +57,7 @@ import type {
   EnginePreferences,
   EngineStatus,
   EngineTelemetry,
+  CompanionPairing,
   LoraAttachment,
   ModelPresetResult,
   ModelProfile,
@@ -1224,6 +1225,8 @@ export function EnginePanel({
             form={form}
             update={update}
             telemetry={engineTelemetry}
+            modelPath={activeModelPath}
+            onOpenModelLibrary={onOpenModelLibrary}
           />
         )}
 
@@ -2005,6 +2008,10 @@ function LlamaEngineSection({
 
   return (
     <>
+      <CompanionSummary
+        modelPath={modelPath}
+        onOpenModelLibrary={onOpenModelLibrary}
+      />
       <EngineCard
         title="Engine parameters"
         icon={<SlidersHorizontal className="h-3 w-3" />}
@@ -2376,17 +2383,156 @@ function LlamaEngineSection({
   );
 }
 
+function CompanionSummary({
+  modelPath,
+  onOpenModelLibrary,
+}: {
+  modelPath: string;
+  onOpenModelLibrary: () => void;
+}) {
+  const [pairing, setPairing] = useState<CompanionPairing | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!modelPath.trim()) {
+      setPairing(null);
+      setError(null);
+      return;
+    }
+    void api
+      .inspectModelCompanions(modelPath)
+      .then((next) => {
+        if (!cancelled) {
+          setPairing(next);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPairing(null);
+          setError(errorMessage(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [modelPath]);
+
+  if (!modelPath.trim()) return null;
+  const janas = pairing?.engine === "janas" || modelPath.endsWith(".jns");
+  const vision = pairing?.main.role === "vision_main";
+  const visionLabel = !pairing
+    ? "Checking…"
+    : vision
+      ? pairing.vision.bound_path
+        ? `Vision ready · ${basename(pairing.vision.bound_path)}`
+        : "Missing vision projector"
+      : "No projector needed";
+  const mtpLabel = !pairing
+    ? "Checking…"
+    : pairing.mtp.bound_path
+      ? `MTP paired · ${basename(pairing.mtp.bound_path)}`
+      : pairing.main.nextn_layers > 0
+        ? "Built-in MTP layers"
+        : pairing.mtp.recommended
+          ? "MTP head available"
+          : "No MTP head";
+  const companionLabel = !pairing
+    ? null
+    : janas
+      ? null
+      : pairing.draft.bound_path
+        ? `Draft · ${basename(pairing.draft.bound_path)}`
+        : pairing.lora.bound.length
+          ? `LoRA ×${pairing.lora.bound.length}`
+          : null;
+  return (
+    <EngineCard title="Companions" icon={<Sparkles className="h-3 w-3" />}>
+      <div className="space-y-1.5 rounded-lg border border-white/[0.06] bg-ink-950/40 px-2.5 py-2 text-[10px]">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-slate-500">Vision</span>
+          <span
+            className={cn(
+              "truncate font-mono text-[9.5px]",
+              vision && pairing?.vision.bound_path
+                ? "text-emerald-300/90"
+                : vision && pairing
+                  ? "text-amber-300/90"
+                  : "text-slate-400",
+            )}
+          >
+            {visionLabel}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-slate-500">MTP</span>
+          <span
+            className={cn(
+              "truncate font-mono text-[9.5px]",
+              pairing?.mtp.bound_path
+                ? "text-violet-200"
+                : pairing?.mtp.recommended
+                  ? "text-violet-300/80"
+                  : "text-slate-400",
+            )}
+          >
+            {mtpLabel}
+          </span>
+        </div>
+        {companionLabel ? (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-slate-500">Speculation</span>
+            <span className="truncate font-mono text-[9.5px] text-slate-400">
+              {companionLabel}
+            </span>
+          </div>
+        ) : null}
+      </div>
+      {error ? (
+        <p className="text-[9px] leading-4 text-amber-300/80">{error}</p>
+      ) : (
+        <p className="text-[9px] leading-4 text-slate-600">
+          {janas
+            ? "Janas finds .vision.jns and <model>-mtp.jns beside the .jns model; no --mmproj flag is used."
+            : "llama.cpp loads the selected mmproj, draft and MTP head from the bundle."}
+        </p>
+      )}
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[9px] text-slate-600">
+          Pairing copies Janas sidecars atomically.
+        </span>
+        <button
+          type="button"
+          onClick={onOpenModelLibrary}
+          className="shrink-0 rounded-md border border-acid-400/25 bg-acid-400/10 px-2 py-1 text-[9px] font-medium text-acid-200 transition hover:bg-acid-400/20"
+        >
+          Pair in Library
+        </button>
+      </div>
+    </EngineCard>
+  );
+}
+
 function JanasEngineSection({
   form,
   update,
   telemetry,
+  modelPath,
+  onOpenModelLibrary,
 }: {
   form: EngineForm;
   update: <K extends keyof EngineForm>(key: K, value: EngineForm[K]) => void;
   telemetry: EngineTelemetry | null;
+  modelPath: string;
+  onOpenModelLibrary: () => void;
 }) {
   return (
     <>
+      <CompanionSummary
+        modelPath={modelPath}
+        onOpenModelLibrary={onOpenModelLibrary}
+      />
       <EngineCard title="Engine parameters" icon={<HardDrive className="h-3 w-3" />}>
         <SelectField
           label="Flash attention"

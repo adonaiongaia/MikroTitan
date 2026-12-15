@@ -8,8 +8,10 @@ import {
   Link2,
   Loader2,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
+import { ask } from "@tauri-apps/plugin-dialog";
 
 import { useKeyboardShortcuts } from "../../hooks/useKeyboardShortcuts";
 import { api } from "../../lib/api";
@@ -63,8 +65,14 @@ export function CompanionDrawer({
   const [draftMax, setDraftMax] = useState(8);
   const [initialDraftMax] = useState(draftMax);
   const [name, setName] = useState(
-    pairing.main.file_name.replace(/\.gguf$/i, ""),
+    pairing.main.file_name.replace(/\.(gguf|jns)$/i, ""),
   );
+  const [cleanup, setCleanup] = useState(pairing.cleanup ?? []);
+  const [cleaningPath, setCleaningPath] = useState<string | null>(null);
+  const isJanas =
+    pairing.engine === "janas" || pairing.main.path.toLowerCase().endsWith(".jns");
+  const isJanasFile = (path: string) =>
+    path.toLowerCase().endsWith(".jns");
   const [check, setCheck] = useState<BundleCheck | null>(null);
   const [testing, setTesting] = useState(false);
   const [using, setUsing] = useState(false);
@@ -125,12 +133,16 @@ export function CompanionDrawer({
       map.set(candidate.path, candidate);
     }
     return models
-      .filter((model) => model.role === "mmproj")
+      .filter(
+        (model) =>
+          model.role === "mmproj" &&
+          isJanasFile(model.path) === isJanas,
+      )
       .map((model) => ({
         info: model,
         compatibility: map.get(model.path) ?? null,
       }));
-  }, [models, pairing.vision.candidates]);
+  }, [models, pairing.vision.candidates, isJanas]);
 
   const draftCandidates = useMemo(() => {
     const map = new Map<string, CompanionCandidate>();
@@ -163,9 +175,52 @@ export function CompanionDrawer({
       );
   }, [models, pairing.lora.candidates]);
 
-  const mmprojInfo = models.find((model) => model.path === mmproj) ?? null;
+  const mmprojInfo =
+    models.find((model) => model.path === mmproj) ??
+    (() => {
+      const candidate = pairing.vision.candidates.find((entry) => entry.path === mmproj);
+      return candidate
+        ? ({
+            path: candidate.path,
+            file_name: candidate.file_name,
+            role: "mmproj" as const,
+            architecture: candidate.architecture,
+            name: null,
+            tokenizer_model: null,
+            vocab_size: candidate.vocab_size,
+            context_length: null,
+            projection_dim: null,
+            parameter_estimate: candidate.parameter_estimate,
+            byte_size: candidate.size_bytes,
+            quant: candidate.quant,
+            tensor_count: 0,
+            vision_tensor_count: 0,
+            vision_markers: [],
+            vision_family: null,
+            nextn_layers: 0,
+            mtp_head: null,
+            general_type: null,
+            adapter_alpha: null,
+          } satisfies GgufCompanionInfo)
+        : null;
+    })();
   const draftInfo = models.find((model) => model.path === draft) ?? null;
-  const mtpInfo = models.find((model) => model.path === mtp) ?? null;
+  const mtpCandidates = useMemo(
+    () =>
+      pairing.mtp.candidates.filter((candidate) =>
+        isJanas ? isJanasFile(candidate.path) : !isJanasFile(candidate.path),
+      ),
+    [pairing.mtp.candidates, isJanas],
+  );
+  const mtpInfo =
+    models.find((model) => model.path === mtp) ??
+    mtpCandidates.find((candidate) => candidate.path === mtp) ??
+    null;
+  const mtpBytes = mtpInfo
+    ? "byte_size" in mtpInfo
+      ? mtpInfo.byte_size
+      : mtpInfo.size_bytes
+    : 0;
   const loraBytes = loras.reduce(
     (sum, attachment) =>
       sum +
@@ -176,7 +231,7 @@ export function CompanionDrawer({
     pairing.main.byte_size +
     (mmprojInfo?.byte_size ?? 0) +
     (draftInfo?.byte_size ?? 0) +
-    (mtpInfo?.byte_size ?? 0) +
+    mtpBytes +
     loraBytes;
 
   const toggleLora = (path: string, enabled: boolean) => {
@@ -200,12 +255,18 @@ export function CompanionDrawer({
     );
   };
 
-  const draftHint = remote?.draft_hint ?? null;
-  // This drawer serves GGUF models, so only a GGUF head can be paired.
-  const ggufMtpHeads =
-    remote?.available_mtp.filter((head) =>
-      head.path.toLowerCase().endsWith(".gguf"),
+  const draftHint = isJanas ? null : (remote?.draft_hint ?? null);
+  const remoteProjectors =
+    remote?.available_mmproj.filter((projector) =>
+      isJanas
+        ? (projector.format ?? (isJanasFile(projector.path) ? "jns" : "gguf")) === "jns"
+        : (projector.format ?? "gguf") === "gguf",
     ) ?? [];
+  const pairedMtpHeads = (remote?.available_mtp ?? []).filter((head) =>
+    isJanas
+      ? (head.format ?? (isJanasFile(head.path) ? "jns" : "gguf")) === "jns"
+      : (head.format ?? "gguf") === "gguf",
+  );
   const draftQuants =
     draftBundles?.quants.filter((quant) => quant.format !== "jns") ?? [];
   const selectedDraft =
@@ -323,8 +384,8 @@ export function CompanionDrawer({
   /// the same adapters. Anything else (a new adapter, a projector, a draft or
   /// MTP change) still needs the supervised restart below.
   const canApplyLive = async (): Promise<boolean> => {
-    // No adapters means no scale change to apply live.
-    if (loras.length === 0) return false;
+    // No adapters means no scale change to apply live; Janas has no live LoRA path.
+    if (isJanas || loras.length === 0) return false;
     if (mmproj !== (pairing.vision.bound_path ?? "")) return false;
     if (draft !== (pairing.draft.bound_path ?? "")) return false;
     if (mtp !== (pairing.mtp.bound_path ?? "")) return false;
@@ -341,6 +402,49 @@ export function CompanionDrawer({
       return (await api.updateLiveLoraScales(loras)) === "AppliedLive";
     } catch {
       return false;
+    }
+  };
+
+  const unpairOrDelete = async (item: (typeof cleanup)[number]) => {
+    const confirmed = await ask(
+      item.paired
+        ? `Unpair ${item.label}?\n\nThis removes the sidecar and clears its saved bundle entry for this model. It does not affect another model. This cannot be undone.`
+        : `Delete ${item.label}?\n\nThis removes ${item.path} from disk. This cannot be undone.`,
+      {
+        title: item.paired ? "Unpair companion" : "Delete companion file",
+        kind: "warning",
+      },
+    );
+    if (!confirmed) return;
+    setCleaningPath(item.path);
+    setError(null);
+    try {
+      if (item.paired) {
+        const kind: "projector" | "mtp" =
+          item.kind === "projector" || item.path.toLowerCase().includes(".vision.")
+            ? "projector"
+            : "mtp";
+        const result = await api.unpairJnsCompanion(pairing.main.path, kind);
+        if (kind === "projector" && mmproj === item.path) setMmproj("");
+        if (kind === "mtp" && mtp === item.path) setMtp("");
+        if (result.warnings.length) setError(result.warnings.join(" "));
+      } else {
+        await api.deleteLocalModel(item.path);
+      }
+      setCleanup((current) =>
+        current.filter((entry) => entry.path !== item.path),
+      );
+      setCheck(null);
+      onChanged();
+      onNotify?.(
+        item.paired
+          ? "Companion unpaired. Use bundle or restart the model to apply."
+          : "Companion file deleted.",
+      );
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setCleaningPath(null);
     }
   };
 
@@ -457,8 +561,9 @@ export function CompanionDrawer({
                   Download missing companions
                 </p>
                 <p className="mt-0.5 text-[9px] leading-4 text-slate-500">
-                  Add a projector, MTP head or spec-decode draft without
-                  re-downloading this model&apos;s weights.
+                  {isJanas
+                    ? "Add a .vision.jns projector or a native .jns MTP head without re-downloading the weights."
+                    : "Add a projector, MTP head or spec-decode draft without re-downloading this model's weights."}
                 </p>
               </div>
             </div>
@@ -497,8 +602,8 @@ export function CompanionDrawer({
                   <p className="text-[8.5px] uppercase tracking-wider text-slate-600">
                     Vision projectors
                   </p>
-                  {remote.available_mmproj.length ? (
-                    remote.available_mmproj.map((projector) => (
+                  {remoteProjectors.length ? (
+                    remoteProjectors.map((projector) => (
                       <RemoteAssetRow
                         key={projector.path}
                         path={projector.path}
@@ -530,8 +635,8 @@ export function CompanionDrawer({
                   <p className="text-[8.5px] uppercase tracking-wider text-slate-600">
                     MTP heads
                   </p>
-                  {ggufMtpHeads.length ? (
-                    ggufMtpHeads.map((head) => (
+                  {pairedMtpHeads.length ? (
+                    pairedMtpHeads.map((head) => (
                       <RemoteAssetRow
                         key={head.path}
                         path={head.path}
@@ -556,6 +661,7 @@ export function CompanionDrawer({
                   )}
                 </div>
 
+                {!isJanas ? (
                 <div className="space-y-1.5 border-t border-white/5 pt-2">
                   <p className="text-[8.5px] uppercase tracking-wider text-slate-600">
                     Spec-decode draft model
@@ -644,6 +750,7 @@ export function CompanionDrawer({
                     )
                   ) : null}
                 </div>
+                ) : null}
               </div>
             ) : remoteBusy ? (
               <p className="text-[9px] text-slate-600">
@@ -658,7 +765,7 @@ export function CompanionDrawer({
                 <Eye className="h-3.5 w-3.5 text-sky-300" /> Vision projector
               </span>
               <span className="text-[9.5px] text-slate-600">
-                {visionCandidates.length} local mmproj
+                {visionCandidates.length} local {isJanas ? ".vision.jns" : "mmproj"}
               </span>
             </div>
             {pairing.main.role === "vision_main" ? (
@@ -704,8 +811,16 @@ export function CompanionDrawer({
                 </span>
               </p>
             ) : null}
+            {isJanas ? (
+              <p className="text-[9px] leading-4 text-slate-600">
+                Janas discovers &lt;model&gt;.vision.jns beside the .jns model by
+                longest prefix. Use bundle copies the chosen projector to that
+                exact sidecar; no --mmproj flag is sent.
+              </p>
+            ) : null}
           </section>
 
+          {!isJanas ? (
           <section className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
@@ -776,6 +891,7 @@ export function CompanionDrawer({
               match the main model exactly. A mismatch aborts llama-server.
             </p>
           </section>
+          ) : null}
 
           <section className="space-y-2">
             <div className="flex items-center justify-between">
@@ -783,7 +899,7 @@ export function CompanionDrawer({
                 <Sparkles className="h-3.5 w-3.5 text-violet-300" /> MTP head
               </span>
               <span className="text-[9.5px] text-slate-600">
-                {pairing.mtp.candidates.length} mtp-*.gguf
+                {mtpCandidates.length} {isJanas ? "native .jns head" : "mtp-*.gguf"}
               </span>
             </div>
             <p
@@ -809,7 +925,7 @@ export function CompanionDrawer({
                   ? "Built-in MTP layers (no file)"
                   : "No MTP head"}
               </option>
-              {pairing.mtp.candidates.map((candidate) => (
+              {mtpCandidates.map((candidate) => (
                 <option key={candidate.path} value={candidate.path}>
                   {candidate.file_name} · {candidate.quant}
                   {candidate.compatible
@@ -819,11 +935,13 @@ export function CompanionDrawer({
               ))}
             </select>
             <p className="text-[9px] leading-4 text-slate-600">
-              A detached MTP head shares llama.cpp&apos;s speculative slot with
-              a draft model. Selecting one clears the other.
+              {isJanas
+                ? "Janas auto-discovers <model>-mtp.jns beside the model. Use bundle copies the chosen native head to that exact sidecar."
+                : "A detached MTP head shares llama.cpp's speculative slot with a draft model. Selecting one clears the other."}
             </p>
           </section>
 
+          {!isJanas ? (
           <section className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
@@ -938,6 +1056,62 @@ export function CompanionDrawer({
               1.00.
             </p>
           </section>
+          ) : null}
+
+          {cleanup.length ? (
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
+                  <Layers className="h-3.5 w-3.5 text-slate-400" /> Companion
+                  files and cleanup
+                </span>
+                <span className="text-[9.5px] text-slate-600">
+                  {cleanup.length} file{cleanup.length === 1 ? "" : "s"}
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {cleanup.map((item) => (
+                  <div
+                    key={`${item.kind}:${item.path}`}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-white/5 bg-ink-950/50 px-2.5 py-1.5"
+                  >
+                    <span className="min-w-0">
+                      <span className="block truncate font-mono text-[9.5px] text-slate-400">
+                        {item.label}
+                      </span>
+                      <span className="block text-[8.5px] text-slate-600">
+                        {item.paired
+                          ? "Paired sidecar"
+                          : item.kind === "projector"
+                            ? "Vision projector"
+                            : item.kind === "sidecar"
+                              ? "MTP sidecar"
+                              : "Companion head"}
+                        {item.size_bytes ? ` · ${formatBytes(item.size_bytes)}` : ""}
+                        {item.exists ? "" : " · missing"}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={cleaningPath === item.path}
+                      onClick={() => void unpairOrDelete(item)}
+                      className="shrink-0 rounded-md border border-rose-400/20 bg-rose-500/5 px-1.5 py-0.5 text-[9px] text-rose-300 transition hover:bg-rose-500/10 disabled:opacity-40"
+                    >
+                      {cleaningPath === item.path ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : item.paired ? (
+                        "Unpair"
+                      ) : (
+                        <span className="inline-flex items-center gap-1">
+                          <Trash2 className="h-2.5 w-2.5" /> Delete
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          ) : null}
 
           {check ? (
             <div
@@ -975,31 +1149,43 @@ export function CompanionDrawer({
                 value={formatBytes(pairing.main.byte_size)}
               />
               <Footprint
-                label="MMPROJ"
+                label={isJanas ? "Projector" : "MMPROJ"}
                 value={mmprojInfo ? formatBytes(mmprojInfo.byte_size) : "—"}
                 accent={Boolean(mmprojInfo)}
               />
-              <Footprint
-                label="Draft"
-                value={draftInfo ? formatBytes(draftInfo.byte_size) : "—"}
-                accent={Boolean(draftInfo)}
-              />
-              <Footprint
-                label="MTP head"
-                value={mtpInfo ? formatBytes(mtpInfo.byte_size) : "—"}
-                accent={Boolean(mtpInfo)}
-              />
-              <Footprint
-                label={
-                  loras.length ? `LoRA ×${loras.length}` : "LoRA"
-                }
-                value={loraBytes ? formatBytes(loraBytes) : "—"}
-                accent={loraBytes > 0}
-              />
+              {!isJanas ? (
+                <>
+                  <Footprint
+                    label="Draft"
+                    value={draftInfo ? formatBytes(draftInfo.byte_size) : "—"}
+                    accent={Boolean(draftInfo)}
+                  />
+                  <Footprint
+                    label="MTP head"
+                    value={mtpInfo ? formatBytes(mtpBytes) : "—"}
+                    accent={Boolean(mtpInfo)}
+                  />
+                  <Footprint
+                    label={
+                      loras.length ? `LoRA ×${loras.length}` : "LoRA"
+                    }
+                    value={loraBytes ? formatBytes(loraBytes) : "—"}
+                    accent={loraBytes > 0}
+                  />
+                </>
+              ) : (
+                <Footprint
+                  label="MTP head"
+                  value={mtpInfo ? formatBytes(mtpBytes) : "—"}
+                  accent={Boolean(mtpInfo)}
+                />
+              )}
             </div>
             <div className="mt-2 flex items-center justify-between border-t border-white/5 pt-2">
               <span className="text-[10px] text-slate-500">
-                Main + MMPROJ + Draft + MTP + LoRA
+                {isJanas
+                  ? "Main + Janas projector + MTP"
+                  : "Main + MMPROJ + Draft + MTP + LoRA"}
               </span>
               <span className="font-mono text-[11px] text-slate-200">
                 {formatBytes(combined)}
@@ -1016,8 +1202,9 @@ export function CompanionDrawer({
 
         <div className="flex items-center justify-between gap-3 border-t border-white/5 bg-ink-850/60 px-5 py-3.5">
           <p className="text-[9.5px] text-slate-600">
-            Activation sets the llama.cpp model, projector, draft, MTP head and
-            LoRA adapters, then restarts the engine.
+            {isJanas
+              ? "Use bundle sets the Janas model and its sidecars, then restarts janas-server."
+              : "Activation sets the llama.cpp model, projector, draft, MTP head and LoRA adapters, then restarts the engine."}
           </p>
           <div className="flex items-center gap-2">
             <Button

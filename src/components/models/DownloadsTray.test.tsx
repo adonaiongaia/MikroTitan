@@ -26,6 +26,8 @@ function complete(overrides: Partial<DownloadProgress> = {}): DownloadProgress {
     matching_base: null,
     mtp_head: head,
     mtp_main: main,
+    vision_projector: null,
+    vision_main: null,
     ...overrides,
   };
 }
@@ -43,6 +45,20 @@ function render(
       onClearFinished={() => undefined}
       onConvertHead={() => undefined}
       builtHeads={builtHeads}
+    />,
+  );
+}
+
+function renderDownload(overrides: Partial<DownloadProgress>): string {
+  return renderToStaticMarkup(
+    <DownloadsTray
+      downloads={{ "job-1": complete(overrides) }}
+      onCancel={() => undefined}
+      onPause={() => undefined}
+      onResume={() => undefined}
+      onClearFinished={() => undefined}
+      onConvertHead={() => undefined}
+      onPairDownloaded={async () => undefined}
     />,
   );
 }
@@ -68,5 +84,38 @@ describe("DownloadsTray MTP head offer", () => {
     const html = render({ [jnsSidecar]: true }, jnsMain);
     expect(html).toContain("MTP sidecar built");
     expect(html).not.toContain("Convert MTP head");
+  });
+
+  it("offers Pair MTP instead of conversion for a native .jns head", () => {
+    const jnsMain = "/models/unsloth/qwen4/Qwen4-35B-A3B-Q4_K_M.jns";
+    const jnsHead = "/models/unsloth/qwen4/qwen4-mtp-q4k.jns";
+    const html = renderDownload({
+      mtp_head: jnsHead,
+      mtp_main: jnsMain,
+    });
+    expect(html).toContain("Pair MTP");
+    expect(html).not.toContain("Convert MTP head");
+    expect(html).not.toContain("MTP sidecar built");
+  });
+
+  it("offers Pair projector for a Janas .vision.jns download", () => {
+    const jnsMain = "/models/unsloth/qwen3.5-4b/qwen3.5-4b-q4km.jns";
+    const projector =
+      "/models/unsloth/qwen3.5-4b/qwen3.5-4b-q4km.vision.jns";
+    const html = renderDownload({
+      mtp_head: null,
+      mtp_main: null,
+      vision_projector: projector,
+      vision_main: jnsMain,
+    });
+    expect(html).toContain("Pair projector");
+    expect(html).not.toContain("Pair MTP");
+    expect(html).not.toContain("Convert MTP head");
+  });
+
+  it("keeps Convert MTP head for a downloaded GGUF head", () => {
+    const html = render({});
+    expect(html).toContain("Convert MTP head");
+    expect(html).not.toContain("Pair MTP");
   });
 });

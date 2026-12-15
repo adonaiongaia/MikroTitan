@@ -909,6 +909,8 @@ export interface HfMtpFile {
   path: string;
   size: number;
   quant: string;
+  /** `gguf` or `jns`; only the selected main build's format is offered. */
+  format?: string;
   recommended: boolean;
 }
 
@@ -916,6 +918,8 @@ export interface HfMmprojFile {
   path: string;
   size: number;
   quant: string;
+  /** `gguf` (llama.cpp mmproj) or `jns` (Janas .vision.jns). */
+  format?: string;
   recommended: boolean;
 }
 
@@ -1032,10 +1036,14 @@ export interface DownloadProgress {
   saved_path: string | null;
   /** A local base model that can use a downloaded LoRA adapter. */
   matching_base: string | null;
-  /** A downloaded `.gguf` whose header says it is a detached MTP head. */
+  /** A downloaded `.gguf` or native `.jns` detached MTP head. */
   mtp_head: string | null;
-  /** The main `.gguf` that the head belongs to. */
+  /** The main `.gguf` or `.jns` that the head belongs to. */
   mtp_main: string | null;
+  /** A downloaded Janas `.vision.jns` projector. */
+  vision_projector?: string | null;
+  /** The `.jns` main model that projector belongs to. */
+  vision_main?: string | null;
 }
 
 export interface ConvertRequest {
@@ -1120,11 +1128,6 @@ export interface JnsMtpInspection {
 }
 
 /** The sidecar written by copying a native `.jns` head. */
-export interface JnsMtpPairResult {
-  output_path: string;
-  output_size: number;
-}
-
 /** The result of removing one model's MTP sidecar and saved MTP settings. */
 export interface MtpUnpairResult {
   sidecar_path: string;
@@ -1442,7 +1445,18 @@ export interface LoraPairing {
   combined_bytes: number;
 }
 
+export interface CompanionCleanupItem {
+  path: string;
+  label: string;
+  kind: "sidecar" | "head" | "projector" | string;
+  size_bytes: number | null;
+  exists: boolean;
+  paired: boolean;
+}
+
 export interface CompanionPairing {
+  /** `llama` for GGUF, `janas` for JNS. */
+  engine?: "llama" | "janas" | string;
   main: GgufCompanionInfo;
   vision: VisionPairing;
   draft: DraftPairing;
@@ -1454,6 +1468,7 @@ export interface CompanionPairing {
   estimated_vram_bytes: number;
   repo: string | null;
   active_bundle_id: string | null;
+  cleanup?: CompanionCleanupItem[];
 }
 
 export interface LibraryCompanions {

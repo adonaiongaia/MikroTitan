@@ -32,7 +32,6 @@ import type {
   HeadConvertRequest,
   HeadAfterDownloadRequest,
   JnsMtpInspection,
-  JnsMtpPairResult,
   MtpUnpairResult,
   PreflightReport,
   DownloadRequest,
@@ -252,14 +251,10 @@ export const api = {
       path,
       repo: repo ?? null,
     }),
-  pairJnsMtpHead: (mainPath: string, headPath: string) =>
-    invoke<JnsMtpPairResult>("pair_jns_mtp_head", {
+  unpairJnsCompanion: (mainPath: string, kind: "projector" | "mtp") =>
+    invoke<MtpUnpairResult>("unpair_jns_companion", {
       main_path: mainPath,
-      head_path: headPath,
-    }),
-  unpairJnsMtp: (mainPath: string) =>
-    invoke<MtpUnpairResult>("unpair_jns_mtp", {
-      main_path: mainPath,
+      kind,
     }),
   cancelConversion: () => invoke<void>("cancel_conversion"),
   conversionPreflight: (request: ConvertRequest) =>

@@ -46,7 +46,9 @@ pub struct HfMtpFile {
     pub path: String,
     pub size: u64,
     pub quant: String,
-    /// The MTP head the dialog selects by default.
+    /// `gguf` or `jns`; the download picker only offers the main build's format.
+    pub format: String,
+    /// The MTP head the dialog selects by default for this format.
     pub recommended: bool,
 }
 
@@ -55,7 +57,9 @@ pub struct HfMmprojFile {
     pub path: String,
     pub size: u64,
     pub quant: String,
-    /// The projector the dialog selects by default (f16, then bf16, then q8_0).
+    /// `gguf` for llama.cpp mmproj, `jns` for Janas `.vision.jns`.
+    pub format: String,
+    /// The projector the dialog selects by default for this format.
     pub recommended: bool,
 }
 
@@ -849,18 +853,20 @@ pub async fn inspect_repo_bundles(repo: String, token: &str) -> AppResult<HfRepo
     let quants = build_quants(entries.clone());
     let available_loras = build_lora_files(&entries);
     let mut available_mmproj = build_mmproj_files(&entries);
-    // One recommendation only: the first file after the preference sort.
+    // One recommendation per format: llama.cpp and Janas use different files.
+    mark_format_recommendations(&mut available_mmproj);
     let recommended_mmproj = available_mmproj
-        .first()
+        .iter()
+        .find(|projector| projector.format == "gguf" && projector.recommended)
+        .or_else(|| available_mmproj.first())
         .map(|projector| projector.path.clone());
-    if let Some(first) = available_mmproj.first_mut() {
-        first.recommended = true;
-    }
     let mut available_mtp = build_mtp_files(&entries);
-    let recommended_mtp = available_mtp.first().map(|head| head.path.clone());
-    if let Some(first) = available_mtp.first_mut() {
-        first.recommended = true;
-    }
+    mark_format_recommendations(&mut available_mtp);
+    let recommended_mtp = available_mtp
+        .iter()
+        .find(|head| head.format == "gguf" && head.recommended)
+        .or_else(|| available_mtp.first())
+        .map(|head| head.path.clone());
     // A pure LoRA repository needs no draft hint: nothing here runs alone.
     let draft_hint = if repo_kind == "lora" {
         None
@@ -1048,6 +1054,7 @@ fn build_mtp_files(entries: &[TreeEntry]) -> Vec<HfMtpFile> {
         .map(|entry| {
             let lower = entry.path.to_ascii_lowercase();
             let name = lower.rsplit('/').next().unwrap_or(&lower);
+            let format = if lower.ends_with(".jns") { "jns" } else { "gguf" };
             HfMtpFile {
                 path: entry.path.clone(),
                 size: entry
@@ -1063,13 +1070,15 @@ fn build_mtp_files(entries: &[TreeEntry]) -> Vec<HfMtpFile> {
                         "GGUF".into()
                     }
                 }),
+                format: format.into(),
                 recommended: false,
             }
         })
         .collect();
     heads.sort_by(|a, b| {
-        mtp_rank(&a.quant)
-            .cmp(&mtp_rank(&b.quant))
+        a.format
+            .cmp(&b.format)
+            .then(mtp_rank(&a.quant).cmp(&mtp_rank(&b.quant)))
             .then(a.size.cmp(&b.size))
             .then(a.path.to_lowercase().cmp(&b.path.to_lowercase()))
     });
@@ -1088,6 +1097,40 @@ fn mtp_rank(quant: &str) -> usize {
     }
 }
 
+/// Mark the first ranked entry of each format as that format's recommendation.
+/// The download dialog filters by the selected main format before it picks one.
+trait FormatRecommendable {
+    fn format_key(&self) -> &str;
+    fn mark_recommended(&mut self);
+}
+
+impl FormatRecommendable for HfMmprojFile {
+    fn format_key(&self) -> &str {
+        &self.format
+    }
+    fn mark_recommended(&mut self) {
+        self.recommended = true;
+    }
+}
+
+impl FormatRecommendable for HfMtpFile {
+    fn format_key(&self) -> &str {
+        &self.format
+    }
+    fn mark_recommended(&mut self) {
+        self.recommended = true;
+    }
+}
+
+fn mark_format_recommendations<T: FormatRecommendable>(items: &mut [T]) {
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        if seen.insert(item.format_key().to_string()) {
+            item.mark_recommended();
+        }
+    }
+}
+
 fn build_mmproj_files(entries: &[TreeEntry]) -> Vec<HfMmprojFile> {
     let mut projectors: Vec<HfMmprojFile> = entries
         .iter()
@@ -1100,10 +1143,12 @@ fn build_mmproj_files(entries: &[TreeEntry]) -> Vec<HfMmprojFile> {
         })
         .filter(|entry| {
             let lower = entry.path.to_ascii_lowercase();
-            lower.ends_with(".gguf") && lower.contains("mmproj")
+            (lower.ends_with(".gguf") && lower.contains("mmproj"))
+                || crate::jns::is_vision_jns_name(&entry.path)
         })
         .map(|entry| {
             let name = entry.path.rsplit('/').next().unwrap_or(&entry.path);
+            let is_jns = crate::jns::is_vision_jns_name(&entry.path);
             HfMmprojFile {
                 path: entry.path.clone(),
                 size: entry
@@ -1112,14 +1157,20 @@ fn build_mmproj_files(entries: &[TreeEntry]) -> Vec<HfMmprojFile> {
                     .and_then(|lfs| lfs.size)
                     .or(entry.size)
                     .unwrap_or(0),
-                quant: detect_quant(name).unwrap_or_else(|| "GGUF".into()),
+                quant: if is_jns {
+                    "JNS".into()
+                } else {
+                    detect_quant(name).unwrap_or_else(|| "GGUF".into())
+                },
+                format: if is_jns { "jns".into() } else { "gguf".into() },
                 recommended: false,
             }
         })
         .collect();
     projectors.sort_by(|a, b| {
-        projector_rank(&a.quant)
-            .cmp(&projector_rank(&b.quant))
+        a.format
+            .cmp(&b.format)
+            .then(projector_rank(&a.quant).cmp(&projector_rank(&b.quant)))
             .then(a.size.cmp(&b.size))
             .then(a.path.to_lowercase().cmp(&b.path.to_lowercase()))
     });
@@ -1757,8 +1808,12 @@ pub struct DownloadProgress {
     pub matching_base: Option<String>,
     /// A downloaded `.gguf` whose own header says it is a detached MTP head.
     pub mtp_head: Option<String>,
-    /// The main `.gguf` that head belongs to, so the tray can convert both.
+    /// The main `.gguf` or `.jns` that head belongs to, so the tray can pair or convert both.
     pub mtp_main: Option<String>,
+    /// A downloaded Janas `.vision.jns` projector.
+    pub vision_projector: Option<String>,
+    /// The `.jns` main model that projector belongs to.
+    pub vision_main: Option<String>,
 }
 
 #[derive(Default)]
@@ -1936,6 +1991,8 @@ async fn run_download(
             matching_base: None,
             mtp_head: None,
             mtp_main: None,
+            vision_projector: None,
+            vision_main: None,
         },
     );
 
@@ -2100,6 +2157,8 @@ async fn run_download(
                         matching_base: None,
                         mtp_head: None,
                         mtp_main: None,
+            vision_projector: None,
+            vision_main: None,
                     },
                 );
                 while pause.load(Ordering::Relaxed) {
@@ -2143,6 +2202,8 @@ async fn run_download(
                         matching_base: None,
                         mtp_head: None,
                         mtp_main: None,
+            vision_projector: None,
+            vision_main: None,
                     },
                 );
             }
@@ -2202,6 +2263,8 @@ async fn run_download(
                         matching_base: None,
                         mtp_head: None,
                         mtp_main: None,
+            vision_projector: None,
+            vision_main: None,
                     },
                 );
             }
@@ -2280,6 +2343,8 @@ async fn run_download(
                 matching_base: None,
                 mtp_head: None,
                 mtp_main: None,
+            vision_projector: None,
+            vision_main: None,
             },
         );
     }
@@ -2313,8 +2378,19 @@ async fn run_download(
     // a renamed head still gets the one-click offer. The name only keeps the
     // download picker tidy.
     let (mtp_head, mtp_main) = download_mtp_pair(&root, &files);
+    let (vision_projector, vision_main) = download_vision_pair(&root, &files);
     let head_note = if mtp_head.is_some() && mtp_main.is_some() {
-        " A detached MTP head is ready; press Convert MTP head in the downloads tray."
+        if mtp_head
+            .as_deref()
+            .map(|path| path.to_ascii_lowercase().ends_with(".jns"))
+            .unwrap_or(false)
+        {
+            " A native .jns MTP head is ready; press Pair MTP in the downloads tray."
+        } else {
+            " A detached MTP head is ready; press Convert MTP head in the downloads tray."
+        }
+    } else if vision_projector.is_some() && vision_main.is_some() {
+        " A Janas vision projector is ready; press Pair projector in the downloads tray."
     } else {
         ""
     };
@@ -2351,6 +2427,8 @@ async fn run_download(
             matching_base,
             mtp_head,
             mtp_main,
+            vision_projector,
+            vision_main,
         },
     );
 
@@ -2387,34 +2465,145 @@ fn download_mtp_pair(root: &Path, files: &[DownloadFile]) -> (Option<String>, Op
         .map(|relative| root.join(relative))
         .filter(|path| {
             path.extension()
+                .map(|ext| {
+                    ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("jns")
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    let gguf_paths: Vec<&PathBuf> = paths
+        .iter()
+        .filter(|path| {
+            path.extension()
                 .map(|ext| ext.eq_ignore_ascii_case("gguf"))
                 .unwrap_or(false)
         })
         .collect();
-    let Some(head) = paths
+    if let Some(head) = gguf_paths
         .iter()
         .find(|path| crate::mtp_head::is_head_file(path))
-        .cloned()
-    else {
-        return (None, None);
-    };
-    let rest: Vec<PathBuf> = paths
+        .map(|path| (*path).clone())
+    {
+        let rest: Vec<PathBuf> = gguf_paths
+            .iter()
+            .filter(|path| ***path != head)
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| !crate::conversion_plan::is_sidecar_name(&name.to_string_lossy()))
+                    .unwrap_or(false)
+            })
+            .map(|path| (*path).clone())
+            .collect();
+        if let Some(main) = crate::conversion_plan::first_shard(&rest) {
+            return (
+                Some(head.to_string_lossy().to_string()),
+                Some(main.to_string_lossy().to_string()),
+            );
+        }
+    }
+
+    // A native `.jns` head is already in Janas's format: pair it directly.
+    let jns_paths: Vec<PathBuf> = paths
         .iter()
-        .filter(|path| **path != head)
         .filter(|path| {
-            path.file_name()
-                .map(|name| !crate::conversion_plan::is_sidecar_name(&name.to_string_lossy()))
+            path.extension()
+                .map(|ext| ext.eq_ignore_ascii_case("jns"))
                 .unwrap_or(false)
         })
         .cloned()
         .collect();
-    match crate::conversion_plan::first_shard(&rest) {
-        Some(main) => (
-            Some(head.to_string_lossy().to_string()),
-            Some(main.to_string_lossy().to_string()),
-        ),
-        None => (None, None),
+    let siblings: Vec<crate::mtp_head::JnsSibling> = jns_paths
+        .iter()
+        .filter_map(|path| crate::mtp_head::jns_sibling_info(path))
+        .collect();
+    let is_head = |path: &Path| -> bool {
+        let Some(name) = path.file_name().map(|name| name.to_string_lossy().to_string()) else {
+            return false;
+        };
+        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        crate::mtp_head::is_detached_jns_head(&name, size, &siblings)
+    };
+    for head in jns_paths.iter().filter(|path| is_head(path)) {
+        for main in jns_paths.iter().filter(|path| *path != head && !is_head(path)) {
+            let is_projector = main
+                .file_name()
+                .map(|name| crate::jns::is_vision_jns_name(&name.to_string_lossy()))
+                .unwrap_or(false);
+            if !is_projector && crate::mtp_head::validate_jns_head_pair(main, head).is_ok() {
+                return (
+                    Some(head.to_string_lossy().to_string()),
+                    Some(main.to_string_lossy().to_string()),
+                );
+            }
+        }
     }
+    (None, None)
+}
+
+/// Find a downloaded `.vision.jns` and the `.jns` main it belongs to. The
+/// longest-prefix rule mirrors Janas's own discovery.
+fn download_vision_pair(root: &Path, files: &[DownloadFile]) -> (Option<String>, Option<String>) {
+    let paths: Vec<PathBuf> = files
+        .iter()
+        .filter_map(|file| safe_relative(&file.path).ok())
+        .map(|relative| root.join(relative))
+        .filter(|path| path.is_file())
+        .collect();
+    let jns_paths: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| {
+            path.extension()
+                .map(|ext| ext.eq_ignore_ascii_case("jns"))
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+    let siblings: Vec<crate::mtp_head::JnsSibling> = jns_paths
+        .iter()
+        .filter_map(|path| crate::mtp_head::jns_sibling_info(path))
+        .collect();
+    let mut projectors = Vec::new();
+    let mut mains = Vec::new();
+    for path in &jns_paths {
+        let Ok(info) = crate::jns::read_info(path) else {
+            continue;
+        };
+        if info.is_vision_projector() {
+            projectors.push(path.clone());
+        } else if !crate::mtp_head::is_detached_jns_head(
+            &info.file_name,
+            info.byte_size,
+            &siblings,
+        ) {
+            mains.push(path.clone());
+        }
+    }
+    for projector in projectors {
+        let Some(projector_lower) = projector
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        else {
+            continue;
+        };
+        let Some(prefix) = projector_lower.strip_suffix(".vision.jns") else {
+            continue;
+        };
+        for main in &mains {
+            let Some(main_name) = main
+                .file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            else {
+                continue;
+            };
+            if !prefix.is_empty() && main_name.starts_with(prefix) {
+                return (
+                    Some(projector.to_string_lossy().to_string()),
+                    Some(main.to_string_lossy().to_string()),
+                );
+            }
+        }
+    }
+    (None, None)
 }
 
 /// The main weights of a finished download: the first shard of the model the
@@ -2500,6 +2689,8 @@ fn cancelled_payload(
         matching_base: None,
         mtp_head: None,
         mtp_main: None,
+        vision_projector: None,
+        vision_main: None,
     }
 }
 
@@ -2532,6 +2723,8 @@ fn emit_error(
             matching_base: None,
             mtp_head: None,
             mtp_main: None,
+            vision_projector: None,
+            vision_main: None,
         },
     );
 }
@@ -2581,6 +2774,7 @@ mod tests {
     use super::*;
     use crate::util::now_ms;
     use std::{
+        fs,
         io::{Read, Write},
         net::TcpListener,
         time::{Duration, Instant},
@@ -2760,6 +2954,126 @@ mod tests {
         let (input, output) = compile_target(root, &files).expect("a target");
         assert_eq!(input, root.join("Q4_K_M").join("m-00001-of-00003.gguf"));
         assert_eq!(output, root.join("Q4_K_M").join("m-00001-of-00003.jns"));
+    }
+
+    #[test]
+    fn mixed_repo_lists_vision_jns_heads_and_per_format_recommendations() {
+        let entries = vec![
+            entry("Qwen3.5-9B-Q4_K_M.gguf", 1000),
+            entry("Qwen3.5-9B-Q8_0.gguf", 2000),
+            entry("mmproj-F16.gguf", 50),
+            entry("mmproj-Q8_0.gguf", 20),
+            entry("mtp-Qwen3.5-9B-Q8_0.gguf", 40),
+            entry("mtp-Qwen3.5-9B-F16.gguf", 80),
+            entry("qwen3.5-9b-q4km.jns", 1200),
+            entry("qwen3.5-9b-q4km.vision.jns", 30),
+            entry("mmproj-qwen3.5.jns", 31),
+            entry("qwen3.5-9b-mtp-q4k.jns", 25),
+        ];
+        let quants = build_quants(entries.clone());
+        assert_eq!(quants.len(), 3, "{quants:?}");
+        assert_eq!(quants.iter().filter(|q| q.format == "gguf").count(), 2);
+        assert_eq!(quants.iter().filter(|q| q.format == "jns").count(), 1);
+        assert!(quants
+            .iter()
+            .flat_map(|q| q.files.iter())
+            .all(|file| !file.path.contains(".vision.jns")
+                && !file.path.contains("mtp-")));
+
+        let mut projectors = build_mmproj_files(&entries);
+        assert_eq!(projectors.len(), 3, "{projectors:?}");
+        assert_eq!(
+            projectors.iter().filter(|item| item.format == "gguf").count(),
+            2
+        );
+        assert_eq!(
+            projectors.iter().filter(|item| item.format == "jns").count(),
+            1
+        );
+        assert!(
+            projectors
+                .iter()
+                .all(|item| !item.path.contains("mmproj-qwen3.5.jns")),
+            "only .vision.jns files are Janas projectors"
+        );
+        mark_format_recommendations(&mut projectors);
+        assert_eq!(
+            projectors
+                .iter()
+                .find(|item| item.format == "gguf" && item.recommended)
+                .map(|item| item.path.as_str()),
+            Some("mmproj-F16.gguf")
+        );
+        assert_eq!(
+            projectors
+                .iter()
+                .find(|item| item.format == "jns" && item.recommended)
+                .map(|item| item.path.as_str()),
+            Some("qwen3.5-9b-q4km.vision.jns")
+        );
+
+        let mut heads = build_mtp_files(&entries);
+        assert_eq!(heads.len(), 3, "{heads:?}");
+        assert_eq!(heads.iter().filter(|item| item.format == "gguf").count(), 2);
+        assert_eq!(heads.iter().filter(|item| item.format == "jns").count(), 1);
+        mark_format_recommendations(&mut heads);
+        assert_eq!(
+            heads
+                .iter()
+                .find(|item| item.format == "gguf" && item.recommended)
+                .map(|item| item.path.as_str()),
+            Some("mtp-Qwen3.5-9B-Q8_0.gguf")
+        );
+        assert_eq!(
+            heads
+                .iter()
+                .find(|item| item.format == "jns" && item.recommended)
+                .map(|item| item.path.as_str()),
+            Some("qwen3.5-9b-mtp-q4k.jns")
+        );
+    }
+
+    #[test]
+    fn finished_download_detects_vision_and_native_jns_mtp_pairs() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-download-pair-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let main = root.join("qwen3.5-9b-q4km.jns");
+        let projector = root.join("qwen3.5-9b-q4km.vision.jns");
+        let head = root.join("qwen3.5-9b-mtp-q4k.jns");
+        // Make the main much larger than its head so the size check passes.
+        let mut main_spec = crate::jns::TestJns::new("qwen35", 1024, 24);
+        main_spec.pad_bytes = 64 * 1024;
+        main_spec.write(&main).unwrap();
+        let mut projector_spec = crate::jns::TestJns::new("qwen3vl_vision", 1024, 0);
+        projector_spec.projection_dim = Some(1024);
+        projector_spec.write(&projector).unwrap();
+        crate::jns::TestJns::new("qwen35", 1024, 1)
+            .write(&head)
+            .unwrap();
+        let files = vec![
+            DownloadFile {
+                path: "qwen3.5-9b-q4km.jns".into(),
+                size: 5000,
+            },
+            DownloadFile {
+                path: "qwen3.5-9b-q4km.vision.jns".into(),
+                size: 300,
+            },
+            DownloadFile {
+                path: "qwen3.5-9b-mtp-q4k.jns".into(),
+                size: 300,
+            },
+        ];
+        let (found_projector, found_main) = download_vision_pair(&root, &files);
+        assert_eq!(found_projector.as_deref(), Some(projector.to_string_lossy().as_ref()));
+        assert_eq!(found_main.as_deref(), Some(main.to_string_lossy().as_ref()));
+        let (found_head, found_head_main) = download_mtp_pair(&root, &files);
+        assert_eq!(found_head.as_deref(), Some(head.to_string_lossy().as_ref()));
+        assert_eq!(found_head_main.as_deref(), Some(main.to_string_lossy().as_ref()));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -199,6 +199,7 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
             )
         })?;
 
+        let mmproj_path = launch_mmproj_path(settings);
         let launch = EngineLaunch {
             kind: EngineKind::Janas,
             pid,
@@ -206,7 +207,7 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
             port: snapshot.port,
             model: settings.model_path.trim().to_string(),
             context_window,
-            mmproj_path: None,
+            mmproj_path,
             started_at_ms: snapshot.started_at_ms.unwrap_or_else(now_ms),
             probe,
             metrics_enabled: layout.monitor,
@@ -369,9 +370,43 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+/// Report the `.vision.jns` Janas will discover beside the selected model.
+/// This is only for UI state, the delete guard and the image guard; Janas has
+/// no `--mmproj` flag and finds the sidecar itself.
+fn launch_mmproj_path(settings: &AppSettings) -> Option<String> {
+    crate::jns::vision_sidecar_discovery(std::path::Path::new(settings.model_path.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_the_longest_vision_prefix_without_a_projector_flag() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-launch-vision-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let main = root.join("qwen3.5-9b-q4km.jns");
+        let short = root.join("qwen.vision.jns");
+        let long = root.join("qwen3.5-9b-q4km.vision.jns");
+        crate::jns::write_test_jns(&main, "qwen35", 1024, 24, None).unwrap();
+        crate::jns::write_test_jns(&short, "qwen3vl_vision", 1024, 24, Some(1024)).unwrap();
+        crate::jns::write_test_jns(&long, "qwen3vl_vision", 1024, 24, Some(1024)).unwrap();
+        let mut settings = AppSettings::default();
+        settings.model_path = main.to_string_lossy().to_string();
+        assert_eq!(
+            launch_mmproj_path(&settings),
+            Some(long.to_string_lossy().to_string())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut missing = AppSettings::default();
+        missing.model_path = main.to_string_lossy().to_string();
+        assert!(launch_mmproj_path(&missing).is_none());
+    }
 
     #[test]
     fn parses_prometheus_counters_with_the_janas_prefix() {

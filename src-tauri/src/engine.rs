@@ -2636,19 +2636,25 @@ mod tests {
 
         // Off asks janas-server to disable MTP explicitly.
         settings.mtp_mode = "off".into();
-        assert!(args_of(&settings).contains("--no-mtp"));
+        let off = args_of(&settings);
+        assert!(off.contains("--no-mtp"));
+        assert!(!off.contains(" --mtp"));
 
         // A block file, a draft model and the draft device are all forwarded.
         settings.mtp_mode = "file".into();
         settings.mtp_path = "~/models/model-mtp.jns".into();
         settings.draft_path = "~/models/draft.jns".into();
         settings.drafts_on = "npu+gpu".into();
+        // A Janas projector is discovered from `.vision.jns`; it must never
+        // leak llama.cpp's `--mmproj` flag into the Janas command.
+        settings.llama_mmproj_path = "~/models/model.vision.jns".into();
         let args = args_of(&settings);
         assert!(args.contains("--mtp"));
         assert!(args.contains("model-mtp.jns"));
         assert!(args.contains("--draft"));
         assert!(args.contains("draft.jns"));
         assert!(args.contains("--drafts-on npu+gpu"));
+        assert!(!args.contains("--mmproj"), "{args}");
 
         // llama.cpp's speculative flags are a separate engine surface.
         assert!(!args.contains("--spec-type"));

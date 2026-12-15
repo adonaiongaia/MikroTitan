@@ -1303,9 +1303,17 @@ impl AppSettings {
             return;
         };
         profile.updated_at = crate::util::now_ms();
-        profile.mmproj_path = Some(self.llama_mmproj_path.clone());
-        profile.draft_model_path = Some(self.llama_draft_path.clone());
-        profile.lora_adapters = Some(self.llama_loras.clone());
+        if model_path.trim().to_ascii_lowercase().ends_with(".jns") {
+            // Janas keeps its companions beside the model and in the bundle;
+            // llama.cpp-only fields never belong to a `.jns` profile.
+            profile.mmproj_path = None;
+            profile.draft_model_path = None;
+            profile.lora_adapters = None;
+        } else {
+            profile.mmproj_path = Some(self.llama_mmproj_path.clone());
+            profile.draft_model_path = Some(self.llama_draft_path.clone());
+            profile.lora_adapters = Some(self.llama_loras.clone());
+        }
         let key = profile_key(&profile.model_path).unwrap_or_else(|| profile.model_path.clone());
         if key.trim().is_empty() {
             return;
@@ -1967,7 +1975,8 @@ pub fn scan_models(dir: &str, extra_file: Option<&str>, max_depth: usize) -> Vec
         })
         .collect();
     found.retain(|model| {
-        !crate::mtp_head::is_detached_jns_head(&model.name, model.size_bytes, &siblings)
+        !crate::jns::is_vision_jns_name(&model.name)
+            && !crate::mtp_head::is_detached_jns_head(&model.name, model.size_bytes, &siblings)
     });
     found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     found
@@ -1997,8 +2006,7 @@ pub fn activate_model(settings: &mut AppSettings, path: &str) -> AppResult<Vec<S
         // llama.cpp owns the bundle rule and the profile companion override.
         return crate::companions::select_llama_model(settings, &text);
     }
-    settings.model_path = text.clone();
-    Ok(settings.apply_profile_or_baseline(&text))
+    crate::companions::select_janas_model(settings, &text)
 }
 
 /// Write the values Auto-Tune just computed into the model's profile, creating

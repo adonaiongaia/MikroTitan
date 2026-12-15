@@ -31,6 +31,33 @@ import { Button } from "../ui/Button";
 import { ProgressBar } from "../ui/ProgressBar";
 import { FitBadge, fitBadgeCopy } from "./FitBadge";
 
+export type CompanionFormat = "gguf" | "jns";
+
+/** Infer a companion's format from its format field or file extension. */
+export function companionFileFormat(
+  path: string,
+  format?: string | null,
+): CompanionFormat {
+  if (format === "jns" || (!format && path.toLowerCase().endsWith(".jns"))) {
+    return "jns";
+  }
+  return "gguf";
+}
+
+/** Keep only companion files that match the selected main model format. */
+export function filterCompanionsByMainFormat<
+  T extends { path: string; format?: string | null },
+>(items: T[], format: CompanionFormat): T[] {
+  return items.filter((item) => companionFileFormat(item.path, item.format) === format);
+}
+
+/** Prefer the backend's per-format recommendation, else the first match. */
+export function pickRecommendedCompanion<
+  T extends { recommended?: boolean },
+>(items: T[]): T | null {
+  return items.find((item) => item.recommended) ?? items[0] ?? null;
+}
+
 interface DownloadDialogProps {
   model: HfModel;
   modelsDir: string;
@@ -206,13 +233,45 @@ export function DownloadDialog({
     () => quants.find((quant) => quant.quant === selected) ?? quants[0],
     [quants, selected],
   );
+  const activeFormat: CompanionFormat =
+    active?.format === "jns" ? "jns" : "gguf";
+  const formatProjectors = useMemo(
+    () => filterCompanionsByMainFormat(projectors, activeFormat),
+    [projectors, activeFormat],
+  );
+  const formatMtpHeads = useMemo(
+    () => filterCompanionsByMainFormat(mtpHeads, activeFormat),
+    [mtpHeads, activeFormat],
+  );
+  // Keep the companion selection inside the selected main format. A Janas
+  // build only sees .vision.jns and .jns heads; a GGUF build only sees GGUF.
+  useEffect(() => {
+    const pick = pickRecommendedCompanion(formatProjectors);
+    if (pick) {
+      setSelectedMmproj(pick.path);
+      setIncludeMmproj(true);
+    } else {
+      setSelectedMmproj(null);
+      setIncludeMmproj(false);
+    }
+  }, [formatProjectors]);
+  useEffect(() => {
+    const pick = pickRecommendedCompanion(formatMtpHeads);
+    if (pick) {
+      setSelectedMtp(pick.path);
+      setIncludeMtp(true);
+    } else {
+      setSelectedMtp(null);
+      setIncludeMtp(false);
+    }
+  }, [formatMtpHeads]);
   const mmproj = useMemo(
-    () => projectors.find((projector) => projector.path === selectedMmproj),
-    [projectors, selectedMmproj],
+    () => formatProjectors.find((projector) => projector.path === selectedMmproj),
+    [formatProjectors, selectedMmproj],
   );
   const mtp = useMemo(
-    () => mtpHeads.find((head) => head.path === selectedMtp),
-    [mtpHeads, selectedMtp],
+    () => formatMtpHeads.find((head) => head.path === selectedMtp),
+    [formatMtpHeads, selectedMtp],
   );
   const chosenMmproj = includeMmproj ? mmproj : undefined;
   const chosenMtp = includeMtp ? mtp : undefined;
@@ -389,10 +448,17 @@ export function DownloadDialog({
                     <p className="text-[10px] leading-4 text-emerald-300/80">
                       {job?.message || "Download complete."}
                     </p>
+                    {job?.vision_projector ? (
+                      <p className="text-[10px] leading-4 text-sky-200/70">
+                        The Janas projector is ready. Use “Pair projector” in
+                        the downloads tray to copy it beside its .jns model.
+                      </p>
+                    ) : null}
                     {job?.mtp_head ? (
                       <p className="text-[10px] leading-4 text-violet-200/70">
-                        The detached MTP head is ready. Use “Convert MTP head”
-                        in the downloads tray to build the sidecar.
+                        {job.mtp_head.toLowerCase().endsWith(".jns")
+                          ? "The native .jns MTP head is ready. Use “Pair MTP” in the downloads tray."
+                          : "The detached MTP head is ready. Use “Convert MTP head” in the downloads tray to build the sidecar."}
                       </p>
                     ) : null}
                   </div>
@@ -509,25 +575,29 @@ export function DownloadDialog({
                   <label
                     className={cn(
                       "flex min-w-0 items-start gap-2",
-                      !projectors.length && "opacity-50",
+                      !formatProjectors.length && "opacity-50",
                     )}
                   >
                     <input
                       type="checkbox"
-                      checked={includeMmproj && projectors.length > 0}
-                      disabled={!projectors.length}
+                      checked={includeMmproj && formatProjectors.length > 0}
+                      disabled={!formatProjectors.length}
                       onChange={(event) => setIncludeMmproj(event.target.checked)}
                       className="mt-0.5 h-3.5 w-3.5 accent-current text-acid-400"
                     />
                     <span className="min-w-0">
                       <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
                         <Eye className="h-3 w-3 text-sky-300" />
-                        Include Vision Projector (mmproj)
+                        {activeFormat === "jns"
+                          ? "Include Vision Projector (.vision.jns)"
+                          : "Include Vision Projector (mmproj)"}
                       </span>
                       <span className="mt-0.5 block text-[9.5px] leading-4 text-slate-500">
-                        {projectors.length
-                          ? `${projectors.length} projector${projectors.length === 1 ? "" : "s"} in this repo. f16 or bf16 keeps the vision tower at reference quality.`
-                          : "This repository has no mmproj file. Image input will stay unavailable for this model."}
+                        {formatProjectors.length
+                          ? `${formatProjectors.length} ${activeFormat === "jns" ? ".vision.jns" : "mmproj"} file${formatProjectors.length === 1 ? "" : "s"} in this repo. ${activeFormat === "jns" ? "Janas finds it beside the .jns model." : "f16 or bf16 keeps the vision tower at reference quality."}`
+                          : activeFormat === "jns"
+                            ? "This repository has no .vision.jns projector for this .jns build. Image input will stay unavailable."
+                            : "This repository has no mmproj file for this GGUF build. Image input will stay unavailable."}
                       </span>
                     </span>
                   </label>
@@ -538,14 +608,14 @@ export function DownloadDialog({
                   ) : null}
                 </div>
 
-                {projectors.length ? (
+                {formatProjectors.length ? (
                   <select
                     value={selectedMmproj ?? ""}
                     onChange={(event) => setSelectedMmproj(event.target.value)}
                     disabled={!includeMmproj}
                     className="field !py-1.5 font-mono text-[10.5px] disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {projectors.map((projector) => (
+                    {formatProjectors.map((projector) => (
                       <option key={projector.path} value={projector.path}>
                         {projector.path} · {projector.quant} ·{" "}
                         {formatBytes(projector.size)}
@@ -560,13 +630,13 @@ export function DownloadDialog({
                     <label
                       className={cn(
                         "flex min-w-0 items-start gap-2",
-                        !mtpHeads.length && "opacity-50",
+                        !formatMtpHeads.length && "opacity-50",
                       )}
                     >
                       <input
                         type="checkbox"
-                        checked={includeMtp && mtpHeads.length > 0}
-                        disabled={!mtpHeads.length}
+                        checked={includeMtp && formatMtpHeads.length > 0}
+                        disabled={!formatMtpHeads.length}
                         onChange={(event) => setIncludeMtp(event.target.checked)}
                         className="mt-0.5 h-3.5 w-3.5 accent-current text-acid-400"
                       />
@@ -576,9 +646,13 @@ export function DownloadDialog({
                           Include MTP head
                         </span>
                         <span className="mt-0.5 block text-[9.5px] leading-4 text-slate-500">
-                          {mtpHeads.length
-                            ? `${mtpHeads.length} detached MTP head${mtpHeads.length === 1 ? "" : "s"} in this repo. A head is its own file. When the download finishes, the tray can convert it to <model>-mtp.jns in one click. A block bundled inside the main GGUF is split out automatically.`
-                            : "This repository has no detached MTP head. The block may sit inside the model file, which converts with it."}
+                          {formatMtpHeads.length
+                            ? activeFormat === "jns"
+                              ? `${formatMtpHeads.length} native .jns MTP head${formatMtpHeads.length === 1 ? "" : "s"} in this repo. Pair it in the downloads tray to copy it to <model>-mtp.jns.`
+                              : `${formatMtpHeads.length} detached GGUF MTP head${formatMtpHeads.length === 1 ? "" : "s"} in this repo. A head is its own file. When the download finishes, the tray can convert it to <model>-mtp.jns in one click. A block bundled inside the main GGUF is split out automatically.`
+                            : activeFormat === "jns"
+                              ? "This repository has no native .jns MTP head. Janas can also use a block inside the model or auto-discover <model>-mtp.jns."
+                              : "This repository has no detached GGUF MTP head. The block may sit inside the model file, which converts with it."}
                         </span>
                       </span>
                     </label>
@@ -589,14 +663,14 @@ export function DownloadDialog({
                     ) : null}
                   </div>
 
-                  {mtpHeads.length ? (
+                  {formatMtpHeads.length ? (
                     <select
                       value={selectedMtp ?? ""}
                       onChange={(event) => setSelectedMtp(event.target.value)}
                       disabled={!includeMtp}
                       className="field !py-1.5 font-mono text-[10.5px] disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      {mtpHeads.map((head) => (
+                      {formatMtpHeads.map((head) => (
                         <option key={head.path} value={head.path}>
                           {head.path} · {head.quant} · {formatBytes(head.size)}
                           {head.recommended ? " · recommended" : ""}

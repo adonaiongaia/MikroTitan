@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { CheckCircle2, Pause, Play, X } from "lucide-react";
 
 import { cn } from "../../lib/cn";
@@ -15,6 +16,12 @@ interface DownloadsTrayProps {
   onPairBase?: (basePath: string) => void;
   /** Build `<model>-mtp.jns` from a downloaded head and its main GGUF. */
   onConvertHead?: (head: string, main: string) => void;
+  /** Pair a downloaded Janas projector or native `.jns` MTP head. */
+  onPairDownloaded?: (
+    kind: "projector" | "mtp",
+    main: string,
+    companion: string,
+  ) => Promise<void> | void;
   /** A model conversion is already running. */
   convertBusy?: boolean;
   /** Sidecars this session wrote, keyed by their full path. */
@@ -38,9 +45,27 @@ export function DownloadsTray({
   onClearFinished,
   onPairBase,
   onConvertHead,
+  onPairDownloaded,
   convertBusy = false,
   builtHeads = {},
 }: DownloadsTrayProps) {
+  const [paired, setPaired] = useState<Record<string, true>>({});
+  const pairActionClass =
+    "shrink-0 rounded-md border border-violet-400/30 bg-violet-400/10 px-1.5 py-0.5 text-[9px] font-medium text-violet-200 transition hover:bg-violet-400/20 disabled:cursor-not-allowed disabled:opacity-40";
+  const pair = async (
+    key: string,
+    kind: "projector" | "mtp",
+    main: string,
+    companion: string,
+  ) => {
+    if (!onPairDownloaded) return;
+    try {
+      await onPairDownloaded(kind, main, companion);
+      setPaired((current) => ({ ...current, [key]: true }));
+    } catch {
+      // The app shows the error toast; keep the Pair button available.
+    }
+  };
   const items = Object.values(downloads);
   if (!items.length) return null;
 
@@ -121,11 +146,15 @@ export function DownloadsTray({
                 {download.status === "complete" && download.matching_base && onPairBase ? (
                   <button
                     type="button"
-                    onClick={() => onPairBase(download.matching_base as string)}
+                    onClick={() => {
+                      setPaired((current) => ({ ...current, [`lora:${download.id}`]: true }));
+                      onPairBase(download.matching_base as string);
+                    }}
                     title={download.matching_base}
-                    className="shrink-0 rounded-md border border-acid-400/25 bg-acid-400/10 px-1.5 py-0.5 text-[9px] font-medium text-acid-200 transition hover:bg-acid-400/20"
+                    disabled={Boolean(paired[`lora:${download.id}`])}
+                    className={pairActionClass}
                   >
-                    Pair with Base Model
+                    {paired[`lora:${download.id}`] ? "Paired" : "Pair with Base Model"}
                   </button>
                 ) : null}
                 {running || paused ? (
@@ -163,6 +192,40 @@ export function DownloadsTray({
                 ) : null}
               </div>
               {download.status === "complete" &&
+              download.vision_projector &&
+              download.vision_main ? (
+                <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-sky-400/20 bg-sky-400/5 px-2 py-1.5">
+                  <span
+                    className="truncate text-[9px] leading-4 text-sky-200/70"
+                    title={download.vision_projector}
+                  >
+                    Janas vision projector ready
+                  </span>
+                  {paired[`projector:${download.id}`] ? (
+                    <span className="flex shrink-0 items-center gap-1 text-[9px] text-emerald-300/80">
+                      <CheckCircle2 className="h-3 w-3" /> Paired
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void pair(
+                          `projector:${download.id}`,
+                          "projector",
+                          download.vision_main as string,
+                          download.vision_projector as string,
+                        )
+                      }
+                      disabled={!onPairDownloaded}
+                      title={`Pair ${download.vision_projector} with ${download.vision_main}`}
+                      className={pairActionClass}
+                    >
+                      Pair projector
+                    </button>
+                  )}
+                </div>
+              ) : null}
+              {download.status === "complete" &&
               download.mtp_head &&
               download.mtp_main ? (
                 headBuilt ? (
@@ -174,6 +237,37 @@ export function DownloadsTray({
                     >
                       MTP sidecar built
                     </span>
+                  </div>
+                ) : download.mtp_head.toLowerCase().endsWith(".jns") ? (
+                  <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-violet-400/20 bg-violet-400/5 px-2 py-1.5">
+                    <span
+                      className="truncate text-[9px] leading-4 text-violet-200/70"
+                      title={download.mtp_head}
+                    >
+                      Native .jns MTP head ready
+                    </span>
+                    {paired[`mtp:${download.id}`] ? (
+                      <span className="flex shrink-0 items-center gap-1 text-[9px] text-emerald-300/80">
+                        <CheckCircle2 className="h-3 w-3" /> Paired
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void pair(
+                            `mtp:${download.id}`,
+                            "mtp",
+                            download.mtp_main as string,
+                            download.mtp_head as string,
+                          )
+                        }
+                        disabled={!onPairDownloaded}
+                        title={`Pair ${download.mtp_head} beside ${download.mtp_main}`}
+                        className={pairActionClass}
+                      >
+                        Pair MTP
+                      </button>
+                    )}
                   </div>
                 ) : onConvertHead ? (
                   <div className="mt-2 flex items-center justify-between gap-2 rounded-lg border border-violet-400/20 bg-violet-400/5 px-2 py-1.5">
@@ -197,7 +291,7 @@ export function DownloadsTray({
                           ? "A conversion is already running"
                           : `Convert ${download.mtp_head} to a sidecar beside the .jns model`
                       }
-                      className="shrink-0 rounded-md border border-violet-400/30 bg-violet-400/10 px-1.5 py-0.5 text-[9px] font-medium text-violet-200 transition hover:bg-violet-400/20 disabled:cursor-not-allowed disabled:opacity-40"
+                      className={pairActionClass}
                     >
                       Convert MTP head
                     </button>

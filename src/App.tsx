@@ -24,7 +24,7 @@ import { adoptSettings } from "./hooks/useSettings";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { api, Events } from "./lib/api";
 import { engineLabel } from "./lib/engine-controller";
-import { errorMessage, mtpSidecarPath } from "./lib/format";
+import { errorMessage } from "./lib/format";
 import type { AppUpdateInfo, ViewId } from "./types";
 
 const HEADINGS: Record<ViewId, { title: string; subtitle: string }> = {
@@ -353,23 +353,6 @@ export default function App() {
             <ModelLibraryView
               onUseModel={useModel}
               onStartDownload={downloads.start}
-              onPairMtpHead={async (main, head) => {
-                if (head.toLowerCase().endsWith(".jns")) {
-                  await api.pairJnsMtpHead(main, head);
-                  setToast(
-                    "MTP head paired. The engine will find it beside the model.",
-                  );
-                  return;
-                }
-                setView("compiler");
-                void converter.startHead({
-                  head,
-                  model: main,
-                  output: mtpSidecarPath(main),
-                  overwrite: false,
-                });
-              }}
-              onUnpairMtp={async (main) => api.unpairJnsMtp(main)}
               pairTarget={libraryPairTarget}
               onPairTargetHandled={() => setLibraryPairTarget(null)}
               onNotify={setToast}
@@ -402,6 +385,30 @@ export default function App() {
         onConvertHead={(head, main) => {
           setView("compiler");
           void converter.startHeadAfterDownload({ head, main });
+        }}
+        onPairDownloaded={async (kind, main, companion) => {
+          try {
+            const current = await api.inspectModelCompanions(main);
+            const projector =
+              kind === "projector" ? companion : current.vision.bound_path;
+            const mtp = kind === "mtp" ? companion : current.mtp.bound_path;
+            await api.pairModelCompanions(
+              main,
+              projector,
+              null,
+              8,
+              mtp,
+              [],
+            );
+            setToast(
+              kind === "projector"
+                ? "Vision projector paired beside the .jns model. Use the model or restart Janas to apply."
+                : "MTP head paired beside the .jns model. Use the model or restart Janas to apply.",
+            );
+          } catch (err) {
+            setToast(errorMessage(err));
+            throw err;
+          }
         }}
       />
 

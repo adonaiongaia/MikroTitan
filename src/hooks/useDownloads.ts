@@ -79,6 +79,8 @@ export function useDownloads() {
           matching_base: null,
           mtp_head: null,
           mtp_main: null,
+          vision_projector: null,
+          vision_main: null,
         },
       };
     });

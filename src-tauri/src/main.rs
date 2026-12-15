@@ -21,6 +21,7 @@ mod git;
 mod gpu_doctor;
 mod huggingface;
 mod janas_catalog;
+mod jns;
 mod linux_media;
 mod logging;
 mod mcp;
@@ -883,8 +884,6 @@ fn main() {
             start_head_conversion,
             start_download_head_conversion,
             mtp_head::inspect_jns_mtp,
-            mtp_head::pair_jns_mtp_head,
-            mtp_head::unpair_jns_mtp,
             cancel_conversion,
             conversion_preflight,
             get_janas_catalog,
@@ -935,6 +934,7 @@ fn main() {
             companions::apply_model_bundle,
             companions::choose_llama_model,
             companions::pair_model_companions,
+            companions::unpair_jns_companion,
             mcp::mcp_probe,
             engines::binary::download_and_extract_binary,
             engines::binary::rollback_binary,

@@ -1,12 +1,17 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 
-import type { JnsMtpInspection, LibraryModel } from "../../types";
+import type {
+  CompanionCandidate,
+  CompanionPairing,
+  GgufCompanionInfo,
+  LibraryModel,
+} from "../../types";
 import {
-  MtpActions,
-  buildMtpCleanupItems,
+  CompanionRowBadges,
   isLibraryModelVisible,
 } from "./ModelLibraryView";
+import { CompanionDrawer } from "./CompanionDrawer";
 
 vi.mock("../../lib/api", () => ({ api: {} }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -51,97 +56,299 @@ function model(overrides: Partial<LibraryModel> = {}): LibraryModel {
     mmproj: false,
     mtp_sidecar: false,
     mtp_head: false,
-    mtp_configured: true,
-    mtp_sidecar_path: "/models/qwen4-mtp.jns",
+    mtp_configured: false,
+    mtp_sidecar_path: null,
     ...overrides,
   };
 }
 
-const main = model();
-const sidecar = model({
+function companionInfo(
+  path: string,
+  overrides: Partial<GgufCompanionInfo> = {},
+): GgufCompanionInfo {
+  return {
+    path,
+    file_name: path.split("/").pop() ?? path,
+    role: "main_llm",
+    architecture: "qwen35",
+    name: "Qwen",
+    tokenizer_model: null,
+    vocab_size: null,
+    context_length: null,
+    projection_dim: null,
+    parameter_estimate: null,
+    byte_size: 1_000_000,
+    quant: "Q4_K_M",
+    tensor_count: 0,
+    vision_tensor_count: 0,
+    vision_markers: [],
+    vision_family: null,
+    nextn_layers: 0,
+    mtp_head: null,
+    general_type: null,
+    adapter_alpha: null,
+    ...overrides,
+  };
+}
+
+function candidate(
+  path: string,
+  overrides: Partial<CompanionCandidate> = {},
+): CompanionCandidate {
+  return {
+    path,
+    file_name: path.split("/").pop() ?? path,
+    architecture: "qwen35",
+    vocab_size: null,
+    quant: "JNS",
+    parameter_estimate: null,
+    size_bytes: 50_000,
+    score: 80,
+    compatible: true,
+    reasons: [],
+    ...overrides,
+  };
+}
+
+function pairing(
+  engine: "llama" | "janas",
+  overrides: Partial<CompanionPairing> = {},
+): CompanionPairing {
+  const mainPath =
+    engine === "janas" ? "/models/qwen3.5-4b.jns" : "/models/qwen3.5-4b.gguf";
+  return {
+    engine,
+    main: companionInfo(mainPath, {
+      role: "vision_main",
+      vision_family: "qwen3.5-vl",
+    }),
+    vision: {
+      bound_path: null,
+      recommended: null,
+      candidates: [],
+      missing: true,
+      message: "Missing projector",
+    },
+    draft: {
+      bound_path: null,
+      recommended: null,
+      candidates: [],
+      paired: false,
+      message: "No draft",
+      combined_bytes: 0,
+    },
+    mtp: {
+      bound_path: null,
+      recommended: null,
+      candidates: [],
+      message: "No MTP head",
+    },
+    lora: {
+      bound: [],
+      candidates: [],
+      message: "No LoRA",
+      combined_bytes: 0,
+    },
+    combined_size_bytes: 1_000_000,
+    estimated_runtime_bytes: 1_000_000,
+    estimated_ram_bytes: 1_000_000,
+    estimated_vram_bytes: 1_000_000,
+    repo: null,
+    active_bundle_id: null,
+    cleanup: [],
+    ...overrides,
+  };
+}
+
+const jnsMain = model();
+const hiddenSidecar = model({
   name: "qwen4-mtp",
   path: "/models/qwen4-mtp.jns",
   mtp_sidecar: true,
-  mtp_configured: false,
-  mtp_sidecar_path: null,
 });
-const head = model({
+const hiddenHead = model({
   name: "qwen4-mtp-q4k",
   path: "/models/qwen4-mtp-q4k.jns",
   mtp_head: true,
-  mtp_configured: false,
-  mtp_sidecar_path: null,
 });
-const nativeMain = model({
-  name: "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M",
-  path: "/models/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.jns",
-  mtp_configured: false,
-  mtp_sidecar_path: null,
+const hiddenProjector = model({
+  name: "qwen4.vision",
+  path: "/models/qwen4.vision.jns",
+  format: "JNS",
+  mmproj: true,
 });
 
-const inspection: JnsMtpInspection = {
-  main: main.path,
-  sidecar: "/models/qwen4-mtp.jns",
-  sidecar_exists: true,
-  heads: [
-    {
-      path: head.path,
-      file_name: "qwen4-mtp-q4k.jns",
-      size_bytes: 1_000,
-      kind: "jns",
-    },
-  ],
-};
-
-function actions(target: LibraryModel): string {
-  return renderToStaticMarkup(
-    <MtpActions
-      model={target}
-      busy={false}
-      canUnpair
-      onUnpair={() => undefined}
-      onCleanup={() => undefined}
-    />,
-  );
-}
-
-describe("Library MTP actions", () => {
-  it("shows Unpair on the main row and hides MTP rows", () => {
-    const visible = [main, sidecar, head, nativeMain].filter(
+describe("Library companion rows", () => {
+  it("hides sidecars, heads and Janas vision encoders from the main list", () => {
+    const visible = [jnsMain, hiddenSidecar, hiddenHead, hiddenProjector].filter(
       isLibraryModelVisible,
     );
-    expect(visible.map((entry) => entry.name)).toEqual([
-      "qwen4",
-      "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M",
-    ]);
-
-    const markup = actions(main);
-    expect(markup).toContain("MTP paired");
-    expect(markup).toContain("Unpair");
-    expect(markup).toContain("MTP files");
-
-    expect(actions(sidecar)).toBe("");
-    expect(actions(head)).toBe("");
+    expect(visible.map((entry) => entry.name)).toEqual(["qwen4"]);
+    // A GGUF mmproj is already hidden by the backend scan and keeps the same
+    // visibility rule.
+    const ggufMain = model({
+      name: "qwen4",
+      path: "/models/qwen4.gguf",
+      format: "GGUF",
+    });
+    expect(isLibraryModelVisible(ggufMain)).toBe(true);
   });
 
-  it("lists the hidden downloaded head for MTP cleanup", () => {
-    const items = buildMtpCleanupItems(main, inspection, true);
-    expect(items.map((item) => item.kind)).toEqual(["sidecar", "head"]);
-    expect(items[1]).toMatchObject({
-      path: head.path,
-      label: "qwen4-mtp-q4k.jns",
-      size_bytes: 1_000,
+  it("shows the same compact badges for a Janas row without draft or LoRA", () => {
+    const info = companionInfo("/models/qwen3.5-4b.jns", {
+      role: "vision_main",
+      vision_family: "qwen3.5-vl",
     });
-
-    const withoutSidecar = model({
-      mtp_configured: false,
-      mtp_sidecar_path: null,
+    const pairingValue = pairing("janas", {
+      main: info,
+      vision: {
+        bound_path: null,
+        recommended: candidate("/models/qwen3.5-4b-q8.vision.jns"),
+        candidates: [candidate("/models/qwen3.5-4b-q8.vision.jns")],
+        missing: true,
+        message: "Missing projector",
+      },
+      mtp: {
+        bound_path: null,
+        recommended: candidate("/models/qwen3.5-4b-mtp-q4k.jns"),
+        candidates: [candidate("/models/qwen3.5-4b-mtp-q4k.jns")],
+        message: "MTP head available",
+      },
     });
-    const headOnly = buildMtpCleanupItems(
-      withoutSidecar,
-      { ...inspection, sidecar_exists: false },
-      true,
+    const html = renderToStaticMarkup(
+      <CompanionRowBadges
+        model={jnsMain}
+        info={info}
+        pairing={pairingValue}
+        busy={false}
+        onQuickPair={() => undefined}
+        onOpenPairing={() => undefined}
+      />,
     );
-    expect(headOnly.map((item) => item.kind)).toEqual(["head"]);
+    expect(html).toContain("Missing projector · Pair");
+    expect(html).toContain("MTP head available · Pair");
+    expect(html).not.toContain("Draft");
+    expect(html).not.toContain("LoRA");
+    expect(html).not.toContain("Pair MTP");
+  });
+
+  it("shows bound vision, MTP and llama-only speculation badges", () => {
+    const ggufMain = model({
+      name: "qwen3.5-4b",
+      path: "/models/qwen3.5-4b.gguf",
+      format: "GGUF",
+    });
+    const info = companionInfo(ggufMain.path, {
+      role: "vision_main",
+      vision_family: "qwen3.5-vl",
+    });
+    const draft = candidate("/models/qwen3.5-0.8b.gguf");
+    const pairingValue = pairing("llama", {
+      main: info,
+      vision: {
+        bound_path: "/models/mmproj-f16.gguf",
+        recommended: null,
+        candidates: [],
+        missing: false,
+        message: "Vision ready",
+      },
+      draft: {
+        bound_path: draft.path,
+        recommended: draft,
+        candidates: [draft],
+        paired: true,
+        message: "Draft paired",
+        combined_bytes: 500_000,
+      },
+      mtp: {
+        bound_path: "/models/mtp-qwen.gguf",
+        recommended: null,
+        candidates: [],
+        message: "MTP paired",
+      },
+      lora: {
+        bound: [{ path: "/models/style.gguf", scale: 1 }],
+        candidates: [],
+        message: "LoRA bound",
+        combined_bytes: 10_000,
+      },
+    });
+    const html = renderToStaticMarkup(
+      <CompanionRowBadges
+        model={ggufMain}
+        info={info}
+        pairing={pairingValue}
+        busy={false}
+        onQuickPair={() => undefined}
+        onOpenPairing={() => undefined}
+      />,
+    );
+    expect(html).toContain("Vision ready");
+    expect(html).toContain("MTP paired");
+    expect(html).toContain("Draft paired");
+    expect(html).toContain("LoRA ×1");
+  });
+});
+
+describe("shared CompanionDrawer", () => {
+  const renderDrawer = (value: CompanionPairing) =>
+    renderToStaticMarkup(
+      <CompanionDrawer
+        pairing={value}
+        models={[]}
+        onClose={() => undefined}
+        onUse={async () => undefined}
+        onChanged={() => undefined}
+        onStartDownload={async () => "job"}
+      />,
+    );
+
+  it("renders the shared sections and cleanup/unpair for Janas only", () => {
+    const info = companionInfo("/models/qwen3.5-4b.jns", {
+      role: "vision_main",
+      vision_family: "qwen3.5-vl",
+    });
+    const value = pairing("janas", {
+      main: info,
+      repo: null,
+      cleanup: [
+        {
+          path: "/models/qwen3.5-4b.vision.jns",
+          label: "qwen3.5-4b.vision.jns",
+          kind: "projector",
+          size_bytes: 100,
+          exists: true,
+          paired: true,
+        },
+      ],
+    });
+    const html = renderDrawer(value);
+    expect(html).toContain("Vision projector");
+    expect(html).toContain("MTP head");
+    expect(html).toContain("Companion files and cleanup");
+    expect(html).toContain("Unpair");
+    expect(html).toContain("Janas discovers");
+    expect(html).toContain("Test pair");
+    expect(html).toContain("Use bundle");
+    expect(html).not.toContain("Speculative draft model");
+    expect(html).not.toContain("LoRA adapters");
+  });
+
+  it("keeps draft and LoRA sections for a GGUF bundle", () => {
+    const info = companionInfo("/models/qwen3.5-4b.gguf", {
+      role: "vision_main",
+      vision_family: "qwen3.5-vl",
+    });
+    const html = renderDrawer(
+      pairing("llama", {
+        main: info,
+        repo: null,
+      }),
+    );
+    expect(html).toContain("Vision projector");
+    expect(html).toContain("MTP head");
+    expect(html).toContain("Speculative draft model");
+    expect(html).toContain("LoRA adapters");
+    expect(html).not.toContain("Janas discovers");
   });
 });

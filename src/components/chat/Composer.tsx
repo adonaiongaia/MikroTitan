@@ -52,6 +52,8 @@ export interface ComposerVisionWarning {
   busy: boolean;
   /** The projector is bound, but the running engine was started without it. */
   needsRestart: boolean;
+  restartLabel?: string;
+  pairLabel?: string;
   onRestart: () => void;
   onPair?: () => void;
   onDownload?: () => void;
@@ -443,7 +445,7 @@ export function Composer({
                   busy={visionWarning.busy}
                   onClick={visionWarning.onRestart}
                 >
-                  Restart llama.cpp
+                  {visionWarning.restartLabel ?? "Restart llama.cpp"}
                 </Button>
               ) : null}
               {visionWarning.candidateName && visionWarning.onPair ? (
@@ -454,7 +456,7 @@ export function Composer({
                   onClick={visionWarning.onPair}
                   icon={<Eye className="h-3 w-3" />}
                 >
-                  Pair detected MMPROJ
+                  {visionWarning.pairLabel ?? "Pair detected MMPROJ"}
                 </Button>
               ) : null}
               {visionWarning.canDownload && visionWarning.onDownload ? (

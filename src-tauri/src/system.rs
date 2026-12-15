@@ -2141,7 +2141,14 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
             let mmproj = header_info
                 .as_ref()
                 .map(|info| info.role == crate::companions::ModelRole::Mmproj)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || (format == "JNS"
+                    && path
+                        .file_name()
+                        .map(|name| {
+                            crate::jns::is_vision_jns_name(&name.to_string_lossy())
+                        })
+                        .unwrap_or(false));
             let inferred =
                 infer_quant(&format!("{} {} {}", name, haystack, path.to_string_lossy()));
             let quant = choose_quant(
@@ -2220,7 +2227,11 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
 
     // Detached heads and generated sidecars belong to a main model. They are
     // files in the folder, but they must not appear in any model picker.
-    models.retain(|model| !model.mtp_sidecar && !model.mtp_head);
+    models.retain(|model| {
+        !model.mtp_sidecar
+            && !model.mtp_head
+            && !(model.format == "JNS" && model.mmproj)
+    });
 
     models.sort_by(|a, b| {
         b.size_bytes

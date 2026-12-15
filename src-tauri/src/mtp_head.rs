@@ -85,12 +85,6 @@ pub struct JnsMtpInspection {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct JnsMtpPairResult {
-    pub output_path: String,
-    pub output_size: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct MtpUnpairResult {
     pub sidecar_path: String,
     pub removed_sidecar: bool,
@@ -291,7 +285,7 @@ fn stem_before_mtp(stem: &str) -> Option<&str> {
 
 /// True when a head file name belongs to this main. A Gemma assistant has
 /// `-assistant` in place of an MTP marker.
-fn head_relates_to_main(head_name: &str, main_name: &str, kind: HeadKind) -> bool {
+pub(crate) fn head_relates_to_main(head_name: &str, main_name: &str, kind: HeadKind) -> bool {
     let head = head_name.to_ascii_lowercase();
     let main = main_name.to_ascii_lowercase();
     let Some(head_stem) = head
@@ -577,7 +571,7 @@ pub async fn inspect_jns_mtp(
     .map_err(|err| AppError::message(format!("The MTP head scan stopped: {err}")))?
 }
 
-fn inspect_jns_mtp_snapshot(
+pub(crate) fn inspect_jns_mtp_snapshot(
     models_root: &Path,
     path: &str,
     repo: Option<&str>,
@@ -656,9 +650,11 @@ fn inspect_jns_mtp_snapshot(
                 continue;
             }
             // A head for another model in the same folder or repository is
-            // not this model's head. Only the selected main's own head is
-            // offered for pairing and cleanup.
-            if !head_relates_to_main(&info.name, &main_name, HeadKind::BlockHead) {
+            // not this model's head. Only the selected main's own, matching
+            // head is offered for pairing and cleanup.
+            if !head_relates_to_main(&info.name, &main_name, HeadKind::BlockHead)
+                || validate_jns_head_pair(&main, &candidate).is_err()
+            {
                 continue;
             }
             heads.push(JnsMtpHead {
@@ -727,27 +723,11 @@ fn collect_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Copy a native `.jns` MTP head beside its main model. A `.gguf` head is
-/// converted instead; this path only moves an already-native sidecar into the
-/// name the engine looks for.
-#[tauri::command(rename_all = "snake_case")]
-pub async fn pair_jns_mtp_head(
-    main_path: String,
-    head_path: String,
-) -> AppResult<JnsMtpPairResult> {
-    tauri::async_runtime::spawn_blocking(move || {
-        pair_jns_mtp_head_snapshot(&main_path, &head_path)
-    })
-    .await
-    .map_err(|err| AppError::message(format!("The MTP head copy stopped: {err}")))?
-}
-
-fn pair_jns_mtp_head_snapshot(
-    main_path: &str,
-    head_path: &str,
-) -> AppResult<JnsMtpPairResult> {
-    let main = settings::expand_home(main_path.trim());
-    let head = settings::expand_home(head_path.trim());
+/// Validate that a native `.jns` file is a detached MTP head for `main`.
+/// Shared by the unified bundle validator, inspection and download scan so
+/// all three reject a full model, a projector, or a head made for another
+/// model's shape. The header and metadata checks mirror Janas's `fits()`.
+pub(crate) fn validate_jns_head_pair(main: &Path, head: &Path) -> AppResult<()> {
     if !main.is_file() {
         return Err(AppError::message(format!(
             "The main .jns model does not exist: {}",
@@ -759,7 +739,7 @@ fn pair_jns_mtp_head_snapshot(
         .map(|ext| ext.eq_ignore_ascii_case("jns"))
         .unwrap_or(false)
     {
-        return Err(AppError::message("Choose the main .jns model first."));
+        return Err(AppError::message("Choose a .jns main model first."));
     }
     if !head.is_file() {
         return Err(AppError::message(format!(
@@ -772,91 +752,99 @@ fn pair_jns_mtp_head_snapshot(
         .map(|ext| ext.eq_ignore_ascii_case("jns"))
         .unwrap_or(false)
     {
-        return Err(AppError::message("The MTP head must be a .jns file."));
+        return Err(AppError::message("The MTP head must be a native .jns file."));
     }
     if main == head {
         return Err(AppError::message(
             "The main model and the MTP head must be different files.",
         ));
     }
-    let head_name = head
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let head_size = fs::metadata(&head).map(|meta| meta.len()).unwrap_or(0);
     let main_name = main
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
-    let main_size = fs::metadata(&main).map(|meta| meta.len()).unwrap_or(0);
-    // The name is only a hint: a full model can be called
-    // `...-MTP-Q4_K_M.jns`. The chosen head must also share this main's stem
-    // and be much smaller than it.
+    let main_size = fs::metadata(main).map(|meta| meta.len()).unwrap_or(0);
+    let head_name = head
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let head_size = fs::metadata(head).map(|meta| meta.len()).unwrap_or(0);
     let selected_main = JnsSibling {
-        name: main_name,
+        name: main_name.clone(),
         size_bytes: main_size,
     };
-    if !is_detached_jns_head(&head_name, head_size, &[selected_main]) {
+    if !is_detached_jns_head(&head_name, head_size, &[selected_main])
+        || !head_relates_to_main(&head_name, &main_name, HeadKind::BlockHead)
+    {
         return Err(AppError::message(
             "Choose the detached MTP head (.jns): a smaller file that belongs to this model.",
         ));
     }
-
-    let output = crate::conversion_plan::sidecar_path(&main);
-    if output == head {
-        let output_size = fs::metadata(&head).map(|meta| meta.len()).unwrap_or(0);
-        return Ok(JnsMtpPairResult {
-            output_path: output.to_string_lossy().to_string(),
-            output_size,
-        });
+    let main_info = crate::jns::read_info(main)?;
+    let head_info = crate::jns::read_info(head)?;
+    if head_info.is_vision_projector() {
+        return Err(AppError::message(
+            "The chosen .jns file is a vision projector, not an MTP head.",
+        ));
     }
-    if output.is_file() {
+    if head_info.n_layer != 1 {
         return Err(AppError::message(format!(
-            "{} already exists, so this head is already paired. Delete it first to pair it again.",
-            output.display()
+            "The .jns MTP head must hold one MTP block, but {} has {} layers.",
+            head_name, head_info.n_layer
         )));
     }
-    let parent = output.parent().ok_or_else(|| {
-        AppError::message(format!(
-            "Could not find the folder for {}",
-            output.display()
-        ))
-    })?;
-    fs::create_dir_all(parent)?;
-    let part = output.with_extension("jns.part");
-    let _ = fs::remove_file(&part);
-    fs::copy(&head, &part).map_err(|err| {
-        AppError::message(format!(
-            "Could not copy {} beside the model: {err}",
-            head.display()
-        ))
-    })?;
-    if let Err(err) = fs::rename(&part, &output) {
-        let _ = fs::remove_file(&part);
+    let main_arch = main_info.architecture.as_deref().unwrap_or_default().trim();
+    let head_arch = head_info.architecture.as_deref().unwrap_or_default().trim();
+    if main_arch.is_empty() || head_arch.is_empty() || main_arch != head_arch {
         return Err(AppError::message(format!(
-            "Could not finish the MTP sidecar {}: {err}",
-            output.display()
+            "The .jns MTP head is for architecture {}, but the model is {}.",
+            if head_arch.is_empty() { "unknown" } else { head_arch },
+            if main_arch.is_empty() { "unknown" } else { main_arch }
         )));
     }
-    let output_size = fs::metadata(&output).map(|meta| meta.len()).unwrap_or(0);
-    Ok(JnsMtpPairResult {
-        output_path: output.to_string_lossy().to_string(),
-        output_size,
-    })
+    if head_info.d_model != main_info.d_model {
+        return Err(AppError::message(format!(
+            "The .jns MTP head is {} wide, but the model is {}.",
+            head_info.d_model, main_info.d_model
+        )));
+    }
+    if head_info.n_expert != main_info.n_expert
+        || head_info.n_expert_used != main_info.n_expert_used
+    {
+        return Err(AppError::message(format!(
+            "The .jns MTP head has {} experts ({} used a token), but the model has {} ({} used).",
+            head_info.n_expert,
+            head_info.n_expert_used,
+            main_info.n_expert,
+            main_info.n_expert_used
+        )));
+    }
+    if let (Some(main_tokens), Some(head_tokens)) =
+        (main_info.token_count, head_info.token_count)
+    {
+        if main_tokens != 0 && head_tokens != 0 && main_tokens != head_tokens {
+            return Err(AppError::message(format!(
+                "The .jns MTP head was made for a vocabulary of {head_tokens}, but the model has {main_tokens}."
+            )));
+        }
+    }
+    for (key, main_value) in &main_info.hyperparams {
+        if let Some(head_value) = head_info.hyperparams.get(key) {
+            if head_value != main_value {
+                let label = key.rsplit_once('.').map(|(_, suffix)| suffix).unwrap_or(key);
+                return Err(AppError::message(format!(
+                    "The .jns MTP head was made for a model with {label} {head_value}, but this model has {main_value}."
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Remove a model's MTP sidecar and the saved MTP settings that point at it.
 /// The engine must be restarted afterwards; a running process can still hold
-/// the old file open.
-#[tauri::command(rename_all = "snake_case")]
-pub fn unpair_jns_mtp(
-    store: State<'_, Arc<SettingsStore>>,
-    main_path: String,
-) -> AppResult<MtpUnpairResult> {
-    unpair_jns_mtp_snapshot(store.inner().as_ref(), &main_path)
-}
-
-fn unpair_jns_mtp_snapshot(
+/// the old file open. Called through the unified unpair command.
+pub(crate) fn unpair_jns_mtp_snapshot(
     store: &SettingsStore,
     main_path: &str,
 ) -> AppResult<MtpUnpairResult> {
@@ -896,8 +884,10 @@ fn unpair_jns_mtp_snapshot(
             settings_cleared = true;
         }
     }
-    if configured_sidecar && !settings.mtp_mode.eq_ignore_ascii_case("off") {
-        settings.mtp_mode = "off".into();
+    if configured_sidecar {
+        // Auto lets the next selected model find its own sidecar; only this
+        // model's explicit path is removed.
+        settings.mtp_mode = "auto".into();
         settings_cleared = true;
     }
     if settings_cleared {
@@ -1100,12 +1090,17 @@ mod tests {
         fs::create_dir_all(&model_dir).expect("create the model folder");
         fs::create_dir_all(&heads_dir).expect("create the heads folder");
         let main = model_dir.join("qwen4.jns");
-        fs::write(&main, vec![0u8; 400]).expect("write the main model");
+        let mut main_spec = crate::jns::TestJns::new("qwen4exp", 1024, 2);
+        main_spec.pad_bytes = 64 * 1024;
+        main_spec.write(&main).expect("write the main model");
         write_block_head(&heads_dir.join("qwen4-mtp-z.gguf"), "qwen4exp", 40, 41);
         write_gemma_assistant(&repo.join("qwen4-assistant.gguf"));
         write_block_head(&repo.join("full.gguf"), "qwen4exp", 0, 41);
         write_plain_gguf(&repo.join("other.gguf"));
-        fs::write(heads_dir.join("qwen4-mtp-q4k.jns"), b"native").expect("write a native head");
+        let native_head = heads_dir.join("qwen4-mtp-q4k.jns");
+        crate::jns::TestJns::new("qwen4exp", 1024, 1)
+            .write(&native_head)
+            .expect("write a native head");
         fs::write(
             model_dir.join(
                 "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q4_K_M.jns",
@@ -1170,11 +1165,16 @@ mod tests {
         fs::create_dir_all(&repo).expect("create the two-model repository");
         let first = repo.join("qwen4.jns");
         let second = repo.join("qwen8.jns");
-        fs::write(&first, vec![0u8; 400]).expect("write the first main");
-        fs::write(&second, vec![0u8; 400]).expect("write the second main");
-        fs::write(repo.join("qwen4-mtp-q4k.jns"), b"first head")
+        for (path, arch) in [(&first, "qwen4exp"), (&second, "qwen8exp")] {
+            let mut spec = crate::jns::TestJns::new(arch, 1024, 2);
+            spec.pad_bytes = 64 * 1024;
+            spec.write(path).expect("write a main model");
+        }
+        crate::jns::TestJns::new("qwen4exp", 1024, 1)
+            .write(&repo.join("qwen4-mtp-q4k.jns"))
             .expect("write the first native head");
-        fs::write(repo.join("qwen8-mtp-q4k.jns"), b"second head")
+        crate::jns::TestJns::new("qwen8exp", 1024, 1)
+            .write(&repo.join("qwen8-mtp-q4k.jns"))
             .expect("write the second native head");
         write_block_head(&repo.join("qwen4-mtp-q4k.gguf"), "qwen4exp", 47, 48);
         write_block_head(&repo.join("qwen8-mtp-q4k.gguf"), "qwen8exp", 47, 48);
@@ -1214,43 +1214,69 @@ mod tests {
     }
 
     #[test]
-    fn copies_a_native_jns_head_beside_its_model() {
+    fn validates_a_native_jns_head_against_the_main_header_and_metadata() {
         let dir = std::env::temp_dir().join(format!(
-            "mikrotitan-mtp-copy-{}",
+            "mikrotitan-mtp-validate-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create the copy folder");
+        fs::create_dir_all(&dir).expect("create the pair folder");
         let main = dir.join("qwen4.jns");
         let head = dir.join("qwen4-mtp-q4k.jns");
-        fs::write(&main, vec![0u8; 400]).expect("write the main model");
-        fs::write(&head, b"head").expect("write the native head");
+        let hyperparams = vec![
+            ("qwen4exp.block_count".to_string(), 2),
+            ("qwen4exp.embedding_length".to_string(), 1024),
+        ];
+        let mut main_spec = crate::jns::TestJns::new("qwen4exp", 1024, 2);
+        main_spec.pad_bytes = 64 * 1024;
+        main_spec.token_count = Some(100);
+        main_spec.hyperparams = hyperparams.clone();
+        main_spec.write(&main).expect("write the main model");
+        let mut head_spec = crate::jns::TestJns::new("qwen4exp", 1024, 1);
+        head_spec.token_count = Some(100);
+        head_spec.hyperparams = hyperparams;
+        head_spec.write(&head).expect("write the native head");
+        validate_jns_head_pair(&main, &head).expect("the matching head is accepted");
 
-        let result = pair_jns_mtp_head_snapshot(
-            main.to_string_lossy().as_ref(),
-            head.to_string_lossy().as_ref(),
-        )
-        .expect("pair the native head");
-        let sidecar = dir.join("qwen4-mtp.jns");
-        assert_eq!(
-            result.output_path,
-            sidecar.to_string_lossy().to_string()
-        );
-        assert_eq!(fs::read(&sidecar).expect("read the sidecar"), b"head");
-        assert!(head.is_file());
-
-        let error = pair_jns_mtp_head_snapshot(
-            main.to_string_lossy().as_ref(),
-            head.to_string_lossy().as_ref(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("already exists"), "{error}");
+        let mistakes: [(&str, fn(&mut crate::jns::TestJns)); 6] = [
+            ("architecture", |spec: &mut crate::jns::TestJns| {
+                spec.architecture = "other".into();
+            }),
+            ("wide", |spec: &mut crate::jns::TestJns| {
+                spec.d_model = 512;
+            }),
+            ("one MTP block", |spec: &mut crate::jns::TestJns| {
+                spec.n_layer = 2;
+            }),
+            ("experts", |spec: &mut crate::jns::TestJns| {
+                spec.n_expert = 2;
+            }),
+            ("vocabulary", |spec: &mut crate::jns::TestJns| {
+                spec.token_count = Some(101);
+            }),
+            ("block_count", |spec: &mut crate::jns::TestJns| {
+                spec.hyperparams = vec![("qwen4exp.block_count".into(), 3)];
+            }),
+        ];
+        for (expected, change) in mistakes {
+            let mut spec = crate::jns::TestJns::new("qwen4exp", 1024, 1);
+            spec.token_count = Some(100);
+            spec.hyperparams = vec![
+                ("qwen4exp.block_count".into(), 2),
+                ("qwen4exp.embedding_length".into(), 1024),
+            ];
+            change(&mut spec);
+            spec.write(&head).expect("write the mismatched head");
+            let error = validate_jns_head_pair(&main, &head)
+                .expect_err("a mismatched head is refused")
+                .to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn pairing_reads_the_size_not_only_the_head_name() {
+    fn pairing_refuses_a_lookalike_full_model_named_mtp() {
         let dir = std::env::temp_dir().join(format!(
             "mikrotitan-mtp-pair-name-{}",
             std::process::id()
@@ -1259,16 +1285,17 @@ mod tests {
         fs::create_dir_all(&dir).expect("create the pair folder");
         let main = dir.join("Qwen3.6-35B-A3B-Q4_K_M.jns");
         let lookalike = dir.join("Qwen3.6-35B-A3B-MTP-Q4_K_M.jns");
-        fs::write(&main, vec![0u8; 400]).expect("write the main model");
-        fs::write(&lookalike, vec![0u8; 400]).expect("write the lookalike main");
+        crate::jns::TestJns::new("qwen36exp", 1024, 2)
+            .write(&main)
+            .expect("write the main model");
+        crate::jns::TestJns::new("qwen36exp", 1024, 2)
+            .write(&lookalike)
+            .expect("write the lookalike main");
         assert!(is_mtp_jns_name("Qwen3.6-35B-A3B-MTP-Q4_K_M.jns"));
 
-        let error = pair_jns_mtp_head_snapshot(
-            main.to_string_lossy().as_ref(),
-            lookalike.to_string_lossy().as_ref(),
-        )
-        .unwrap_err()
-        .to_string();
+        let error = validate_jns_head_pair(&main, &lookalike)
+            .expect_err("a full-size lookalike is refused")
+            .to_string();
         assert!(error.contains("detached MTP head"), "{error}");
         assert!(!dir
             .join("Qwen3.6-35B-A3B-Q4_K_M-mtp.jns")
@@ -1370,7 +1397,7 @@ mod tests {
         assert!(!sidecar.exists());
         assert_eq!(result.sidecar_path, sidecar.to_string_lossy());
         let saved = store.get();
-        assert_eq!(saved.mtp_mode, "off");
+        assert_eq!(saved.mtp_mode, "auto");
         assert!(saved.mtp_path.is_empty());
         assert!(saved.model_bundles[0].mtp_path.is_empty());
         let _ = fs::remove_dir_all(&root);

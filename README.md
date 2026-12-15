@@ -582,7 +582,7 @@ Voice capture lives in `hooks/useVoiceRecorder.ts`. On Linux it delegates to the
 | `start_conversion`, `cancel_conversion` | converter lifecycle |
 | `search_models`, `list_model_quants`, `get_model_card`, `get_model_card_image` | Hugging Face metadata, the on-demand model card and its images |
 | `start_download`, `cancel_download`, `pause_download`, `resume_download` | downloads and pause/resume |
-| `start_head_conversion`, `start_download_head_conversion`, `inspect_jns_mtp`, `pair_jns_mtp_head`, `unpair_jns_mtp` | detached MTP head conversion, native copy, inspection and removal |
+| `start_head_conversion`, `start_download_head_conversion`, `inspect_jns_mtp` | detached MTP head conversion and inspection |
 | `conversion_preflight`, `get_janas_catalog`, `catalog_quants` | read-only GGUF → JNS plan, the built-in/CLI Janas catalog and its quantizations |
 | `get_settings`, `save_settings`, `probe_binary`, `scan_local_models` | configuration |
 | `get_telemetry`, `benchmark_storage` | hardware sampling and drive test |

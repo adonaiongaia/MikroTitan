@@ -16,7 +16,6 @@ import {
   Trash2,
   TriangleAlert,
   Wrench,
-  X,
   type LucideIcon,
 } from "lucide-react";
 
@@ -32,14 +31,11 @@ import {
 import type {
   CompanionPairing,
   DownloadRequest,
-  JnsMtpHead,
-  JnsMtpInspection,
   LibraryCompanions,
   LibraryDisk,
   LibraryModel,
   ModelProfile,
   ModelVerification,
-  MtpUnpairResult,
 } from "../../types";
 import { Button } from "../ui/Button";
 import { CompanionDrawer } from "./CompanionDrawer";
@@ -49,10 +45,6 @@ import { ModelImportDialog } from "./ModelImportDialog";
 interface ModelLibraryViewProps {
   onUseModel: (path: string) => Promise<void>;
   onStartDownload: (request: DownloadRequest) => Promise<string>;
-  /** Build `<model>-mtp.jns` from a head the user picks for a `.jns` model. */
-  onPairMtpHead?: (mainPath: string, headPath: string) => Promise<void> | void;
-  /** Remove a paired MTP sidecar and turn MTP off for this model. */
-  onUnpairMtp?: (mainPath: string) => Promise<MtpUnpairResult>;
   /** A base model path the download tray asked to pair, e.g. after a LoRA. */
   pairTarget?: string | null;
   onPairTargetHandled?: () => void;
@@ -60,51 +52,18 @@ interface ModelLibraryViewProps {
   onNotify?: (message: string) => void;
 }
 
-export interface MtpCleanupItem {
-  path: string;
-  label: string;
-  kind: "sidecar" | "head";
-  size_bytes?: number;
-  exists: boolean;
-}
-
-/** MTP heads and sidecars are files for a main model, not model rows. */
+/** MTP heads, sidecars and Janas vision encoders belong to a main model. */
 export function isLibraryModelVisible(model: LibraryModel): boolean {
-  return !model.mtp_sidecar && !model.mtp_head;
-}
-
-/** Build the file list for the MTP cleanup dialog. */
-export function buildMtpCleanupItems(
-  model: LibraryModel,
-  inspection: JnsMtpInspection,
-  includeSidecar: boolean,
-): MtpCleanupItem[] {
-  const items: MtpCleanupItem[] = [];
-  if (includeSidecar && (inspection.sidecar_exists || model.mtp_configured)) {
-    items.push({
-      path: inspection.sidecar,
-      label: basename(inspection.sidecar),
-      kind: "sidecar",
-      exists: inspection.sidecar_exists,
-    });
-  }
-  for (const head of inspection.heads) {
-    items.push({
-      path: head.path,
-      label: head.file_name,
-      kind: "head",
-      size_bytes: head.size_bytes,
-      exists: true,
-    });
-  }
-  return items;
+  return (
+    !model.mtp_sidecar &&
+    !model.mtp_head &&
+    !(model.format === "JNS" && model.mmproj)
+  );
 }
 
 export function ModelLibraryView({
   onUseModel,
   onStartDownload,
-  onPairMtpHead,
-  onUnpairMtp,
   pairTarget = null,
   onPairTargetHandled,
   onNotify,
@@ -125,18 +84,6 @@ export function ModelLibraryView({
   );
   const [pairing, setPairing] = useState<CompanionPairing | null>(null);
   const [quickPairing, setQuickPairing] = useState<string | null>(null);
-  const [pairingHead, setPairingHead] = useState<string | null>(null);
-  const [unpairing, setUnpairing] = useState<string | null>(null);
-  const [mtpChoice, setMtpChoice] = useState<{
-    model: LibraryModel;
-    heads: JnsMtpHead[];
-  } | null>(null);
-  const [mtpCleanup, setMtpCleanup] = useState<{
-    model: LibraryModel;
-    items: MtpCleanupItem[];
-    selected: Set<string>;
-  } | null>(null);
-  const [cleaningMtp, setCleaningMtp] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   // Profiles are keyed by canonical path; rows are keyed by the scanned path.
   const [profiles, setProfiles] = useState<Record<string, ModelProfile>>({});
@@ -300,182 +247,6 @@ export function ModelLibraryView({
     }
   };
 
-  const pairHead = async (model: LibraryModel) => {
-    if (!onPairMtpHead) return;
-    setError(null);
-    setPairingHead(model.path);
-    try {
-      const inspection = await api.inspectJnsMtp(model.path, model.repo);
-      if (inspection.sidecar_exists) {
-        await refresh();
-        onNotify?.("This model already has an MTP sidecar.");
-        return;
-      }
-      if (!inspection.heads.length) {
-        setError(
-          `No valid detached MTP head (.gguf or .jns) was found for ${model.name}. Put the head in the same model folder, then try again. You can also use the Compiler's Detached MTP head form.`,
-        );
-        return;
-      }
-      if (inspection.heads.length === 1) {
-        await onPairMtpHead(model.path, inspection.heads[0].path);
-        if (inspection.heads[0].path.toLowerCase().endsWith(".jns")) {
-          await refresh();
-        }
-        return;
-      }
-      setMtpChoice({ model, heads: inspection.heads });
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setPairingHead(null);
-    }
-  };
-
-  const chooseHead = async (head: JnsMtpHead) => {
-    if (!mtpChoice || !onPairMtpHead) return;
-    const main = mtpChoice.model.path;
-    setMtpChoice(null);
-    setError(null);
-    setPairingHead(main);
-    try {
-      await onPairMtpHead(main, head.path);
-      if (head.path.toLowerCase().endsWith(".jns")) {
-        await refresh();
-      }
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setPairingHead(null);
-    }
-  };
-
-  const unpairMtp = async (model: LibraryModel) => {
-    if (!onUnpairMtp) return;
-    const sidecar = model.mtp_sidecar_path ?? "the missing MTP sidecar";
-    const confirmed = await ask(
-      `Unpair MTP?\n\nThis removes ${sidecar} and turns MTP off. It does not delete the downloaded head; use MTP files for that. Stop and start the model to apply. This cannot be undone.`,
-      { title: "Unpair MTP", kind: "warning" },
-    );
-    if (!confirmed) return;
-    setUnpairing(model.path);
-    setError(null);
-    try {
-      const result = await onUnpairMtp(model.path);
-      await refresh();
-      if (result.warnings.length) {
-        setError(result.warnings.join(" "));
-      } else {
-        onNotify?.(
-          result.removed_sidecar
-            ? "MTP unpaired. Stop and start the model to apply."
-            : "MTP is off. The sidecar was already missing. Stop and start the model to apply.",
-        );
-      }
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setUnpairing(null);
-    }
-  };
-
-  const openMtpCleanup = async (model: LibraryModel) => {
-    setError(null);
-    setUnpairing(model.path);
-    try {
-      const inspection = await api.inspectJnsMtp(model.path, model.repo);
-      const items = buildMtpCleanupItems(
-        model,
-        inspection,
-        Boolean(onUnpairMtp),
-      );
-      if (!items.length) {
-        onNotify?.("No MTP files were found for this model.");
-        return;
-      }
-      setMtpCleanup({
-        model,
-        items,
-        selected: new Set(items.map((item) => item.path)),
-      });
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setUnpairing(null);
-    }
-  };
-
-  const toggleMtpItem = (path: string) => {
-    setMtpCleanup((current) => {
-      if (!current) return current;
-      const selected = new Set(current.selected);
-      if (selected.has(path)) {
-        selected.delete(path);
-      } else {
-        selected.add(path);
-      }
-      return { ...current, selected };
-    });
-  };
-
-  const deleteSelectedMtp = async () => {
-    if (!mtpCleanup) return;
-    const { model, items, selected } = mtpCleanup;
-    const chosen = items.filter((item) => selected.has(item.path));
-    if (!chosen.length) return;
-
-    setCleaningMtp(true);
-    setError(null);
-    const problems: string[] = [];
-    let removedSidecar = false;
-    try {
-      const sidecar = chosen.find((item) => item.kind === "sidecar");
-      if (sidecar && onUnpairMtp) {
-        const result = await onUnpairMtp(model.path);
-        removedSidecar = result.removed_sidecar;
-        problems.push(...result.warnings);
-      }
-
-      const failedHeads: MtpCleanupItem[] = [];
-      for (const item of chosen) {
-        if (item.kind !== "head") continue;
-        try {
-          await api.deleteLocalModel(item.path);
-        } catch (err) {
-          failedHeads.push(item);
-          problems.push(`${item.label}: ${errorMessage(err)}`);
-        }
-      }
-
-      await refresh();
-      if (failedHeads.length) {
-        setMtpCleanup({
-          model,
-          items: failedHeads,
-          selected: new Set(failedHeads.map((item) => item.path)),
-        });
-        setError(problems.join(" "));
-      } else {
-        setMtpCleanup(null);
-        if (problems.length) {
-          setError(problems.join(" "));
-        } else {
-          onNotify?.(
-            removedSidecar
-              ? "MTP files removed. Stop and start the model to apply."
-              : chosen.some((item) => item.kind === "head")
-                ? "MTP heads removed."
-                : "MTP settings cleared. Stop and start the model to apply.",
-          );
-        }
-      }
-    } catch (err) {
-      setError(errorMessage(err));
-    } finally {
-      setCleaningMtp(false);
-    }
-  };
-
   const quickPair = async (item: CompanionPairing) => {
     const candidate = item.vision.recommended;
     if (!candidate) {
@@ -485,8 +256,10 @@ export function ModelLibraryView({
     setQuickPairing(item.main.path);
     setError(null);
     try {
-      const draft =
-        item.draft.bound_path ?? item.draft.recommended?.path ?? null;
+      const janas = item.engine === "janas" || item.main.path.endsWith(".jns");
+      const draft = janas
+        ? null
+        : (item.draft.bound_path ?? item.draft.recommended?.path ?? null);
       const mtp = draft
         ? null
         : (item.mtp.bound_path ?? item.mtp.recommended?.path ?? null);
@@ -496,7 +269,7 @@ export function ModelLibraryView({
         draft,
         8,
         mtp,
-        item.lora.bound,
+        janas ? [] : item.lora.bound,
       );
       await onUseModel(item.main.path);
     } catch (err) {
@@ -685,17 +458,6 @@ export function ModelLibraryView({
                         if (item) setPairing(item);
                       }}
                     />
-                    <MtpActions
-                      model={model}
-                      busy={
-                        unpairing === model.path ||
-                        cleaningMtp ||
-                        deleting === model.path
-                      }
-                      canUnpair={Boolean(onUnpairMtp)}
-                      onUnpair={() => void unpairMtp(model)}
-                      onCleanup={() => void openMtpCleanup(model)}
-                    />
                     {model.duplicate ||
                     model.same_repo_count > 1 ||
                     verifications[model.path] ? (
@@ -797,7 +559,7 @@ export function ModelLibraryView({
                     {pairingByMain.has(model.path) ? (
                       <button
                         type="button"
-                        title="Choose and test the projector, draft and MTP head for this bundle"
+                        title="Choose and test the projector, MTP head and other companions for this bundle"
                         onClick={() => {
                           const item = pairingByMain.get(model.path);
                           if (item) setPairing(item);
@@ -806,29 +568,6 @@ export function ModelLibraryView({
                       >
                         <Link2 className="h-2.5 w-2.5" />
                         Pair
-                      </button>
-                    ) : null}
-                    {model.format === "JNS" &&
-                    !model.mtp_sidecar &&
-                    !model.mtp_head &&
-                    !model.mtp_sidecar_path &&
-                    !model.mtp_configured &&
-                    onPairMtpHead ? (
-                      <button
-                        type="button"
-                        title="Find and pair the detached MTP head for this .jns model"
-                        onClick={() => void pairHead(model)}
-                        disabled={
-                          pairingHead === model.path || deleting === model.path
-                        }
-                        className="inline-flex items-center gap-1 rounded-md border border-violet-400/20 bg-violet-400/5 px-1.5 py-0.5 text-[9px] text-violet-300 transition hover:bg-violet-400/10 disabled:opacity-40"
-                      >
-                        {pairingHead === model.path ? (
-                          <RefreshCw className="h-2.5 w-2.5 animate-spin" />
-                        ) : (
-                          <Sparkles className="h-2.5 w-2.5" />
-                        )}
-                        Pair MTP
                       </button>
                     ) : null}
                     {(() => {
@@ -908,248 +647,12 @@ export function ModelLibraryView({
         />
       ) : null}
 
-      {mtpChoice ? (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/80 p-6 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Choose the MTP head"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setMtpChoice(null);
-          }}
-        >
-          <div className="panel w-full max-w-lg overflow-hidden bg-ink-900 shadow-panel animate-fade-in">
-            <div className="flex items-start justify-between gap-4 border-b border-white/5 px-5 py-4">
-              <div>
-                <p className="text-[10px] uppercase tracking-[0.14em] text-slate-500">
-                  MTP pairing
-                </p>
-                <h2 className="mt-1 text-base font-semibold text-white">
-                  Choose the MTP head
-                </h2>
-                <p className="mt-1 text-[10px] leading-4 text-slate-500">
-                  Found {mtpChoice.heads.length} valid detached heads beside{" "}
-                  {mtpChoice.model.name}.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setMtpChoice(null)}
-                className="rounded-lg p-1 text-slate-500 transition hover:bg-white/5 hover:text-slate-200"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="max-h-[50vh] space-y-2 overflow-y-auto px-5 py-4">
-              {mtpChoice.heads.map((head) => (
-                <button
-                  key={head.path}
-                  type="button"
-                  title={head.path}
-                  onClick={() => void chooseHead(head)}
-                  className="flex w-full items-start justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2.5 text-left transition hover:border-violet-400/30 hover:bg-violet-400/5"
-                >
-                  <span className="min-w-0">
-                    <span className="block truncate text-[11px] text-slate-200">
-                      {head.file_name}
-                    </span>
-                    <span className="mt-0.5 block text-[9px] text-slate-500">
-                      {head.kind === "jns"
-                        ? "Native .jns head"
-                        : head.kind === "gemma_assistant"
-                          ? "Gemma 4 assistant"
-                          : "MTP block"}{" "}
-                      · {formatBytes(head.size_bytes)}
-                    </span>
-                  </span>
-                  <Sparkles className="mt-0.5 h-3 w-3 shrink-0 text-violet-300" />
-                </button>
-              ))}
-            </div>
-            <div className="flex justify-end border-t border-white/5 px-5 py-3">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => setMtpChoice(null)}
-              >
-                Cancel
-              </Button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {mtpCleanup ? (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/80 p-6 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Remove MTP files"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget && !cleaningMtp) {
-              setMtpCleanup(null);
-            }
-          }}
-        >
-          <div className="panel w-full max-w-lg overflow-hidden bg-ink-900 shadow-panel animate-fade-in">
-            <div className="flex items-start justify-between gap-4 border-b border-white/5 px-5 py-4">
-              <div>
-                <p className="text-[10px] uppercase tracking-[0.14em] text-slate-500">
-                  MTP cleanup
-                </p>
-                <h2 className="mt-1 text-base font-semibold text-white">
-                  Remove MTP files
-                </h2>
-                <p className="mt-1 text-[10px] leading-4 text-slate-500">
-                  Select the sidecar or downloaded head to delete for{" "}
-                  {mtpCleanup.model.name}. These files are hidden from the model
-                  list.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setMtpCleanup(null)}
-                disabled={cleaningMtp}
-                className="rounded-lg p-1 text-slate-500 transition hover:bg-white/5 hover:text-slate-200 disabled:opacity-40"
-                aria-label="Close"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="max-h-[50vh] space-y-2 overflow-y-auto px-5 py-4">
-              {mtpCleanup.items.map((item) => (
-                <label
-                  key={item.path}
-                  className="flex cursor-pointer items-start gap-3 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2.5 transition hover:border-rose-400/30 hover:bg-rose-500/5"
-                >
-                  <input
-                    type="checkbox"
-                    checked={mtpCleanup.selected.has(item.path)}
-                    onChange={() => toggleMtpItem(item.path)}
-                    disabled={cleaningMtp}
-                    className="mt-0.5 h-3.5 w-3.5 accent-rose-400"
-                  />
-                  <span className="min-w-0">
-                    <span className="block truncate text-[11px] text-slate-200">
-                      {item.label}
-                    </span>
-                    <span className="mt-0.5 block text-[9px] text-slate-500">
-                      {item.kind === "sidecar"
-                        ? "Paired sidecar"
-                        : "Downloaded head"}
-                      {item.size_bytes
-                        ? ` · ${formatBytes(item.size_bytes)}`
-                        : ""}
-                      {item.exists ? "" : " · missing"}
-                    </span>
-                    <span className="mt-0.5 block truncate font-mono text-[8px] text-slate-600">
-                      {item.path}
-                    </span>
-                  </span>
-                </label>
-              ))}
-            </div>
-            <div className="flex items-center justify-between gap-3 border-t border-white/5 px-5 py-3">
-              <p className="text-[9px] leading-4 text-slate-500">
-                This cannot be undone. Stop and start the model after deletion.
-              </p>
-              <div className="flex shrink-0 items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => setMtpCleanup(null)}
-                  disabled={cleaningMtp}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  size="sm"
-                  variant="danger"
-                  busy={cleaningMtp}
-                  disabled={!mtpCleanup.selected.size}
-                  onClick={() => void deleteSelectedMtp()}
-                >
-                  Delete selected
-                </Button>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-/** The MTP badge and its Unpair / file-cleanup actions for one main row. */
-export function MtpActions({
-  model,
-  busy,
-  canUnpair,
-  onUnpair,
-  onCleanup,
-}: {
-  model: LibraryModel;
-  busy: boolean;
-  canUnpair: boolean;
-  onUnpair: () => void;
-  onCleanup: () => void;
-}) {
-  if (model.format !== "JNS" || model.mtp_sidecar || model.mtp_head) {
-    return null;
-  }
-  const paired = Boolean(model.mtp_sidecar_path || model.mtp_configured);
-  return (
-    <div className="mt-1 flex flex-wrap items-center gap-1">
-      {paired ? (
-        <span
-          title={
-            model.mtp_sidecar_path
-              ? `MTP sidecar found: ${model.mtp_sidecar_path}`
-              : "The saved MTP settings point to a sidecar that is missing."
-          }
-          className="inline-flex items-center gap-1 rounded border border-emerald-400/20 bg-emerald-400/5 px-1.5 py-0.5 text-[8px] text-emerald-300/80"
-        >
-          <Sparkles className="h-2.5 w-2.5" />{" "}
-          {model.mtp_sidecar_path ? "MTP paired" : "MTP configured"}
-        </span>
-      ) : null}
-      {paired && canUnpair ? (
-        <button
-          type="button"
-          title="Remove the MTP sidecar and turn MTP off"
-          onClick={onUnpair}
-          disabled={busy}
-          className="inline-flex items-center gap-1 rounded border border-rose-400/20 bg-rose-500/5 px-1.5 py-0.5 text-[8px] text-rose-300/80 transition hover:bg-rose-500/10 disabled:opacity-40"
-        >
-          {busy ? (
-            <RefreshCw className="h-2.5 w-2.5 animate-spin" />
-          ) : (
-            <X className="h-2.5 w-2.5" />
-          )}
-          Unpair
-        </button>
-      ) : null}
-      <button
-        type="button"
-        title="Delete the MTP sidecar or downloaded MTP head"
-        onClick={onCleanup}
-        disabled={busy}
-        className="inline-flex items-center gap-1 rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[8px] text-slate-400 transition hover:bg-white/10 disabled:opacity-40"
-      >
-        {busy ? (
-          <RefreshCw className="h-2.5 w-2.5 animate-spin" />
-        ) : (
-          <Trash2 className="h-2.5 w-2.5" />
-        )}
-        MTP files
-      </button>
     </div>
   );
 }
 
 /** Vision and speculation state for one library row, driven by header facts. */
-function CompanionRowBadges({
+export function CompanionRowBadges({
   model,
   info,
   pairing,
@@ -1213,9 +716,10 @@ function CompanionRowBadges({
 
   if (!pairing) return null;
 
+  const isJanas = pairing.engine === "janas" || model.format === "JNS";
   const visionReady = Boolean(pairing.vision.bound_path);
   const draftPaired = Boolean(pairing.draft.bound_path);
-  const loraCount = pairing.lora.bound.length;
+  const loraCount = isJanas ? 0 : pairing.lora.bound.length;
 
   return (
     <div className="mt-1 flex flex-wrap items-center gap-1">
@@ -1245,13 +749,13 @@ function CompanionRowBadges({
             ) : (
               <TriangleAlert className="h-2.5 w-2.5" />
             )}
-            Missing MMPROJ · Pair
+            Missing projector · Pair
           </button>
         )
       ) : null}
       {pairing.mtp.bound_path ? (
         <span className="inline-flex items-center gap-1 rounded border border-violet-400/25 bg-violet-400/10 px-1.5 py-0.5 text-[8px] text-violet-200">
-          <Sparkles className="h-2.5 w-2.5" /> MTP head paired
+          <Sparkles className="h-2.5 w-2.5" /> MTP paired
         </span>
       ) : pairing.mtp.recommended ? (
         <button
@@ -1263,11 +767,11 @@ function CompanionRowBadges({
           <Sparkles className="h-2.5 w-2.5" /> MTP head available · Pair
         </button>
       ) : null}
-      {draftPaired ? (
+      {!isJanas && draftPaired ? (
         <span className="inline-flex items-center gap-1 rounded border border-violet-400/25 bg-violet-400/10 px-1.5 py-0.5 text-[8px] text-violet-200">
           <Sparkles className="h-2.5 w-2.5" /> Draft paired (+Speculative)
         </span>
-      ) : pairing.draft.recommended ? (
+      ) : !isJanas && pairing.draft.recommended ? (
         <button
           type="button"
           onClick={onOpenPairing}

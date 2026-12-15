@@ -220,7 +220,20 @@ pub struct DraftPairing {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CompanionCleanupItem {
+    pub path: String,
+    pub label: String,
+    /// `sidecar`, `head` or `projector`.
+    pub kind: String,
+    pub size_bytes: Option<u64>,
+    pub exists: bool,
+    pub paired: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CompanionPairing {
+    /// `llama` for `.gguf`, `janas` for `.jns`.
+    pub engine: String,
     pub main: GgufCompanionInfo,
     pub vision: VisionPairing,
     pub draft: DraftPairing,
@@ -237,6 +250,8 @@ pub struct CompanionPairing {
     /// The download repository, when the library manifest knows it.
     pub repo: Option<String>,
     pub active_bundle_id: Option<String>,
+    /// Companion sidecars and detached heads the drawer can unpair or delete.
+    pub cleanup: Vec<CompanionCleanupItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -2269,6 +2284,7 @@ fn pair_with_infos(
 
     let estimated_ram_bytes = estimate_runtime_bytes(combined_size_bytes);
     CompanionPairing {
+        engine: "llama".into(),
         main: main.clone(),
         vision,
         draft,
@@ -2280,6 +2296,7 @@ fn pair_with_infos(
         estimated_vram_bytes: (combined_size_bytes as f64 * 1.05).round() as u64,
         repo,
         active_bundle_id,
+        cleanup: Vec::new(),
     }
 }
 
@@ -2414,6 +2431,554 @@ pub fn find_compatible_companions(
     ))
 }
 
+fn is_jns_path(path: &Path) -> bool {
+    path.extension()
+        .map(|ext| ext.eq_ignore_ascii_case("jns"))
+        .unwrap_or(false)
+}
+
+/// Inspect a `.jns` file with the bounded header/metadata reader and present
+/// it with the same shape the companion UI already uses for GGUF files.
+pub fn inspect_jns_companion(path: &Path) -> AppResult<GgufCompanionInfo> {
+    let info = crate::jns::read_info(path)?;
+    let quant = quant_from_name(&info.file_name).unwrap_or_else(|| "JNS".into());
+    let (role, vision_family) = if info.is_vision_projector() {
+        (ModelRole::Mmproj, info.vision_family.clone())
+    } else if info.is_vision_main() {
+        (ModelRole::VisionMain, info.vision_family.clone())
+    } else {
+        (ModelRole::MainLlm, None)
+    };
+    let mtp_sidecar = crate::conversion_plan::sidecar_path(path);
+    Ok(GgufCompanionInfo {
+        path: info.path,
+        file_name: info.file_name,
+        role,
+        architecture: info.architecture,
+        name: info.name,
+        tokenizer_model: None,
+        vocab_size: None,
+        context_length: None,
+        hidden_size: (info.d_model > 0).then_some(info.d_model),
+        projection_dim: info.projection_dim,
+        parameter_estimate: None,
+        byte_size: info.byte_size,
+        quant,
+        tensor_count: 0,
+        vision_tensor_count: 0,
+        vision_markers: Vec::new(),
+        vision_family,
+        nextn_layers: info.nextn_layers,
+        mtp_head: mtp_sidecar
+            .is_file()
+            .then(|| mtp_sidecar.to_string_lossy().to_string()),
+        general_type: None,
+        adapter_alpha: None,
+    })
+}
+
+fn janas_projector_problem(
+    main: &GgufCompanionInfo,
+    projector: &GgufCompanionInfo,
+) -> Option<String> {
+    if projector.role != ModelRole::Mmproj {
+        return Some(format!(
+            "{} is not a Janas vision projector (.vision.jns).",
+            projector.file_name
+        ));
+    }
+    match (&main.vision_family, &projector.vision_family) {
+        (Some(main_family), Some(projector_family)) if main_family != projector_family => {
+            return Some(format!(
+                "the projector is for {projector_family}, but the model is {main_family}"
+            ));
+        }
+        (_, None) => {
+            return Some(format!(
+                "{} does not declare a supported Janas vision architecture (qwen3vl_vision or gemma4_vision).",
+                projector.file_name
+            ));
+        }
+        _ => {}
+    }
+    match (main.hidden_size, projector.projection_dim) {
+        (Some(model_width), Some(projector_width)) if model_width != projector_width => Some(format!(
+            "projector width {projector_width} does not match the model's hidden size {model_width}"
+        )),
+        (Some(_), None) => Some(format!(
+            "{} does not declare vision.projection_dim, so Janas cannot prove the width.",
+            projector.file_name
+        )),
+        _ => None,
+    }
+}
+
+fn score_janas_mmproj(
+    main: &GgufCompanionInfo,
+    candidate: &GgufCompanionInfo,
+) -> (i32, bool, Vec<String>) {
+    let mut score = 0i32;
+    let mut reasons = Vec::new();
+    let problem = janas_projector_problem(main, candidate);
+    let compatible = problem.is_none();
+    if same_directory(main, candidate) {
+        score += 30;
+        reasons.push("same folder".into());
+    }
+    if compatible {
+        score += 80;
+        if let Some(family) = candidate.vision_family.as_deref() {
+            reasons.push(format!("same vision family ({family})"));
+        }
+        if let (Some(model_width), Some(projector_width)) =
+            (main.hidden_size, candidate.projection_dim)
+        {
+            reasons.push(format!("projection width {projector_width} matches model width {model_width}"));
+        }
+    } else if let Some(reason) = problem {
+        reasons.push(reason);
+    }
+    let overlap = token_overlap(&main.file_name, &candidate.file_name).min(4) as i32;
+    if overlap > 0 {
+        score += overlap * 8;
+        reasons.push(format!("{} shared name token(s)", overlap));
+    }
+    (score, compatible, reasons)
+}
+
+fn cleanup_item(
+    path: &Path,
+    kind: &str,
+    paired: bool,
+    label: Option<String>,
+) -> Option<CompanionCleanupItem> {
+    if !path.exists() && !paired {
+        return None;
+    }
+    let size = fs::metadata(path).ok().filter(|meta| meta.is_file()).map(|meta| meta.len());
+    Some(CompanionCleanupItem {
+        path: path.to_string_lossy().to_string(),
+        label: label.unwrap_or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string())
+        }),
+        kind: kind.into(),
+        size_bytes: size,
+        exists: path.exists(),
+        paired,
+    })
+}
+
+/// Build the companion view for one `.jns` main model using only local JNS
+/// headers and metadata. `main_override` lets inspect_model_companions force
+/// a path outside the models folder into the candidate set.
+fn janas_pairing_for(
+    _settings: &AppSettings,
+    root: &Path,
+    main: &GgufCompanionInfo,
+    main_path: &Path,
+    jns_paths: &[PathBuf],
+    saved_bundle: Option<&ModelBundle>,
+) -> CompanionPairing {
+    let mut projector_infos: Vec<GgufCompanionInfo> = Vec::new();
+    for path in jns_paths {
+        if path == main_path {
+            continue;
+        }
+        if !crate::jns::is_vision_jns_name(
+            &path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        ) {
+            continue;
+        }
+        if let Ok(info) = inspect_jns_companion(path) {
+            if info.role == ModelRole::Mmproj {
+                projector_infos.push(info);
+            }
+        }
+    }
+    // The paired sidecar or a discovered projector may live beside a model
+    // outside the scanned root; inspect it directly too.
+    let discovered = crate::jns::vision_sidecar_discovery(main_path);
+    for raw in [
+        discovered.clone(),
+        saved_bundle
+            .map(|bundle| bundle.mmproj_path.clone())
+            .filter(|value| !value.trim().is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let path = expand_home(&raw);
+        if !projector_infos.iter().any(|info| same_path(&info.path, &path.to_string_lossy())) {
+            if let Ok(info) = inspect_jns_companion(&path) {
+                projector_infos.push(info);
+            }
+        }
+    }
+
+    let mut vision = VisionPairing::default();
+    if main.role == ModelRole::VisionMain {
+        let bound_candidate = discovered.as_ref().and_then(|path| {
+            projector_infos
+                .iter()
+                .find(|info| same_path(&info.path, path))
+                .cloned()
+        });
+        if let Some(bound) = bound_candidate {
+            if let Some(problem) = janas_projector_problem(main, &bound) {
+                vision.message = format!(
+                    "The paired projector {} cannot be used: {problem}. Pair a matching .vision.jns.",
+                    bound.file_name
+                );
+            } else {
+                vision.bound_path = Some(bound.path.clone());
+            }
+        }
+        let mut candidates: Vec<(i32, bool, Vec<String>, &GgufCompanionInfo)> = projector_infos
+            .iter()
+            .map(|info| {
+                let (score, compatible, reasons) = score_janas_mmproj(main, info);
+                (score, compatible, reasons, info)
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(b.0.cmp(&a.0))
+                .then(a.3.byte_size.cmp(&b.3.byte_size))
+                .then(a.3.file_name.cmp(&b.3.file_name))
+        });
+        vision.candidates = candidates
+            .into_iter()
+            .map(|(score, compatible, reasons, info)| {
+                candidate_from_info(info, score, compatible, reasons)
+            })
+            .collect();
+        vision.recommended = vision
+            .candidates
+            .iter()
+            .find(|candidate| candidate.compatible)
+            .cloned();
+        if vision.bound_path.is_none() {
+            vision.missing = true;
+            if vision.message.is_empty() {
+                vision.message = vision
+                    .recommended
+                    .as_ref()
+                    .map(|candidate| {
+                        format!(
+                            "Missing projector: {} looks compatible. Pair it to enable images in Janas.",
+                            candidate.file_name
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Missing projector for {}: no matching .vision.jns is in the library.",
+                            main.vision_family.as_deref().unwrap_or("this vision model")
+                        )
+                    });
+            }
+        } else {
+            vision.message = format!(
+                "Vision ready: {} is bound as the Janas projector.",
+                Path::new(vision.bound_path.as_deref().unwrap_or_default())
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "a projector".into())
+            );
+        }
+    } else {
+        vision.message = "This is a text-only model; no projector is needed.".into();
+    }
+
+    let mut mtp = MtpPairing::default();
+    let sidecar = crate::conversion_plan::sidecar_path(main_path);
+    let repo = repo_for_path(root, &main.path);
+    let inspection = crate::mtp_head::inspect_jns_mtp_snapshot(
+        root,
+        &main.path,
+        repo.as_deref(),
+    )
+    .ok();
+    let paired_mtp = if sidecar.is_file() {
+        Some(sidecar.to_string_lossy().to_string())
+    } else {
+        saved_bundle
+            .map(|bundle| bundle.mtp_path.clone())
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| expand_home(&value))
+            .filter(|path| path.is_file())
+            .map(|path| path.to_string_lossy().to_string())
+    };
+    mtp.bound_path = paired_mtp.clone();
+    if let Some(heads) = inspection.as_ref() {
+        for head in &heads.heads {
+            if head.kind == "jns" {
+                mtp.candidates.push(CompanionCandidate {
+                    path: head.path.clone(),
+                    file_name: head.file_name.clone(),
+                    architecture: main.architecture.clone(),
+                    vocab_size: None,
+                    quant: "JNS".into(),
+                    parameter_estimate: None,
+                    size_bytes: head.size_bytes,
+                    score: 50,
+                    compatible: true,
+                    reasons: vec!["native .jns MTP head".into()],
+                });
+            }
+        }
+    }
+    mtp.recommended = mtp.candidates.first().cloned();
+    mtp.message = if let Some(bound) = mtp.bound_path.as_ref() {
+        format!(
+            "MTP ready: {} supplies the speculative head.",
+            Path::new(bound)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "a head file".into())
+        )
+    } else if main.nextn_layers > 0 {
+        "This Janas model carries its own MTP layers; a detached head is optional.".into()
+    } else if let Some(recommended) = mtp.recommended.as_ref() {
+        format!(
+            "MTP head available: {}. Pair it to let Janas auto-discover -mtp.jns beside the model.",
+            recommended.file_name
+        )
+    } else {
+        "No native .jns MTP head in the library. Download or convert one, then pair it here.".into()
+    };
+
+    let mut cleanup_items = Vec::new();
+    if let Some(item) = cleanup_item(
+        &sidecar,
+        "sidecar",
+        paired_mtp.as_deref().map(|path| same_path(path, &sidecar.to_string_lossy())).unwrap_or(false),
+        None,
+    ) {
+        cleanup_items.push(item);
+    }
+    if let Some(heads) = inspection.as_ref() {
+        for head in &heads.heads {
+            let path = PathBuf::from(&head.path);
+            let is_paired = mtp
+                .bound_path
+                .as_deref()
+                .map(|bound| same_path(bound, &head.path))
+                .unwrap_or(false);
+            cleanup_items.push(CompanionCleanupItem {
+                path: head.path.clone(),
+                label: head.file_name.clone(),
+                kind: if is_paired && head.kind == "jns" {
+                    "sidecar".into()
+                } else {
+                    "head".into()
+                },
+                size_bytes: Some(head.size_bytes),
+                exists: path.is_file(),
+                paired: is_paired,
+            });
+        }
+    }
+    let projector_sidecar = crate::jns::vision_sidecar_path(main_path);
+    if let Some(item) = cleanup_item(
+        &projector_sidecar,
+        "projector",
+        vision
+            .bound_path
+            .as_deref()
+            .map(|bound| same_path(bound, &projector_sidecar.to_string_lossy()))
+            .unwrap_or(false),
+        None,
+    ) {
+        cleanup_items.push(item);
+    }
+    // A shared `<prefix>.vision.jns` can serve several models, so cleanup
+    // only lists the exact sidecar and a discovered projector that is actually
+    // bound to this model. An unrelated projector in the same folder is never
+    // offered for deletion from this model's drawer.
+    if let Some(discovered_path) = discovered.as_deref().map(PathBuf::from) {
+        let is_sidecar = same_path(
+            &discovered_path.to_string_lossy(),
+            &projector_sidecar.to_string_lossy(),
+        );
+        let is_bound = vision
+            .bound_path
+            .as_deref()
+            .map(|bound| same_path(bound, &discovered_path.to_string_lossy()))
+            .unwrap_or(false);
+        if !is_sidecar && is_bound {
+            cleanup_items.push(CompanionCleanupItem {
+                path: discovered_path.to_string_lossy().to_string(),
+                label: discovered_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| discovered_path.to_string_lossy().to_string()),
+                kind: "projector".into(),
+                size_bytes: fs::metadata(&discovered_path).ok().map(|meta| meta.len()),
+                exists: discovered_path.is_file(),
+                paired: true,
+            });
+        }
+    }
+    cleanup_items.sort_by(|a, b| a.path.cmp(&b.path));
+    cleanup_items.dedup_by(|a, b| a.path == b.path && a.kind == b.kind);
+
+    let recommended_mmproj_bytes = vision
+        .recommended
+        .as_ref()
+        .map(|candidate| candidate.size_bytes)
+        .unwrap_or(0);
+    let combined_size_bytes = main
+        .byte_size
+        .saturating_add(recommended_mmproj_bytes)
+        .saturating_add(mtp.recommended.as_ref().map(|c| c.size_bytes).unwrap_or(0));
+    let estimated_ram_bytes = estimate_runtime_bytes(combined_size_bytes);
+    CompanionPairing {
+        engine: "janas".into(),
+        main: main.clone(),
+        vision,
+        draft: DraftPairing {
+            paired: false,
+            message: "Draft models are llama.cpp only for Janas.".into(),
+            ..DraftPairing::default()
+        },
+        mtp,
+        lora: LoraPairing {
+            message: "LoRA adapters are llama.cpp only for Janas.".into(),
+            ..LoraPairing::default()
+        },
+        combined_size_bytes,
+        estimated_runtime_bytes: estimated_ram_bytes,
+        estimated_ram_bytes,
+        estimated_vram_bytes: (combined_size_bytes as f64 * 1.05).round() as u64,
+        repo,
+        active_bundle_id: saved_bundle
+            .map(|bundle| bundle.id.clone())
+            .filter(|id| !id.is_empty()),
+        cleanup: cleanup_items,
+    }
+}
+
+fn scan_jns_files(root: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 4 || out.len() >= 600 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, depth + 1, out);
+                continue;
+            }
+            if is_jns_path(&path) {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(root, 0, &mut files);
+    files.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+    files
+}
+
+fn janas_mains_from_paths(paths: &[PathBuf]) -> Vec<(PathBuf, GgufCompanionInfo)> {
+    let siblings: Vec<crate::mtp_head::JnsSibling> = paths
+        .iter()
+        .filter_map(|path| crate::mtp_head::jns_sibling_info(path))
+        .collect();
+    let mut out = Vec::new();
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if crate::jns::is_vision_jns_name(&name) {
+            continue;
+        }
+        if crate::mtp_head::is_mtp_jns_name(&name) {
+            let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            if crate::mtp_head::is_detached_jns_head(&name, size, &siblings) {
+                continue;
+            }
+        }
+        let Ok(info) = inspect_jns_companion(path) else {
+            continue;
+        };
+        if info.role.is_main() {
+            out.push((path.clone(), info));
+        }
+    }
+    out
+}
+
+pub(crate) fn inspect_janas_companions_snapshot(
+    store: &SettingsStore,
+    path: &str,
+) -> AppResult<CompanionPairing> {
+    let settings = store.get();
+    let root = expand_home(&settings.models_dir);
+    let main_path = expand_home(path.trim());
+    if !main_path.is_file() {
+        return Err(AppError::message(format!(
+            "{} does not exist. Choose a local JNS model first.",
+            main_path.display()
+        )));
+    }
+    if !is_jns_path(&main_path) {
+        return Err(AppError::message("Choose a .jns model first."));
+    }
+    let main_info = inspect_jns_companion(&main_path)?;
+    if !main_info.role.is_main() {
+        return Err(AppError::message(format!(
+            "{} is not a runnable Janas main model.",
+            main_info.file_name
+        )));
+    }
+    let mut paths = scan_jns_files(&root);
+    let parent = main_path.parent().unwrap_or_else(|| Path::new("."));
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if candidate.is_file() && is_jns_path(&candidate) {
+                paths.push(candidate);
+            }
+        }
+    }
+    if let Some(bundle) = settings
+        .model_bundles
+        .iter()
+        .find(|bundle| same_path(&bundle.main_model_path, &main_info.path))
+    {
+        for raw in [&bundle.mmproj_path, &bundle.mtp_path] {
+            let candidate = expand_home(raw.trim());
+            if candidate.is_file() && is_jns_path(&candidate) {
+                paths.push(candidate);
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    let saved_bundle = settings
+        .model_bundles
+        .iter()
+        .find(|bundle| same_path(&bundle.main_model_path, &main_info.path));
+    Ok(janas_pairing_for(
+        &settings,
+        &root,
+        &main_info,
+        &main_path,
+        &paths,
+        saved_bundle,
+    ))
+}
+
 fn normalize_bundle(mut bundle: ModelBundle) -> ModelBundle {
     bundle.main_model_path = bundle.main_model_path.trim().to_string();
     bundle.mmproj_path = bundle.mmproj_path.trim().to_string();
@@ -2440,12 +3005,149 @@ fn normalize_bundle(mut bundle: ModelBundle) -> ModelBundle {
 // Bundle validation
 // ---------------------------------------------------------------------------
 
+fn validate_janas_bundle(bundle: &ModelBundle) -> BundleCheck {
+    let mut check = BundleCheck::default();
+    let main_path = expand_home(&bundle.main_model_path);
+    if !is_jns_path(&main_path) {
+        check.errors.push("Choose a .jns main model for a Janas bundle.".into());
+        return check;
+    }
+    let main = match inspect_jns_companion(&main_path) {
+        Ok(info) => info,
+        Err(err) => {
+            check.errors.push(err.to_string());
+            return check;
+        }
+    };
+    if !main.role.is_main() {
+        check.errors.push(format!(
+            "{} is a projector or companion, not a runnable Janas model.",
+            main.file_name
+        ));
+        return check;
+    }
+    check.combined_size_bytes = main.byte_size;
+    check.main = Some(main.clone());
+
+    if !bundle.mmproj_path.is_empty() {
+        let projector_path = expand_home(&bundle.mmproj_path);
+        if !is_jns_path(&projector_path) {
+            check.errors.push(format!(
+                "{} is not a Janas .vision.jns projector.",
+                projector_path.display()
+            ));
+        } else {
+            match inspect_jns_companion(&projector_path) {
+                Ok(projector) => {
+                    if main.role != ModelRole::VisionMain {
+                        check.errors.push(format!(
+                            "{} is a text-only Janas model, so it cannot use a vision projector.",
+                            main.file_name
+                        ));
+                    }
+                    if let Some(reason) = janas_projector_problem(&main, &projector) {
+                        check.errors.push(format!(
+                            "The projector cannot be paired: {reason}. janas-server cannot load this vision encoder."
+                        ));
+                    }
+                    let target = crate::jns::vision_sidecar_path(&main_path);
+                    if !same_path(&projector_path.to_string_lossy(), &target.to_string_lossy())
+                        && target.exists()
+                    {
+                        check.errors.push(format!(
+                            "{} already exists. Unpair the current projector first, then pair the replacement.",
+                            target.display()
+                        ));
+                    }
+                    check.combined_size_bytes = check
+                        .combined_size_bytes
+                        .saturating_add(projector.byte_size);
+                    check.mmproj = Some(projector);
+                }
+                Err(err) => check.errors.push(err.to_string()),
+            }
+        }
+    } else if main.role == ModelRole::VisionMain {
+        check
+            .warnings
+            .push("This vision model has no .vision.jns projector bound. Images will be rejected until one is paired.".into());
+    }
+
+    if !bundle.draft_model_path.is_empty() {
+        check
+            .errors
+            .push("Draft models are llama.cpp only; remove the draft from this Janas bundle.".into());
+    }
+    if !bundle.loras.is_empty() {
+        check
+            .errors
+            .push("LoRA adapters are llama.cpp only; remove them from this Janas bundle.".into());
+    }
+    if !bundle.mtp_path.is_empty() {
+        let mtp_path = expand_home(&bundle.mtp_path);
+        if !is_jns_path(&mtp_path) {
+            check.errors.push(
+                "A .gguf MTP head must be converted to .jns in the Compiler before it can be paired with Janas.".into(),
+            );
+        } else {
+            match crate::mtp_head::validate_jns_head_pair(&main_path, &mtp_path) {
+                Ok(()) => {
+                    let target = crate::conversion_plan::sidecar_path(&main_path);
+                    if !same_path(&mtp_path.to_string_lossy(), &target.to_string_lossy())
+                        && target.exists()
+                    {
+                        check.errors.push(format!(
+                            "{} already exists. Unpair the current MTP head first, then pair the replacement.",
+                            target.display()
+                        ));
+                    }
+                    let size = fs::metadata(&mtp_path).map(|meta| meta.len()).unwrap_or(0);
+                    check.combined_size_bytes = check.combined_size_bytes.saturating_add(size);
+                    check.mtp = Some(GgufCompanionInfo {
+                        path: mtp_path.to_string_lossy().to_string(),
+                        file_name: mtp_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        role: ModelRole::MainLlm,
+                        architecture: main.architecture.clone(),
+                        name: None,
+                        tokenizer_model: None,
+                        vocab_size: None,
+                        context_length: None,
+                        hidden_size: None,
+                        projection_dim: None,
+                        parameter_estimate: None,
+                        byte_size: size,
+                        quant: "JNS".into(),
+                        tensor_count: 0,
+                        vision_tensor_count: 0,
+                        vision_markers: Vec::new(),
+                        vision_family: None,
+                        nextn_layers: 1,
+                        mtp_head: None,
+                        general_type: None,
+                        adapter_alpha: None,
+                    });
+                }
+                Err(err) => check.errors.push(err.to_string()),
+            }
+        }
+    }
+    check.estimated_runtime_bytes = estimate_runtime_bytes(check.combined_size_bytes);
+    check.ok = check.errors.is_empty();
+    check
+}
+
 pub fn validate_bundle(bundle: &ModelBundle) -> BundleCheck {
     let bundle = normalize_bundle(bundle.clone());
     let mut check = BundleCheck::default();
     if bundle.main_model_path.is_empty() {
         check.errors.push("Choose a main model for the bundle.".into());
         return check;
+    }
+    if is_jns_path(Path::new(&expand_home(&bundle.main_model_path))) {
+        return validate_janas_bundle(&bundle);
     }
 
     let main = match inspect_gguf_metadata(&bundle.main_model_path) {
@@ -2612,6 +3314,9 @@ fn inspect_model_companions_snapshot(
     store: &SettingsStore,
     path: &str,
 ) -> AppResult<CompanionPairing> {
+    if is_jns_path(Path::new(&expand_home(path.trim()))) {
+        return inspect_janas_companions_snapshot(store, path);
+    }
     let settings = store.get();
     let root = expand_home(&settings.models_dir);
     let expanded = expand_home(path.trim());
@@ -2664,8 +3369,8 @@ fn library_companions_snapshot(store: &SettingsStore) -> LibraryCompanions {
     let root = expand_home(&settings.models_dir);
     let mut paths = scan_gguf_files(&root);
     push_configured_companions(&mut paths, &settings);
-    let (infos, warnings) = collect_infos(&paths);
-    let pairings = infos
+    let (mut infos, mut warnings) = collect_infos(&paths);
+    let mut pairings: Vec<CompanionPairing> = infos
         .iter()
         .filter(|info| info.role.is_main())
         .map(|main| {
@@ -2685,16 +3390,150 @@ fn library_companions_snapshot(store: &SettingsStore) -> LibraryCompanions {
             )
         })
         .collect();
+
+    // Janas companions share the exact same pairing shape. Projectors are
+    // exposed as synthetic Mmproj infos for the drawer; detached heads and
+    // sidecars stay out of the runnable list.
+    let jns_paths = scan_jns_files(&root);
+    for path in &jns_paths {
+        if crate::jns::is_vision_jns_name(
+            &path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        ) {
+            if let Ok(info) = inspect_jns_companion(path) {
+                if info.role == ModelRole::Mmproj {
+                    infos.push(info);
+                }
+            }
+        }
+    }
+    for (path, main) in janas_mains_from_paths(&jns_paths) {
+        let saved_bundle = settings
+            .model_bundles
+            .iter()
+            .find(|bundle| same_path(&bundle.main_model_path, &main.path));
+        let pairing = janas_pairing_for(
+            &settings,
+            &root,
+            &main,
+            &path,
+            &jns_paths,
+            saved_bundle,
+        );
+        pairings.push(pairing);
+        infos.push(main);
+    }
     LibraryCompanions {
         models: infos,
         pairings,
-        warnings,
+        warnings: {
+            warnings.retain(|warning| !warning.contains("GGUF"));
+            warnings
+        },
     }
 }
 
 #[tauri::command]
 pub fn validate_model_bundle(bundle: ModelBundle) -> BundleCheck {
     validate_bundle(&bundle)
+}
+
+fn atomic_copy_sidecar(source: &Path, target: &Path) -> AppResult<()> {
+    let parent = target.parent().ok_or_else(|| {
+        AppError::message(format!(
+            "Could not find the folder for {}",
+            target.display()
+        ))
+    })?;
+    fs::create_dir_all(parent)?;
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "model.vision.jns".into());
+    let part = parent.join(format!(".{name}.{}.pair.part", std::process::id()));
+    let _ = fs::remove_file(&part);
+    fs::copy(source, &part).map_err(|err| {
+        AppError::message(format!(
+            "Could not copy {} beside the model: {err}",
+            source.display()
+        ))
+    })?;
+    if let Err(err) = fs::rename(&part, target) {
+        let _ = fs::remove_file(&part);
+        return Err(AppError::message(format!(
+            "Could not finish the companion sidecar {}: {err}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Copy chosen `.vision.jns` / `.jns` MTP candidates to the exact sidecar
+/// names Janas auto-discovers. Existing sidecars are never overwritten; the
+/// user must unpair first. Sources and collisions are validated before any
+/// copy, and newly created sidecars are rolled back if a later copy or the
+/// final bundle validation fails.
+fn prepare_janas_bundle_sidecars(bundle: &mut ModelBundle) -> AppResult<()> {
+    let main = expand_home(&bundle.main_model_path);
+    if !main.is_file() || !is_jns_path(&main) {
+        return Err(AppError::message(format!(
+            "The bundle's .jns main model does not exist: {}",
+            main.display()
+        )));
+    }
+    let check = validate_bundle(bundle);
+    if !check.ok {
+        return Err(AppError::message(check.errors.join(" ")));
+    }
+
+    let original = bundle.clone();
+    let mut created: Vec<PathBuf> = Vec::new();
+    let result: AppResult<()> = (|| {
+        if !bundle.mmproj_path.trim().is_empty() {
+            let source = expand_home(&bundle.mmproj_path);
+            let target = crate::jns::vision_sidecar_path(&main);
+            if !same_path(&source.to_string_lossy(), &target.to_string_lossy()) {
+                if target.exists() {
+                    return Err(AppError::message(format!(
+                        "{} already exists. Unpair the current projector first, then pair the replacement.",
+                        target.display()
+                    )));
+                }
+                atomic_copy_sidecar(&source, &target)?;
+                created.push(target.clone());
+            }
+            bundle.mmproj_path = target.to_string_lossy().to_string();
+        }
+        if !bundle.mtp_path.trim().is_empty() {
+            let source = expand_home(&bundle.mtp_path);
+            let target = crate::conversion_plan::sidecar_path(&main);
+            if !same_path(&source.to_string_lossy(), &target.to_string_lossy()) {
+                if target.exists() {
+                    return Err(AppError::message(format!(
+                        "{} already exists. Unpair the current MTP head first, then pair the replacement.",
+                        target.display()
+                    )));
+                }
+                atomic_copy_sidecar(&source, &target)?;
+                created.push(target.clone());
+            }
+            bundle.mtp_path = target.to_string_lossy().to_string();
+        }
+        let final_check = validate_bundle(bundle);
+        if !final_check.ok {
+            return Err(AppError::message(final_check.errors.join(" ")));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for path in created.iter().rev() {
+            let _ = fs::remove_file(path);
+        }
+        *bundle = original;
+    }
+    result
 }
 
 fn apply_bundle(settings: &mut AppSettings, bundle: &ModelBundle) -> AppResult<()> {
@@ -2707,6 +3546,39 @@ fn apply_bundle(settings: &mut AppSettings, bundle: &ModelBundle) -> AppResult<(
             "The bundle's main model does not exist: {}",
             main.display()
         )));
+    }
+    if is_jns_path(&main) {
+        let main_text = main.to_string_lossy().to_string();
+        if !bundle.mmproj_path.trim().is_empty() {
+            let projector = expand_home(&bundle.mmproj_path);
+            if !projector.is_file() {
+                return Err(AppError::message(format!(
+                    "The bundle's Janas projector does not exist: {}",
+                    projector.display()
+                )));
+            }
+        }
+        let mtp = if bundle.mtp_path.trim().is_empty() {
+            String::new()
+        } else {
+            let path = expand_home(&bundle.mtp_path);
+            if !path.is_file() {
+                return Err(AppError::message(format!(
+                    "The bundle's MTP head does not exist: {}",
+                    path.display()
+                )));
+            }
+            path.to_string_lossy().to_string()
+        };
+        settings.model_path = main_text;
+        settings.mtp_path = mtp.clone();
+        settings.mtp_mode = if mtp.is_empty() {
+            "auto".into()
+        } else {
+            "file".into()
+        };
+        settings.draft_path.clear();
+        return Ok(());
     }
     settings.llama_model_path = main.to_string_lossy().to_string();
     settings.llama_mmproj_path = if bundle.mmproj_path.trim().is_empty() {
@@ -2807,6 +3679,9 @@ pub fn save_model_bundle(
     bundle: ModelBundle,
 ) -> AppResult<AppSettings> {
     let mut bundle = normalize_bundle(bundle);
+    if is_jns_path(Path::new(&expand_home(&bundle.main_model_path))) {
+        prepare_janas_bundle_sidecars(&mut bundle)?;
+    }
     let check = validate_bundle(&bundle);
     if !check.ok {
         return Err(AppError::message(check.errors.join(" ")));
@@ -2860,6 +3735,10 @@ pub fn apply_model_bundle(
         .find(|bundle| bundle.id == id)
         .cloned()
         .ok_or_else(|| AppError::message("That model bundle no longer exists."))?;
+    let check = validate_bundle(&bundle);
+    if !check.ok {
+        return Err(AppError::message(check.errors.join(" ")));
+    }
     apply_bundle(&mut settings, &bundle)?;
     settings.active_bundle_id = bundle.id.clone();
     settings.sync_profile_companions(&bundle.main_model_path);
@@ -2877,6 +3756,54 @@ pub fn apply_model_bundle(
 ///
 /// Returns the non-blocking warnings the caller should show (for example a
 /// companion file that was deleted from disk).
+/// Point Janas at `path`. A saved bundle restores this model's projector and
+/// MTP head; otherwise the previous model's MTP and draft paths are cleared so
+/// the new model cannot launch with another model's sidecar. The MTP mode goes
+/// back to auto so an earlier "MTP off" choice cannot hide this model's own
+/// discovered sidecar.
+pub fn select_janas_model(settings: &mut AppSettings, path: &str) -> AppResult<Vec<String>> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::message("Choose a .jns model to load."));
+    }
+    let main = expand_home(trimmed);
+    if !main.is_file() {
+        return Err(AppError::message(format!(
+            "The Janas model does not exist: {}",
+            main.display()
+        )));
+    }
+    if !is_jns_path(&main) {
+        return Err(AppError::message("Choose a .jns model for Janas."));
+    }
+    let main_text = main.to_string_lossy().to_string();
+    if let Some(bundle) = settings
+        .model_bundles
+        .iter()
+        .find(|bundle| same_path(&bundle.main_model_path, &main_text))
+        .cloned()
+    {
+        // A saved bundle may come from an older build or a hand-edited
+        // settings file. Validate it before applying so a stale or foreign
+        // projector/MTP path cannot survive model selection.
+        if validate_bundle(&bundle).ok {
+            let before = settings.clone();
+            if apply_bundle(settings, &bundle).is_ok() {
+                settings.active_bundle_id = bundle.id;
+                let warnings = settings.apply_profile_or_baseline(&main_text);
+                return Ok(warnings);
+            }
+            *settings = before;
+        }
+    }
+    settings.model_path = main_text.clone();
+    settings.mtp_path.clear();
+    settings.mtp_mode = "auto".into();
+    settings.draft_path.clear();
+    settings.active_bundle_id.clear();
+    Ok(settings.apply_profile_or_baseline(&main_text))
+}
+
 pub fn select_llama_model(settings: &mut AppSettings, path: &str) -> AppResult<Vec<String>> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -3004,7 +3931,10 @@ pub fn pair_model_companions(
             .unwrap_or_else(now_ms),
         updated_at_ms: now_ms(),
     };
-    let bundle = normalize_bundle(bundle);
+    let mut bundle = normalize_bundle(bundle);
+    if is_jns_path(Path::new(&expand_home(&bundle.main_model_path))) {
+        prepare_janas_bundle_sidecars(&mut bundle)?;
+    }
     let check = validate_bundle(&bundle);
     if !check.ok {
         return Err(AppError::message(check.errors.join(" ")));
@@ -3024,6 +3954,78 @@ pub fn pair_model_companions(
     store.save(settings)
 }
 
+/// Unpair a Janas vision projector or MTP head without touching another
+/// model's saved companions. `kind` is `projector` or `mtp`.
+#[tauri::command(rename_all = "snake_case")]
+pub fn unpair_jns_companion(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    main_path: String,
+    kind: String,
+) -> AppResult<crate::mtp_head::MtpUnpairResult> {
+    unpair_jns_companion_snapshot(store.inner().as_ref(), &main_path, &kind)
+}
+
+pub(crate) fn unpair_jns_companion_snapshot(
+    store: &SettingsStore,
+    main_path: &str,
+    kind: &str,
+) -> AppResult<crate::mtp_head::MtpUnpairResult> {
+    let normalized = kind.trim().to_ascii_lowercase();
+    if normalized == "mtp" {
+        return crate::mtp_head::unpair_jns_mtp_snapshot(store, &main_path);
+    }
+    if normalized != "projector" && normalized != "projection" {
+        return Err(AppError::message("Unknown companion kind. Use projector or mtp."));
+    }
+    let main = expand_home(main_path.trim());
+    if !main.is_file() || !is_jns_path(&main) {
+        return Err(AppError::message(format!(
+            "The main .jns model does not exist: {}",
+            main.display()
+        )));
+    }
+    let sidecar = crate::jns::vision_sidecar_path(&main);
+    let discovered = crate::jns::vision_sidecar_discovery(&main)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| sidecar.clone());
+    let mut settings = store.get();
+    let mut settings_cleared = false;
+    let main_text = main.to_string_lossy().to_string();
+    for bundle in &mut settings.model_bundles {
+        if same_path(&bundle.main_model_path, &main_text)
+            && !bundle.mmproj_path.trim().is_empty()
+        {
+            bundle.mmproj_path.clear();
+            settings_cleared = true;
+        }
+    }
+    if settings_cleared {
+        store.save(settings)?;
+    }
+    let mut warnings = Vec::new();
+    let mut removed_sidecar = false;
+    if sidecar.is_file() {
+        if let Err(err) = fs::remove_file(&sidecar) {
+            warnings.push(format!(
+                "The projector was unpaired in settings, but the sidecar was not removed: {err}"
+            ));
+        } else {
+            removed_sidecar = true;
+        }
+    } else if discovered != sidecar && discovered.is_file() {
+        warnings.push(format!(
+            "The shared projector {} may also serve other models, so it was not deleted.",
+            discovered.display()
+        ));
+    }
+    Ok(crate::mtp_head::MtpUnpairResult {
+        sidecar_path: sidecar.to_string_lossy().to_string(),
+        removed_sidecar,
+        settings_cleared,
+        warnings,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -3032,6 +4034,372 @@ pub fn pair_model_companions(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn janas_projector_checks_family_and_projection_width() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-vision-check-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let main_path = root.join("qwen3.5-4b.jns");
+        let good_path = root.join("qwen3.5-4b-q8.vision.jns");
+        let narrow_path = root.join("qwen3.5-4b-narrow.vision.jns");
+        let gemma_path = root.join("gemma4.vision.jns");
+        let unknown_path = root.join("clip.vision.jns");
+        crate::jns::write_test_jns(&main_path, "qwen35", 1024, 24, None).unwrap();
+        crate::jns::write_test_jns(&good_path, "qwen3vl_vision", 1024, 24, Some(1024))
+            .unwrap();
+        crate::jns::write_test_jns(&narrow_path, "qwen3vl_vision", 1024, 24, Some(512))
+            .unwrap();
+        crate::jns::write_test_jns(&gemma_path, "gemma4_vision", 1024, 24, Some(1024))
+            .unwrap();
+        crate::jns::write_test_jns(&unknown_path, "clip", 1024, 24, Some(1024)).unwrap();
+
+        let main = inspect_jns_companion(&main_path).expect("inspect main");
+        assert_eq!(main.role, ModelRole::VisionMain);
+        let good = inspect_jns_companion(&good_path).expect("inspect good projector");
+        assert_eq!(good.role, ModelRole::Mmproj);
+        assert!(janas_projector_problem(&main, &good).is_none());
+
+        let narrow = inspect_jns_companion(&narrow_path).expect("inspect narrow projector");
+        let problem = janas_projector_problem(&main, &narrow).expect("width mismatch");
+        assert!(problem.contains("width 512"), "{problem}");
+
+        let gemma = inspect_jns_companion(&gemma_path).expect("inspect gemma projector");
+        let problem = janas_projector_problem(&main, &gemma).expect("family mismatch");
+        assert!(problem.contains("gemma-4"), "{problem}");
+
+        let unknown = inspect_jns_companion(&unknown_path).expect("inspect unknown projector");
+        let problem = janas_projector_problem(&main, &unknown).expect("unknown family");
+        assert!(problem.contains("supported Janas vision"), "{problem}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn janas_projector_sidecar_copies_atomically_and_unpairs_only_its_model() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-vision-pair-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let models = root.join("models");
+        fs::create_dir_all(&models).unwrap();
+        let first = models.join("qwen3.5-a.jns");
+        let second = models.join("qwen3.5-b.jns");
+        let source = models.join("qwen3.5-a-q8.vision.jns");
+        let other = models.join("qwen3.5-b.vision.jns");
+        crate::jns::write_test_jns(&first, "qwen35", 1024, 24, None).unwrap();
+        crate::jns::write_test_jns(&second, "qwen35", 1024, 24, None).unwrap();
+        crate::jns::write_test_jns(&source, "qwen3vl_vision", 1024, 24, Some(1024))
+            .unwrap();
+        crate::jns::write_test_jns(&other, "qwen3vl_vision", 1024, 24, Some(1024))
+            .unwrap();
+
+        let mut bundle = ModelBundle {
+            main_model_path: first.to_string_lossy().to_string(),
+            mmproj_path: source.to_string_lossy().to_string(),
+            ..ModelBundle::default()
+        };
+        prepare_janas_bundle_sidecars(&mut bundle).expect("copy the projector");
+        let target = crate::jns::vision_sidecar_path(&first);
+        assert_eq!(bundle.mmproj_path, target.to_string_lossy());
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
+        assert!(!root.join("models").read_dir().unwrap().any(|entry| {
+            entry
+                .ok()
+                .map(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+                .unwrap_or(false)
+        }));
+
+        let mut replacement = bundle.clone();
+        replacement.mmproj_path = other.to_string_lossy().to_string();
+        let error = prepare_janas_bundle_sidecars(&mut replacement)
+            .expect_err("refuse to overwrite an existing sidecar")
+            .to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
+
+        let config = root.join("config");
+        let data = root.join("data");
+        let store = SettingsStore::load(config, data, None).expect("load settings");
+        let mut settings = store.get();
+        settings.models_dir = models.to_string_lossy().to_string();
+        settings.model_path = first.to_string_lossy().to_string();
+        settings.model_bundles = vec![
+            ModelBundle {
+                id: "first".into(),
+                main_model_path: first.to_string_lossy().to_string(),
+                mmproj_path: target.to_string_lossy().to_string(),
+                ..ModelBundle::default()
+            },
+            ModelBundle {
+                id: "second".into(),
+                main_model_path: second.to_string_lossy().to_string(),
+                mmproj_path: other.to_string_lossy().to_string(),
+                ..ModelBundle::default()
+            },
+        ];
+        store.save(settings).expect("save bundles");
+
+        let result = unpair_jns_companion_snapshot(
+            &store,
+            &first.to_string_lossy(),
+            "projector",
+        )
+        .expect("unpair the projector");
+        assert!(result.removed_sidecar);
+        assert!(result.settings_cleared);
+        assert!(!target.exists());
+        assert!(other.exists(), "the other model keeps its projector");
+        assert!(source.exists(), "the source file outside the sidecar stays");
+        let saved = store.get();
+        let first_bundle = saved
+            .model_bundles
+            .iter()
+            .find(|entry| entry.id == "first")
+            .unwrap();
+        assert!(first_bundle.mmproj_path.is_empty());
+        let second_bundle = saved
+            .model_bundles
+            .iter()
+            .find(|entry| entry.id == "second")
+            .unwrap();
+        assert_eq!(second_bundle.mmproj_path, other.to_string_lossy());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn janas_cleanup_lists_only_the_models_own_projector_and_mtp() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-cleanup-scope-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let models = root.join("models");
+        fs::create_dir_all(&models).unwrap();
+        let qwen = models.join("qwen3.5-a.jns");
+        let qwen_sidecar = models.join("qwen3.5-a.vision.jns");
+        let gemma = models.join("gemma-4-e2b.jns");
+        let gemma_projector = models.join("gemma-4-e2b.vision.jns");
+        let unrelated = models.join("other.vision.jns");
+        crate::jns::write_test_jns(&qwen, "qwen35", 1024, 24, None).unwrap();
+        let mut qwen_projector = crate::jns::TestJns::new("qwen3vl_vision", 1024, 0);
+        qwen_projector.projection_dim = Some(1024);
+        qwen_projector.write(&qwen_sidecar).unwrap();
+        crate::jns::write_test_jns(&gemma, "gemma4", 2048, 24, None).unwrap();
+        let mut gemma_projector_spec = crate::jns::TestJns::new("gemma4_vision", 1024, 0);
+        gemma_projector_spec.projection_dim = Some(2048);
+        gemma_projector_spec.write(&gemma_projector).unwrap();
+        write_projector(&unrelated);
+
+        let main = inspect_jns_companion(&qwen).expect("inspect qwen main");
+        let paths = vec![
+            qwen.clone(),
+            qwen_sidecar.clone(),
+            gemma.clone(),
+            gemma_projector.clone(),
+            unrelated.clone(),
+        ];
+        let pairing = janas_pairing_for(
+            &AppSettings::default(),
+            &models,
+            &main,
+            &qwen,
+            &paths,
+            None,
+        );
+        assert_eq!(
+            pairing.vision.bound_path.as_deref(),
+            Some(qwen_sidecar.to_string_lossy().as_ref())
+        );
+        assert!(pairing
+            .cleanup
+            .iter()
+            .any(|item| same_path(&item.path, &qwen_sidecar.to_string_lossy())));
+        assert!(pairing.cleanup.iter().all(|item| {
+            !same_path(&item.path, &gemma_projector.to_string_lossy())
+                && !same_path(&item.path, &unrelated.to_string_lossy())
+        }));
+        assert!(pairing
+            .vision
+            .candidates
+            .iter()
+            .any(|candidate| candidate.file_name == "gemma-4-e2b.vision.jns"));
+
+        // Without an exact sidecar, another model's projector in the same
+        // folder must not appear as this model's cleanup item.
+        fs::remove_file(&qwen_sidecar).unwrap();
+        let paths = vec![qwen.clone(), gemma.clone(), gemma_projector, unrelated];
+        let pairing = janas_pairing_for(
+            &AppSettings::default(),
+            &models,
+            &main,
+            &qwen,
+            &paths,
+            None,
+        );
+        assert!(pairing.cleanup.is_empty(), "{:?}", pairing.cleanup);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_projector(path: &Path) {
+        let mut spec = crate::jns::TestJns::new("qwen3vl_vision", 1024, 0);
+        spec.projection_dim = Some(1024);
+        spec.write(path).unwrap();
+    }
+
+    #[test]
+    fn janas_bundle_refuses_collisions_and_prepares_transactionally() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-bundle-txn-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let models = root.join("models");
+        fs::create_dir_all(&models).unwrap();
+        let main = models.join("qwen3.5-a.jns");
+        let target_projector = crate::jns::vision_sidecar_path(&main);
+        let target_mtp = crate::conversion_plan::sidecar_path(&main);
+        let alternate_projector = models.join("qwen3.5-a-alt.vision.jns");
+        let alternate_mtp = models.join("qwen3.5-a-mtp-q4k.jns");
+        let bad_mtp = models.join("qwen3.5-a-mtp-q8.jns");
+
+        let mut main_spec = crate::jns::TestJns::new("qwen35", 1024, 24);
+        main_spec.pad_bytes = 64 * 1024;
+        main_spec.write(&main).unwrap();
+        write_projector(&target_projector);
+        write_projector(&alternate_projector);
+        crate::jns::TestJns::new("qwen35", 1024, 1)
+            .write(&target_mtp)
+            .unwrap();
+        crate::jns::TestJns::new("qwen35", 1024, 1)
+            .write(&alternate_mtp)
+            .unwrap();
+        crate::jns::TestJns::new("other", 1024, 1)
+            .write(&bad_mtp)
+            .unwrap();
+
+        let projector_collision = ModelBundle {
+            main_model_path: main.to_string_lossy().to_string(),
+            mmproj_path: alternate_projector.to_string_lossy().to_string(),
+            ..ModelBundle::default()
+        };
+        let check = validate_bundle(&projector_collision);
+        assert!(!check.ok);
+        assert!(check.errors.iter().any(|error| error.contains("already exists")), "{:?}", check.errors);
+        let mut attempted = projector_collision.clone();
+        let error = prepare_janas_bundle_sidecars(&mut attempted)
+            .expect_err("refuse to overwrite the projector")
+            .to_string();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(attempted.mmproj_path, alternate_projector.to_string_lossy());
+
+        let mtp_collision = ModelBundle {
+            main_model_path: main.to_string_lossy().to_string(),
+            mtp_path: alternate_mtp.to_string_lossy().to_string(),
+            ..ModelBundle::default()
+        };
+        let check = validate_bundle(&mtp_collision);
+        assert!(!check.ok);
+        assert!(check.errors.iter().any(|error| error.contains("already exists")), "{:?}", check.errors);
+        let mut attempted = mtp_collision.clone();
+        let error = prepare_janas_bundle_sidecars(&mut attempted)
+            .expect_err("refuse to overwrite the MTP sidecar")
+            .to_string();
+        assert!(error.contains("already exists"), "{error}");
+
+        // Remove the existing sidecars so only the bad head blocks the bundle;
+        // a failed transaction must not leave the projector copy behind.
+        fs::remove_file(&target_projector).unwrap();
+        fs::remove_file(&target_mtp).unwrap();
+        let mut failing = ModelBundle {
+            main_model_path: main.to_string_lossy().to_string(),
+            mmproj_path: alternate_projector.to_string_lossy().to_string(),
+            mtp_path: bad_mtp.to_string_lossy().to_string(),
+            ..ModelBundle::default()
+        };
+        let error = prepare_janas_bundle_sidecars(&mut failing)
+            .expect_err("refuse the mismatched MTP head")
+            .to_string();
+        assert!(error.contains("architecture"), "{error}");
+        assert!(!target_projector.exists(), "no projector copy on failure");
+        assert_eq!(failing.mmproj_path, alternate_projector.to_string_lossy());
+        assert_eq!(failing.mtp_path, bad_mtp.to_string_lossy());
+
+        let mut valid = ModelBundle {
+            main_model_path: main.to_string_lossy().to_string(),
+            mmproj_path: alternate_projector.to_string_lossy().to_string(),
+            mtp_path: alternate_mtp.to_string_lossy().to_string(),
+            ..ModelBundle::default()
+        };
+        prepare_janas_bundle_sidecars(&mut valid).expect("copy both sidecars");
+        assert_eq!(valid.mmproj_path, target_projector.to_string_lossy());
+        assert_eq!(valid.mtp_path, target_mtp.to_string_lossy());
+        assert_eq!(fs::read(&target_projector).unwrap(), fs::read(&alternate_projector).unwrap());
+        assert_eq!(fs::read(&target_mtp).unwrap(), fs::read(&alternate_mtp).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn selecting_a_janas_model_clears_stale_mtp_and_restores_its_bundle() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-select-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let first = root.join("first.jns");
+        let second = root.join("second.jns");
+        let sidecar = root.join("second-mtp.jns");
+        crate::jns::write_test_jns(&first, "qwen35", 1024, 24, None).unwrap();
+        let mut second_spec = crate::jns::TestJns::new("qwen35", 1024, 24);
+        second_spec.pad_bytes = 64 * 1024;
+        second_spec.write(&second).unwrap();
+        crate::jns::TestJns::new("qwen35", 1024, 1)
+            .write(&sidecar)
+            .unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.model_path = first.to_string_lossy().to_string();
+        settings.mtp_mode = "off".into();
+        settings.mtp_path = "/models/first-mtp.jns".into();
+        settings.draft_path = "/models/first-draft.jns".into();
+        select_janas_model(&mut settings, &second.to_string_lossy()).expect("select second");
+        assert_eq!(settings.model_path, second.to_string_lossy());
+        assert!(settings.mtp_path.is_empty(), "stale MTP path is dropped");
+        assert_eq!(settings.mtp_mode, "auto", "an old off choice does not block a new model");
+        assert!(settings.draft_path.is_empty(), "Janas has no draft model");
+
+        settings.model_bundles.push(ModelBundle {
+            id: "second".into(),
+            main_model_path: second.to_string_lossy().to_string(),
+            mtp_path: sidecar.to_string_lossy().to_string(),
+            ..ModelBundle::default()
+        });
+        settings.mtp_mode = "off".into();
+        select_janas_model(&mut settings, &second.to_string_lossy()).expect("restore bundle");
+        assert_eq!(settings.mtp_mode, "file");
+        assert_eq!(settings.mtp_path, sidecar.to_string_lossy());
+        assert_eq!(settings.active_bundle_id, "second");
+
+        // A manually edited bundle that names another model's sidecar must
+        // not pass validation on model selection.
+        let other = root.join("other.jns");
+        let other_sidecar = root.join("other-mtp.jns");
+        let mut other_spec = crate::jns::TestJns::new("qwen35", 1024, 24);
+        other_spec.pad_bytes = 64 * 1024;
+        other_spec.write(&other).unwrap();
+        crate::jns::TestJns::new("qwen35", 1024, 1)
+            .write(&other_sidecar)
+            .unwrap();
+        settings
+            .model_bundles
+            .iter_mut()
+            .find(|bundle| bundle.id == "second")
+            .unwrap()
+            .mtp_path = other_sidecar.to_string_lossy().to_string();
+        select_janas_model(&mut settings, &second.to_string_lossy()).expect("reject stale bundle");
+        assert!(settings.mtp_path.is_empty(), "foreign MTP path is not applied");
+        assert_eq!(settings.mtp_mode, "auto");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn header(tensor_count: u64, metadata_count: u64) -> Vec<u8> {
         let mut bytes = b"GGUF".to_vec();
