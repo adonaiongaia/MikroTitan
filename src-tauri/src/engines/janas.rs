@@ -141,6 +141,9 @@ struct JanasLayout {
     ctx_flag: &'static str,
     /// The build advertises `--cache-dir` (Janas v2026.12.10 and later).
     cache_dir: bool,
+    /// The build advertises `--kv` and reads every JANAS_KV mode
+    /// (Janas v2026.12.15 and later).
+    kv_mode: bool,
     /// The build advertises `--monitor`, which also serves `/metrics`.
     monitor: bool,
 }
@@ -154,6 +157,7 @@ fn janas_layout(output: &ProbeOutput) -> (JanasLayout, Vec<String>) {
         "--ctx"
     };
     let cache_dir = advertises(help, "--cache-dir");
+    let kv_mode = advertises(help, "--kv");
     let monitor = advertises(help, "--monitor");
 
     if !help.trim().is_empty() && !advertises(help, "--cache") {
@@ -168,10 +172,26 @@ fn janas_layout(output: &ProbeOutput) -> (JanasLayout, Vec<String>) {
             adapter: "janas-server/native".into(),
             ctx_flag,
             cache_dir,
+            kv_mode,
             monitor,
         },
         warnings,
     )
+}
+
+/// Newer Janas builds advertise `--kv` and parse all six modes from
+/// `JANAS_KV`. An older build treats `JANAS_KV` as a bit count only, so warn
+/// when a new mode needs an updated janas-server.
+fn janas_kv_build_warning(layout: &JanasLayout, settings: &AppSettings) -> Option<String> {
+    if layout.kv_mode {
+        return None;
+    }
+    let mode = settings::normalize_janas_kv_cache(&settings.janas_kv_cache);
+    matches!(mode.as_str(), "k8v4" | "fp16" | "bf16").then(|| {
+        format!(
+            "This Janas build predates the `--kv` option, so the {mode} KV cache mode needs a newer janas-server. Update the Janas tools from Setup and restart."
+        )
+    })
 }
 
 #[async_trait]
@@ -181,7 +201,10 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
         app: &AppHandle<R>,
         settings: &AppSettings,
     ) -> AppResult<EngineLaunch> {
-        let (_output, layout, probe) = self.probe_full(app, settings).await?;
+        let (_output, layout, mut probe) = self.probe_full(app, settings).await?;
+        if let Some(warning) = janas_kv_build_warning(&layout, settings) {
+            probe.warning = combine_warnings(probe.warning.take(), vec![warning]);
+        }
         let effective = Self::effective_settings(app, settings, &layout);
         let context_window = effective.ctx_size.clamp(512, 1_048_576);
         let api_key = effective.api_key.trim().to_string();
@@ -434,11 +457,12 @@ mod tests {
     #[test]
     fn only_flags_the_build_lists_are_used() {
         let native = ProbeOutput {
-            help_text: "--ctx-size --cache-dir --monitor --cache".into(),
+            help_text: "--ctx-size --cache-dir --kv --monitor --cache".into(),
             ..ProbeOutput::default()
         };
         let (layout, warnings) = janas_layout(&native);
         assert!(layout.cache_dir);
+        assert!(layout.kv_mode);
         assert!(layout.monitor);
         assert!(warnings.is_empty());
 
@@ -449,7 +473,33 @@ mod tests {
         let (layout, _) = janas_layout(&legacy);
         assert_eq!(layout.ctx_flag, "--ctx");
         assert!(!layout.cache_dir);
+        assert!(!layout.kv_mode);
         assert!(!layout.monitor);
+    }
+
+    #[test]
+    fn new_kv_modes_warn_on_a_build_without_the_kv_flag() {
+        let mut settings = AppSettings::default();
+        let legacy = janas_layout(&ProbeOutput {
+            help_text: "--ctx --cache".into(),
+            ..ProbeOutput::default()
+        })
+        .0;
+        let current = janas_layout(&ProbeOutput {
+            help_text: "--ctx --cache --kv".into(),
+            ..ProbeOutput::default()
+        })
+        .0;
+        for mode in ["k8v4", "fp16", "bf16"] {
+            settings.janas_kv_cache = mode.into();
+            let warning = janas_kv_build_warning(&legacy, &settings).expect("warning");
+            assert!(warning.contains(mode), "{warning}");
+            assert!(janas_kv_build_warning(&current, &settings).is_none());
+        }
+        for mode in ["auto", "8", "16"] {
+            settings.janas_kv_cache = mode.into();
+            assert!(janas_kv_build_warning(&legacy, &settings).is_none());
+        }
     }
 
     #[test]

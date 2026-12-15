@@ -62,7 +62,7 @@ pub struct ModelProfile {
     pub janas_ctx: Option<u32>,
     /// `JANAS_ATTN`: auto, exact or fast.
     pub janas_attn: Option<String>,
-    /// `JANAS_KV`: auto, 8 or 16 bits.
+    /// `JANAS_KV`: auto, 8, 16, k8v4, fp16 or bf16.
     pub janas_kv: Option<String>,
     /// Informational: Janas streams experts from disk by design. The flag is
     /// kept so the UI can show the model's last streaming choice, and it never
@@ -514,7 +514,7 @@ pub struct AppSettings {
     pub engine_mode: String,
     /// `JANAS_ATTN`: auto, exact (float) or fast (16-bit query).
     pub janas_attention: String,
-    /// `JANAS_KV`: auto, 8 or 16 bits for both keys and values.
+    /// `JANAS_KV`: auto, 8, 16, k8v4, fp16 or bf16.
     pub janas_kv_cache: String,
     /// A full path to a .gguf model for llama-server.
     pub llama_model_path: String,
@@ -1475,6 +1475,9 @@ pub fn normalize_janas_kv_cache(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "8" | "8-bit" | "8bit" => "8".into(),
         "16" | "16-bit" | "16bit" => "16".into(),
+        "k8v4" => "k8v4".into(),
+        "fp16" | "f16" => "fp16".into(),
+        "bf16" => "bf16".into(),
         _ => "auto".into(),
     }
 }
@@ -2345,6 +2348,29 @@ mod tests {
         current.migrate();
         assert_eq!(current.llama_gpu_layers, 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn janas_kv_modes_and_aliases_are_normalized() {
+        for (raw, expected) in [
+            ("auto", "auto"),
+            ("8", "8"),
+            ("8-bit", "8"),
+            ("16", "16"),
+            ("16-bit", "16"),
+            ("k8v4", "k8v4"),
+            ("K8V4", "k8v4"),
+            ("fp16", "fp16"),
+            ("f16", "fp16"),
+            ("bf16", "bf16"),
+            ("nonsense", "auto"),
+        ] {
+            assert_eq!(normalize_janas_kv_cache(raw), expected, "{raw}");
+        }
+        let mut settings = AppSettings::default();
+        settings.janas_kv_cache = "K8V4".into();
+        settings.normalize();
+        assert_eq!(settings.janas_kv_cache, "k8v4");
     }
 
     fn profile_root(tag: &str) -> PathBuf {

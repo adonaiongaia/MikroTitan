@@ -102,6 +102,25 @@ export function mtpSidecarPath(mainPath: string): string {
   return `${dir}${stripExtension(basename(clean))}-mtp.jns`;
 }
 
+/** Short display label for a Janas `JANAS_KV` cache mode. */
+export function janasKvLabel(value: string): string {
+  switch (value.trim().toLowerCase()) {
+    case "8":
+      return "8-bit";
+    case "16":
+      return "16-bit";
+    case "k8v4":
+      return "k8v4";
+    case "fp16":
+    case "f16":
+      return "fp16";
+    case "bf16":
+      return "bf16";
+    default:
+      return value.trim() || "auto";
+  }
+}
+
 export function uid(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
     return crypto.randomUUID();

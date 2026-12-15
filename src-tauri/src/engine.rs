@@ -1494,14 +1494,11 @@ fn apply_engine_settings(command: &mut Command, settings: &AppSettings) {
         }
         _ => {}
     }
-    match settings::normalize_janas_kv_cache(&settings.janas_kv_cache).as_str() {
-        "8" => {
-            command.env("JANAS_KV", "8");
-        }
-        "16" => {
-            command.env("JANAS_KV", "16");
-        }
-        _ => {}
+    // Janas v2026.12.15 reads all six KV cache modes from JANAS_KV. Keep
+    // llama.cpp's `--cache-type-k/v` flags out of the Janas command.
+    let kv = settings::normalize_janas_kv_cache(&settings.janas_kv_cache);
+    if kv != "auto" {
+        command.env("JANAS_KV", kv);
     }
 
     // A benchmark target can carry `KEY=value` extra flags. They are applied
@@ -2591,6 +2588,30 @@ mod tests {
             .collect();
         assert!(env.contains(&("JANAS_ATTN".into(), Some("int16".into()))));
         assert!(env.contains(&("JANAS_KV".into(), Some("16".into()))));
+
+        // Every mode the Janas v2026.12.15 KV cache supports reaches the
+        // server through JANAS_KV, never through llama.cpp's cache flags.
+        for mode in ["8", "16", "k8v4", "fp16", "bf16"] {
+            settings.janas_kv_cache = mode.into();
+            let mut command = Command::new("janas-server");
+            apply_engine_settings(&mut command, &settings);
+            let kv = command
+                .get_envs()
+                .find(|(key, _)| key.to_string_lossy() == "JANAS_KV")
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().to_string());
+            assert_eq!(kv.as_deref(), Some(mode));
+            let args: Vec<String> = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect();
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg == "--cache-type-k" || arg == "--cache-type-v"),
+                "leaked a llama.cpp cache flag for {mode}"
+            );
+        }
 
         // The llama-only direct-compute settings must never leak into Janas.
         let args: Vec<String> = command

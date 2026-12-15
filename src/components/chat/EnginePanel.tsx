@@ -31,7 +31,12 @@ import {
   draftSpecType,
   effectiveSpecType,
 } from "../../lib/engine-controller";
-import { basename, errorMessage, formatBytes } from "../../lib/format";
+import {
+  basename,
+  errorMessage,
+  formatBytes,
+  janasKvLabel,
+} from "../../lib/format";
 import {
   isSamplingKey,
   profileMaxTokens,
@@ -1517,11 +1522,7 @@ export function EnginePanel({
                       ? "Auto GPU layers"
                       : `${form.llama_gpu_layers} GPU layers`
                   }`
-                : `${form.ctx_size.toLocaleString()} ctx · ${form.janas_attention} attn · ${
-                    form.janas_kv_cache === "auto"
-                      ? "auto"
-                      : `${form.janas_kv_cache}-bit`
-                  } KV`}
+                : `${form.ctx_size.toLocaleString()} ctx · ${form.janas_attention} attn · ${janasKvLabel(form.janas_kv_cache)} KV`}
             </p>
           ) : null}
         </div>
@@ -2549,9 +2550,12 @@ function JanasEngineSection({
           value={form.janas_kv_cache}
           onChange={(value) => update("janas_kv_cache", value)}
           options={[
-            ["auto", "Auto · model default"],
+            ["auto", "Auto · engine chooses"],
             ["8", "8-bit · lower memory"],
             ["16", "16-bit · higher quality"],
+            ["k8v4", "k8v4 · 8-bit keys, 4-bit values"],
+            ["fp16", "fp16 · half floats, as llama.cpp"],
+            ["bf16", "bf16 · bfloat16, model reference"],
           ]}
         />
         <p className="text-[9px] leading-4 text-slate-600">

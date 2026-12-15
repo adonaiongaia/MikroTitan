@@ -430,8 +430,8 @@ export interface AppSettings {
   engine_mode: string;
   /** JANAS_ATTN: auto, exact (float) or fast (16-bit query). */
   janas_attention: "auto" | "exact" | "fast" | string;
-  /** JANAS_KV: auto, 8 or 16 bits for both keys and values. */
-  janas_kv_cache: "auto" | "8" | "16" | string;
+  /** JANAS_KV: auto, 8, 16, k8v4, fp16 or bf16. */
+  janas_kv_cache: "auto" | "8" | "16" | "k8v4" | "fp16" | "bf16" | string;
   llama_model_path: string;
   llama_mmproj_path: string;
   /** llama.cpp only: GGUF LoRA adapters applied to the main model. */

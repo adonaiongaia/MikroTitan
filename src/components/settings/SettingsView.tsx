@@ -1004,7 +1004,7 @@ export function SettingsView({ engine }: SettingsViewProps) {
 
           <Row
             label="KV cache quantization"
-            hint="JANAS_KV: applies to both K and V. Auto follows the model; Gemma 4 uses 16-bit and Qwen uses 8-bit by default."
+            hint="JANAS_KV: auto picks 16 bits for Gemma 4, k8v4 when memory does not hold every expert, else 8 bits. k8v4 keeps values at 4 bits (22% less memory than 8); fp16 matches llama.cpp; bf16 matches the model reference."
           >
             <select
               value={form.janas_kv_cache}
@@ -1014,6 +1014,9 @@ export function SettingsView({ engine }: SettingsViewProps) {
               <option value="auto">auto</option>
               <option value="8">8-bit</option>
               <option value="16">16-bit</option>
+              <option value="k8v4">k8v4 · 8-bit keys, 4-bit values</option>
+              <option value="fp16">fp16 · half floats</option>
+              <option value="bf16">bf16 · bfloat16</option>
             </select>
           </Row>
 

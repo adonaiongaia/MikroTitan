@@ -4,6 +4,16 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [0.3.3] - 2026-12-15
+
+### Added
+
+- **Janas KV cache modes from Janas v2026.12.15.** Engine Settings and Settings now offer all six `JANAS_KV` modes: `auto` (16 bits for Gemma 4, `k8v4` when memory does not hold every expert, else 8 bits), `8` and `16` integers with a scale per row, `k8v4` (8-bit keys and 4-bit values, 22% less memory than `8`), `fp16` (half floats, as llama.cpp's cache keeps them) and `bf16` (bfloat16, as the model's reference keeps them). The chosen mode is saved in the model profile and its presets. The launcher still gives Janas its own `JANAS_KV` environment variable and never passes llama.cpp's `--cache-type-k/v` flags; a probed Janas build older than v2026.12.15 shows a warning when a new mode is selected.
+
+### Fixed
+
+- **Model card pictures written as HTML now render as images.** Many Hugging Face cards write logos, badges and diagrams as raw `<img>`, `<picture>` or linked-image tags instead of Markdown. The details drawer still keeps raw HTML disabled, but now rewrites that picture markup to Markdown before rendering, removes the layout tags that hid it, and keeps indented HTML formatting from turning pictures into code blocks. Code blocks, inline code and HTML comments are left unchanged.
+
 ## [0.3.2] - 2026-12-14
 
 ### Added

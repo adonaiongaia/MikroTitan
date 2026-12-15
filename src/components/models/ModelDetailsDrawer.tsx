@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Download,
@@ -13,6 +13,7 @@ import remarkGfm from "remark-gfm";
 import { useKeyboardShortcuts } from "../../hooks/useKeyboardShortcuts";
 import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
+import { normalizeModelCardMarkdown } from "../../lib/modelCard";
 import {
   architectureFor,
   errorMessage,
@@ -237,46 +238,7 @@ export function ModelDetailsDrawer({
             ) : card?.readme ? (
               <>
                 <div className="md mt-2">
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm]}
-                    // Raw HTML is not enabled. Only http(s), anchors and
-                    // relative Hub paths survive; relative paths point back to
-                    // this repository.
-                    urlTransform={safeCardUrl}
-                    components={{
-                      a: ({ href, children }) => {
-                        const target = modelCardLink(href, model.id);
-                        if (!target) return <span>{children}</span>;
-                        return (
-                          <a
-                            href={target}
-                            onClick={(event) => {
-                              event.preventDefault();
-                              void api
-                                .openExternal(target)
-                                .catch(() => undefined);
-                            }}
-                            rel="noreferrer noopener"
-                          >
-                            {children}
-                          </a>
-                        );
-                      },
-                      img: ({ src, alt }) => {
-                        const target = modelCardImage(src, model.id);
-                        if (!target) return null;
-                        return (
-                          <CardImage
-                            repo={model.id}
-                            src={target}
-                            alt={alt ?? ""}
-                          />
-                        );
-                      },
-                    }}
-                  >
-                    {card.readme}
-                  </ReactMarkdown>
+                  <ModelCardMarkdown readme={card.readme} repo={model.id} />
                 </div>
                 {card.truncated ? (
                   <p className="mt-2 text-[10px] leading-4 text-slate-500">
@@ -316,6 +278,53 @@ export function ModelDetailsDrawer({
         </div>
       </aside>
     </div>
+  );
+}
+
+/**
+ * The card body. Raw HTML is not enabled; common HTML picture markup is
+ * rewritten as Markdown first so those images render like Markdown images.
+ */
+export function ModelCardMarkdown({
+  readme,
+  repo,
+}: {
+  readme: string;
+  repo: string;
+}) {
+  const content = useMemo(() => normalizeModelCardMarkdown(readme), [readme]);
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      // Only http(s), anchors and relative Hub paths survive; relative paths
+      // point back to this repository.
+      urlTransform={safeCardUrl}
+      components={{
+        a: ({ href, children }) => {
+          const target = modelCardLink(href, repo);
+          if (!target) return <span>{children}</span>;
+          return (
+            <a
+              href={target}
+              onClick={(event) => {
+                event.preventDefault();
+                void api.openExternal(target).catch(() => undefined);
+              }}
+              rel="noreferrer noopener"
+            >
+              {children}
+            </a>
+          );
+        },
+        img: ({ src, alt }) => {
+          const target = modelCardImage(src, repo);
+          if (!target) return null;
+          return <CardImage repo={repo} src={target} alt={alt ?? ""} />;
+        },
+      }}
+    >
+      {content}
+    </ReactMarkdown>
   );
 }
 
