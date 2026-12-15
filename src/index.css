@@ -254,3 +254,15 @@
     @apply my-5 border-white/10;
   }
 }
+
+.chat-pane {
+  container-type: inline-size;
+}
+
+/* Keep the chat header compact when side panels narrow the chat pane. */
+@container (max-width: 820px) {
+  .chat-header-action-label,
+  .chat-header-git-branch {
+    display: none;
+  }
+}

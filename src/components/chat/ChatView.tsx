@@ -122,6 +122,8 @@ interface ChatViewProps {
   onOpenModelLibrary: () => void;
 }
 
+const HEADER_BUTTON = "shrink-0 whitespace-nowrap";
+
 const SUGGESTIONS = [
   {
     title: "Explain a trade-off",
@@ -1698,15 +1700,15 @@ export function ChatView({
         memory={memory}
       />
 
-      <section className="flex min-w-0 flex-1 flex-col">
-        <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-white/5 px-4">
-          <div className="flex min-w-0 items-center gap-2 text-[11px] text-slate-500">
+      <section className="chat-pane flex min-w-0 flex-1 flex-col">
+        <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-white/5 px-4 py-2">
+          <div className="flex min-w-0 flex-1 basis-[220px] items-center gap-2 text-[11px] text-slate-500">
             <Cpu className="h-3.5 w-3.5 shrink-0 text-slate-600" />
             <select
               value={selectedModelPath}
               disabled={switchingModel || engine.busy || !modelsLoaded}
               onChange={(event) => chooseAnyModel(event.target.value)}
-              className="max-w-[260px] truncate rounded-lg border border-white/10 bg-ink-900 px-2 py-1 text-[11px] text-slate-300 outline-none transition hover:border-white/20 focus:border-acid-400/40 disabled:opacity-50"
+              className="min-w-0 max-w-[260px] truncate rounded-lg border border-white/10 bg-ink-900 px-2 py-1 text-[11px] text-slate-300 outline-none transition hover:border-white/20 focus:border-acid-400/40 disabled:opacity-50"
               title={selectedModelPath || "Select a local model"}
             >
               <option value="">
@@ -1758,16 +1760,18 @@ export function ChatView({
               </span>
             ) : null}
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
             {artifactIndex.groups.length ? (
               <Button
                 size="sm"
                 variant="ghost"
+                className={HEADER_BUTTON}
                 onClick={() => setArtifactPaneOpen((value) => !value)}
                 icon={<PanelRight className="h-3.5 w-3.5" />}
                 title="Toggle the live artifact workspace pane"
+                aria-label="Artifacts"
               >
-                Artifacts
+                <span className="chat-header-action-label">Artifacts</span>
                 <span className="ml-0.5 rounded border border-acid-400/25 bg-acid-400/10 px-1 py-px text-[8px] font-semibold text-acid-200/90">
                   {artifactIndex.groups.length}
                 </span>
@@ -1777,33 +1781,43 @@ export function ChatView({
               <Button
                 size="sm"
                 variant="ghost"
+                className={HEADER_BUTTON}
                 onClick={() => setGitOpen(true)}
                 icon={<GitBranch className="h-3.5 w-3.5" />}
                 title={`Git · ${gitBadge.branch} · ${gitBadge.changes} changed`}
+                aria-label={`Git · ${gitBadge.branch} · ${gitBadge.changes} changed`}
               >
-                Git
-                <span className="ml-0.5 rounded border border-acid-400/25 bg-acid-400/10 px-1 py-px font-mono text-[8px] text-acid-200/90">
-                  {gitBadge.branch} • {gitBadge.changes}
+                <span className="chat-header-action-label">Git</span>
+                <span className="ml-0.5 inline-flex max-w-[120px] items-center gap-1 rounded border border-acid-400/25 bg-acid-400/10 px-1 py-px font-mono text-[8px] text-acid-200/90">
+                  <span className="chat-header-git-branch min-w-0 truncate">
+                    {gitBadge.branch}
+                  </span>
+                  <span className="shrink-0">• {gitBadge.changes}</span>
                 </span>
               </Button>
             ) : null}
             <Button
               size="sm"
               variant="ghost"
+              className={HEADER_BUTTON}
               onClick={() => void pickProject()}
               disabled={projectBusy}
               icon={<FolderOpen className="h-3.5 w-3.5" />}
+              title="Attach a project folder to this chat"
+              aria-label="Attach project"
             >
-              Attach project
+              <span className="chat-header-action-label">Attach project</span>
             </Button>
             <Button
               size="sm"
               variant="ghost"
+              className={HEADER_BUTTON}
               onClick={() => setMcpOpen((value) => !value)}
               icon={<Terminal className="h-3.5 w-3.5" />}
-              title={mcpScopeHint}
+              title={mcpScopeHint ?? "Open the MCP tools drawer"}
+              aria-label="Tools"
             >
-              Tools
+              <span className="chat-header-action-label">Tools</span>
               {mcpScopeLabel ? (
                 <span
                   className={cn(
@@ -1822,11 +1836,14 @@ export function ChatView({
             <Button
               size="sm"
               variant="ghost"
+              className={HEADER_BUTTON}
               onClick={() => void chat.clear()}
               disabled={!chat.messages.length}
               icon={<Trash2 className="h-3.5 w-3.5" />}
+              title="Clear this chat"
+              aria-label="Clear"
             >
-              Clear
+              <span className="chat-header-action-label">Clear</span>
             </Button>
           </div>
         </div>

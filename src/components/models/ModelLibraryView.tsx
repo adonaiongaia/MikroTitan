@@ -52,6 +52,11 @@ interface ModelLibraryViewProps {
   onNotify?: (message: string) => void;
 }
 
+const LIBRARY_GRID =
+  "grid min-w-[840px] grid-cols-[minmax(150px,2fr)_80px_56px_92px_80px_80px_192px] items-center gap-3 px-4";
+const ROW_ICON_BUTTON =
+  "inline-flex h-6 w-6 items-center justify-center rounded-md border transition focus:outline-none focus-visible:ring-2 focus-visible:ring-acid-400/40 disabled:opacity-40";
+
 /** MTP heads, sidecars and Janas vision encoders belong to a main model. */
 export function isLibraryModelVisible(model: LibraryModel): boolean {
   return (
@@ -369,8 +374,13 @@ export function ModelLibraryView({
             ))}
           </div>
         ) : filtered.length ? (
-          <div className="overflow-hidden rounded-xl border border-white/5">
-            <div className="grid grid-cols-[minmax(200px,2fr)_100px_90px_120px_110px_110px_210px] gap-3 border-b border-white/5 bg-white/[0.02] px-4 py-2 text-[9px] uppercase tracking-wider text-slate-600">
+          <div className="overflow-x-auto rounded-xl border border-white/5">
+            <div
+              className={cn(
+                LIBRARY_GRID,
+                "border-b border-white/5 bg-white/[0.02] py-2 text-[9px] uppercase tracking-wider text-slate-600",
+              )}
+            >
               <span>Model</span>
               <span>Architecture</span>
               <span>Params</span>
@@ -383,7 +393,11 @@ export function ModelLibraryView({
               {filtered.map((model) => (
                 <div
                   key={model.path}
-                  className="group grid grid-cols-[minmax(200px,2fr)_100px_90px_120px_110px_110px_210px] items-center gap-3 px-4 py-3 transition hover:bg-white/[0.02]"
+                  className={cn(
+                    "group transition hover:bg-white/[0.02]",
+                    LIBRARY_GRID,
+                    "py-3",
+                  )}
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
@@ -397,7 +411,10 @@ export function ModelLibraryView({
                       >
                         {model.format}
                       </span>
-                      <p className="truncate text-[11.5px] text-slate-300">
+                      <p
+                        className="truncate text-[11.5px] text-slate-300"
+                        title={model.name}
+                      >
                         {model.name}
                       </p>
                       {profileByPath.get(model.path) ? (
@@ -411,7 +428,10 @@ export function ModelLibraryView({
                         </span>
                       ) : null}
                     </div>
-                    <p className="mt-0.5 truncate text-[9px] text-slate-600">
+                    <p
+                      className="mt-0.5 truncate text-[9px] text-slate-600"
+                      title={model.repo ?? model.path}
+                    >
                       {model.repo ?? model.path}
                       {model.downloaded_at
                         ? ` · ${formatRelativeDate(
@@ -492,70 +512,88 @@ export function ModelLibraryView({
                       </div>
                     ) : null}
                   </div>
-                  <span className="truncate text-[10.5px] text-slate-400">
+                  <span
+                    className="truncate text-[10.5px] text-slate-400"
+                    title={model.architecture}
+                  >
                     {model.architecture}
                   </span>
-                  <span className="font-mono text-[10.5px] text-slate-400">
+                  <span className="whitespace-nowrap font-mono text-[10.5px] text-slate-400">
                     {model.parameters}
                   </span>
-                  <span className="truncate text-[10.5px] text-slate-500">
+                  <span
+                    className="truncate text-[10.5px] text-slate-500"
+                    title={model.publisher}
+                  >
                     {model.publisher}
                   </span>
-                  <span className="font-mono text-[10px] text-slate-400">
+                  <span
+                    className="truncate font-mono text-[10px] text-slate-400"
+                    title={model.quant}
+                  >
                     {model.quant}
                   </span>
-                  <span className="flex items-center justify-end gap-1 font-mono text-[10px] text-slate-500">
-                    <HardDrive className="h-3 w-3 text-slate-700" />
+                  <span className="flex items-center justify-end gap-1 whitespace-nowrap font-mono text-[10px] text-slate-500">
+                    <HardDrive className="h-3 w-3 shrink-0 text-slate-700" />
                     {formatBytes(model.size_bytes)}
                   </span>
-                  <div className="flex items-center justify-end gap-1">
+                  <div className="flex items-center justify-end gap-1 whitespace-nowrap">
                     <button
                       type="button"
                       title="Verify this file against its download checksum"
+                      aria-label={`Verify ${model.name}`}
                       onClick={() => void verify(model)}
                       disabled={verifying === model.path || deleting === model.path}
-                      className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[9px] text-slate-300 transition hover:bg-white/10 disabled:opacity-40"
+                      className={cn(
+                        ROW_ICON_BUTTON,
+                        "border-white/10 bg-white/5 text-slate-300 hover:bg-white/10",
+                      )}
                     >
                       {verifying === model.path ? (
-                        <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                        <RefreshCw className="h-3 w-3 animate-spin" />
                       ) : (
-                        <ShieldCheck className="h-2.5 w-2.5" />
+                        <ShieldCheck className="h-3 w-3" />
                       )}
-                      Verify
-                    </button>
-                    <button
-                      type="button"
-                      title="Delete this model file"
-                      onClick={() => void remove(model)}
-                      disabled={verifying === model.path || deleting === model.path}
-                      className="inline-flex items-center gap-1 rounded-md border border-rose-400/15 bg-rose-500/5 px-1.5 py-0.5 text-[9px] text-rose-300/80 transition hover:bg-rose-500/10 disabled:opacity-40"
-                    >
-                      {deleting === model.path ? (
-                        <RefreshCw className="h-2.5 w-2.5 animate-spin" />
-                      ) : (
-                        <Trash2 className="h-2.5 w-2.5" />
-                      )}
-                      Delete
                     </button>
                     {profileByPath.has(model.path) ? (
                       <button
                         type="button"
                         title="Delete this model's saved settings profile and use the global settings"
+                        aria-label={`Reset profile for ${model.name}`}
                         onClick={() => void resetProfile(model)}
                         disabled={
                           resettingProfile === model.path ||
                           deleting === model.path
                         }
-                        className="inline-flex items-center gap-1 rounded-md border border-sky-400/20 bg-sky-400/5 px-1.5 py-0.5 text-[9px] text-sky-300 transition hover:bg-sky-400/10 disabled:opacity-40"
+                        className={cn(
+                          ROW_ICON_BUTTON,
+                          "border-sky-400/20 bg-sky-400/5 text-sky-300 hover:bg-sky-400/10",
+                        )}
                       >
                         {resettingProfile === model.path ? (
-                          <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                          <RefreshCw className="h-3 w-3 animate-spin" />
                         ) : (
-                          <SlidersHorizontal className="h-2.5 w-2.5" />
+                          <SlidersHorizontal className="h-3 w-3" />
                         )}
-                        Reset profile
                       </button>
                     ) : null}
+                    <button
+                      type="button"
+                      title="Delete this model file"
+                      aria-label={`Delete ${model.name}`}
+                      onClick={() => void remove(model)}
+                      disabled={verifying === model.path || deleting === model.path}
+                      className={cn(
+                        ROW_ICON_BUTTON,
+                        "border-rose-400/15 bg-rose-500/5 text-rose-300/80 hover:bg-rose-500/10",
+                      )}
+                    >
+                      {deleting === model.path ? (
+                        <RefreshCw className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3 w-3" />
+                      )}
+                    </button>
                     {pairingByMain.has(model.path) ? (
                       <button
                         type="button"
@@ -564,7 +602,7 @@ export function ModelLibraryView({
                           const item = pairingByMain.get(model.path);
                           if (item) setPairing(item);
                         }}
-                        className="inline-flex items-center gap-1 rounded-md border border-acid-400/20 bg-acid-400/5 px-1.5 py-0.5 text-[9px] text-acid-200 transition hover:bg-acid-400/10"
+                        className="inline-flex items-center gap-1 rounded-md border border-acid-400/20 bg-acid-400/5 px-1.5 py-0.5 text-[9px] text-acid-200 transition hover:bg-acid-400/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-acid-400/40"
                       >
                         <Link2 className="h-2.5 w-2.5" />
                         Pair
@@ -596,7 +634,7 @@ export function ModelLibraryView({
                               setUsing(null);
                             }
                           }}
-                          className="rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[9px] text-slate-300 transition hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+                          className="rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[9px] text-slate-300 transition hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-acid-400/40 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           {using === model.path ? "…" : "Use"}
                         </button>
