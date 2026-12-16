@@ -71,7 +71,7 @@ All six images were captured from the 0.2.7 debug build on Linux x86-64 with pla
 
 ## Quickstart (AppImage)
 
-1. **Launch it.** `chmod +x "MikroTitan_0.3.3_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
+1. **Launch it.** `chmod +x "MikroTitan_0.3.4_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
 2. **Let first-run setup finish.** The window opens immediately while the backend detects the CPU/GPU and downloads `llama-server` plus the current Janas release's `janas-server`, `janas-chat`, `gguf2jns`, `janas-mcp`, `janas-get`, `hf2jns_mtp` and the other managed model tools into its managed `bin` folder. Progress, installed versions and warnings are in **Settings → Automatic engine setup**; **Retry setup** runs it again. **Settings → GPU doctor** checks the resulting GPU path and tells you which piece to repair. The first run needs network access for both engines; later launches reuse the managed tools.
 3. **Get a model.** Open **Models**, search Hugging Face, or pick a **janas-get** id from the catalog strip. **Details** shows the model card, licence and languages before you choose. A pre-converted `.jns` build downloads ready to load; a `.gguf` is converted in **Compiler**. Pick a quantization and download it. If the repository lists a detached MTP head, download that file too and use **Convert MTP head** in the tray. The main file lands in your models folder and appears in **Library**. If it is already in LM Studio or Ollama, use **Library → Import models** instead; the dialog links it into the same folder and leaves the original in place.
 4. **Load it.** Press **Use** in **Library**, or pick the file in the model selector at the top of the chat. A `.gguf` loads with llama.cpp; a `.jns` loads with Janas. To run a GGUF on Janas, compile it first in the **Compiler**; the pre-flight names a missing shard, unsupported architecture, MTP block and disk requirement before the job starts. If the `.jns` has a detached MTP head, **Pair MTP** in **Library** builds `<model>-mtp.jns` beside it. The Janas / llama.cpp switch and runtime flags live in **Engine Settings** on the right.
@@ -218,7 +218,7 @@ The config path stays unsuffixed; Tauri selects the file matching the build targ
 
 MikroTitan updates itself from its own GitHub Releases. It does not use the Tauri updater plugin: there is no signing key, no `latest.json` manifest and no update server. The updater is a small Rust module plus the **Settings → Updates** card.
 
-- **Check:** at startup in the background, and whenever **Check for updates** is pressed, the backend reads `https://api.github.com/repos/adonaiongaia/MikroTitan/releases`, skips drafts and pre-releases, and compares the newest version with `env!("CARGO_PKG_VERSION")`. A semantic `tag_name` (`v0.3.3`) supplies the version; for the rolling `MikroTitan` tag it is parsed from the `MikroTitan_<version>_amd64.AppImage` asset name. The asset filename must carry that exact version and an x86-64 build is required; a mismatched or ARM-only asset is not offered for in-place installation.
+- **Check:** at startup in the background, and whenever **Check for updates** is pressed, the backend reads `https://api.github.com/repos/adonaiongaia/MikroTitan/releases`, skips drafts and pre-releases, and compares the newest version with `env!("CARGO_PKG_VERSION")`. A semantic `tag_name` (`v0.3.4`) supplies the version; for the rolling `MikroTitan` tag it is parsed from the `MikroTitan_<version>_amd64.AppImage` asset name. The asset filename must carry that exact version and an x86-64 build is required; a mismatched or ARM-only asset is not offered for in-place installation.
 - **Notify once:** a startup hit emits `app://update-available` and queues the notice in Rust until the webview listener is attached, so a check that finishes before the first render is not lost. The mount and the event share a drained queue, and one version is toasted at most once per mount.
 - **Download and verify:** only `https://` assets are accepted. The file streams to a hidden `.<name>.update` beside `$APPIMAGE` with `app://update-progress` events. Before anything is replaced it must be non-empty and start with `\x7fELF`; it is then marked `0o755`.
 - **Swap:** the running AppImage is never moved. It is copied or hard-linked to `.<name>.bak` (the managed backup slot for that versioned filename, replaced each time), then the verified staged file is installed under the release asset's versioned filename on the same filesystem. A new versioned filename gets its own `.bak`, so older backups can remain. If installing the staged file fails, the provisional `.bak` is removed and the running AppImage is unchanged. The old path is removed only after desktop entries are retargeted and managed entries are synced; if that fails, the old path is kept so existing launchers still work. The running process keeps the old inode until it restarts.
@@ -434,7 +434,7 @@ The build ends with `scripts/check-appimage-glibc.sh`, which extracts the AppIma
 The artifact is written to:
 
 ```text
-src-tauri/target/release/bundle/appimage/MikroTitan_0.3.3_amd64.AppImage
+src-tauri/target/release/bundle/appimage/MikroTitan_0.3.4_amd64.AppImage
 ```
 
 Run it with `chmod +x` and execute directly. The image bundles its WebKitGTK/GTK runtime libraries (verified with `ldd` on the extracted payload); a graphical Linux session with working display and GPU drivers is still required.
@@ -449,7 +449,7 @@ If Docker is installed but the host is not Ubuntu 22.04, build the release artif
 npm run appimage:docker
 ```
 
-This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.3.3_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
+This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.3.4_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
 
 ### Publishing an update
 
@@ -461,12 +461,12 @@ The updater compares the release with the version compiled into the app, so **a 
 4. Run **Actions → Build AppImage** on the release branch (or `main` after merging) with the release tag (`MikroTitan`), or build with Docker and upload it yourself.
 5. Confirm the release is published — not a draft or pre-release — and its asset name carries the new version.
 
-With the rolling `MikroTitan` tag there is no semantic version in the tag, so the updater reads it from the asset filename. A release tag such as `v0.3.3` supplies the version directly. The workflow replaces an asset on an existing release; create the GitHub Release once if it does not exist yet. No manifest or signing step is involved. Older AppImage assets may stay on the rolling release; the updater only offers an x86-64 asset whose filename matches the release version.
+With the rolling `MikroTitan` tag there is no semantic version in the tag, so the updater reads it from the asset filename. A release tag such as `v0.3.4` supplies the version directly. The workflow replaces an asset on an existing release; create the GitHub Release once if it does not exist yet. No manifest or signing step is involved. Older AppImage assets may stay on the rolling release; the updater only offers an x86-64 asset whose filename matches the release version.
 
 Upload a local Docker build with the GitHub UI (**Releases → the release → Edit → Attach binaries**) or:
 
 ```bash
-gh release upload MikroTitan release/MikroTitan_0.3.3_amd64.AppImage --clobber
+gh release upload MikroTitan release/MikroTitan_0.3.4_amd64.AppImage --clobber
 ```
 
 Older builds see the release on their next startup check. The artifact details in the [Verification summary](#verification-summary) describe the historical local Docker build that was inspected; an Actions rebuild uses the same base image but is not byte-identical, so compare the published asset's SHA-256 if you want the README to name it exactly.

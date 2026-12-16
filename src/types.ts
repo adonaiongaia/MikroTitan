@@ -388,6 +388,14 @@ export interface ModelProfile {
   lora_adapters: LoraAttachment[] | null;
 }
 
+/** The saved profile a new preset was forked from. */
+export interface ModelPresetSource {
+  /** The selected preset name, or null when Default was selected. */
+  name: string | null;
+  /** The source profile before edits, or null when Default had no base. */
+  profile: ModelProfile | null;
+}
+
 /** The named presets for one model and the selected one. */
 export interface ModelPresetState {
   names: string[];

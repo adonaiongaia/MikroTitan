@@ -63,6 +63,7 @@ import type {
   LoraAttachment,
   ModelBundle,
   ModelPresetResult,
+  ModelPresetSource,
   ModelPresetState,
   ModelProfile,
   BundleCheck,
@@ -458,11 +459,17 @@ export const api = {
   listModelPresets: (modelPath: string) =>
     invoke<ModelPresetState>("list_model_presets", { model_path: modelPath }),
   /** Save the current values under a name and select it. */
-  saveModelPreset: (modelPath: string, name: string, profile: ModelProfile) =>
+  saveModelPreset: (
+    modelPath: string,
+    name: string,
+    profile: ModelProfile,
+    source: ModelPresetSource | null = null,
+  ) =>
     invoke<ModelPresetResult>("save_model_preset", {
       model_path: modelPath,
       name,
       profile,
+      source,
     }),
   /** Select a preset; null goes back to the model's base profile. */
   activateModelPreset: (modelPath: string, name: string | null) =>

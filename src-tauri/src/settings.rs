@@ -22,7 +22,7 @@ use crate::{
 pub const AUTO_GPU_LAYERS: i32 = -1;
 /// Schema revision for one-time settings rewrites. A file written before the
 /// field existed deserializes to 0, which is what `migrate` acts on.
-pub const SETTINGS_REVISION: u32 = 1;
+pub const SETTINGS_REVISION: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // Per-model settings profiles
@@ -892,14 +892,49 @@ impl AppSettings {
     /// send an explicit zero, which disables llama.cpp's own memory fitting and
     /// pins a GPU host to the CPU. A deliberate 0 saved by a newer build is
     /// kept, because those files already carry the current revision.
+    /// Revision 2 drops base profiles that an older build created as an
+    /// identical copy of a named preset while saving that preset.
     pub fn migrate(&mut self) {
         if self.settings_revision >= SETTINGS_REVISION {
             return;
         }
-        if self.llama_gpu_layers == 0 {
+        if self.settings_revision < 1 && self.llama_gpu_layers == 0 {
             self.llama_gpu_layers = AUTO_GPU_LAYERS;
         }
+        if self.settings_revision < 2 {
+            self.drop_duplicate_base_profiles();
+        }
         self.settings_revision = SETTINGS_REVISION;
+    }
+
+    fn drop_duplicate_base_profiles(&mut self) {
+        let mut duplicates = Vec::new();
+        for (key, presets) in &self.model_presets {
+            let Some(base) = self.model_profiles.get(key) else {
+                continue;
+            };
+            let base_shape = Self::profile_engine_shape(base);
+            if presets
+                .iter()
+                .any(|preset| Self::profile_engine_shape(&preset.profile) == base_shape)
+            {
+                duplicates.push(key.clone());
+            }
+        }
+        for key in duplicates {
+            self.model_profiles.remove(&key);
+        }
+    }
+
+    fn profile_engine_shape(profile: &ModelProfile) -> ModelProfile {
+        let mut shape = profile.clone();
+        shape.model_path.clear();
+        shape.updated_at = 0;
+        shape.clear_sampling();
+        shape.mmproj_path = None;
+        shape.draft_model_path = None;
+        shape.lora_adapters = None;
+        shape
     }
 
     /// Align the offload setting with the layers the selected model actually
@@ -950,6 +985,20 @@ impl AppSettings {
             }
         }
         self.find_model_profile(model_path)
+    }
+
+    /// True when this model has any saved profile: a base profile or a named
+    /// preset. Selecting Default with only named presets must not capture the
+    /// global baseline again.
+    pub fn has_any_model_profile(&self, model_path: &str) -> bool {
+        if self.find_model_profile(model_path).is_some() {
+            return true;
+        }
+        profile_key(model_path)
+            .map(|key| {
+                self.model_profiles.contains_key(&key) || self.model_presets.contains_key(&key)
+            })
+            .unwrap_or(false)
     }
 
     /// The saved preset names for one model, sorted, and the selected name.
@@ -1081,10 +1130,82 @@ impl AppSettings {
         name: &str,
         profile: ModelProfile,
     ) -> AppResult<()> {
-        if self.effective_model_profile(model_path).is_none() {
+        if !self.has_any_model_profile(model_path) {
             self.capture_global_baseline(model_path);
         }
         self.save_named_preset(model_path, name, profile)
+    }
+
+    /// Put the source profile back to its saved values after a new preset was
+    /// forked from edits that had already auto-saved into it. Saving under the
+    /// selected preset's own name updates that preset, so it needs no restore.
+    fn restore_preset_source(
+        &mut self,
+        model_path: &str,
+        target_name: &str,
+        source: &ModelPresetSource,
+    ) -> AppResult<()> {
+        if source
+            .name
+            .as_deref()
+            .map(|name| name.trim().eq_ignore_ascii_case(target_name.trim()))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        let Some(key) = profile_key(model_path) else {
+            return Ok(());
+        };
+        let Some(name) = source
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            // Default was the source. Put its saved base back, or drop the
+            // auto-saved base so Default returns to the global baseline.
+            match source.profile.clone() {
+                Some(mut saved) => {
+                    saved.normalize();
+                    saved.model_path = key;
+                    self.upsert_model_profile(saved)?;
+                }
+                None => {
+                    self.model_profiles.retain(|existing_key, existing| {
+                        existing_key != &key
+                            && !path_matches(&existing.model_path, Path::new(&key))
+                    });
+                }
+            }
+            return Ok(());
+        };
+        let Some(mut saved) = source.profile.clone() else {
+            return Ok(());
+        };
+        saved.normalize();
+        saved.model_path = key.clone();
+        if let Some(list) = self.model_presets.get_mut(&key) {
+            if let Some(existing) = list.iter_mut().find(|preset| preset.name == name) {
+                existing.profile = saved;
+            }
+        }
+        Ok(())
+    }
+
+    /// Save a named preset and, when it is a new name, restore the profile the
+    /// user started from so editing a draft never overwrites a saved profile.
+    pub fn save_preset_from_source(
+        &mut self,
+        model_path: &str,
+        name: &str,
+        profile: ModelProfile,
+        source: Option<&ModelPresetSource>,
+    ) -> AppResult<()> {
+        self.save_first_preset(model_path, name, profile)?;
+        if let Some(source) = source {
+            self.restore_preset_source(model_path, name, source)?;
+        }
+        Ok(())
     }
 
     /// Select a named preset (`None` = the base profile) and put its values on
@@ -2143,6 +2264,15 @@ pub struct ModelPresetState {
     pub active: Option<String>,
 }
 
+/// The profile the user started editing from before saving a new preset. The
+/// panel sends it so a draft does not overwrite the profile it came from.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ModelPresetSource {
+    pub name: Option<String>,
+    pub profile: Option<ModelProfile>,
+}
+
 /// A preset command's answer: the saved settings, the values now in effect,
 /// and the fresh preset list, so the panel updates in one round trip.
 #[derive(Serialize)]
@@ -2182,7 +2312,7 @@ pub fn save_model_profile(
     // now. Remember the values from before the edit, so an untuned model can
     // still get them back. The panel saves the profile before it writes the
     // edited settings for this reason.
-    if settings.effective_model_profile(&profile.model_path).is_none() {
+    if !settings.has_any_model_profile(&profile.model_path) {
         settings.capture_global_baseline(&profile.model_path);
     }
     settings.save_profile_value(profile)?;
@@ -2205,9 +2335,10 @@ pub fn save_model_preset(
     model_path: String,
     name: String,
     profile: ModelProfile,
+    source: Option<ModelPresetSource>,
 ) -> AppResult<ModelPresetResult> {
     let mut settings = store.get();
-    settings.save_first_preset(&model_path, &name, profile)?;
+    settings.save_preset_from_source(&model_path, &name, profile, source.as_ref())?;
     // Put the preset's values on the active settings right away.
     settings.apply_profile_or_baseline(&model_path);
     let saved = store.save(settings)?;
@@ -3343,6 +3474,329 @@ mod tests {
         let promoted = settings.default_profile.expect("baseline");
         assert_eq!(promoted.janas_cache_gib, Some(6.0));
         assert_eq!(promoted.janas_ctx, Some(8_192));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saving_a_new_preset_keeps_the_source_preset_intact() {
+        let root = profile_root("preset-fork");
+        let main = root.join("fork.gguf");
+        fs::write(&main, b"gguf").expect("write model");
+        let path = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.default_profile = Some(ModelProfile {
+            ctx_size: Some(4_096),
+            ..ModelProfile::default()
+        });
+        let fast_original = ModelProfile {
+            model_path: path.clone(),
+            ctx_size: Some(2_048),
+            temperature: Some(0.2),
+            ..ModelProfile::default()
+        };
+        settings
+            .save_named_preset(&path, "fast", fast_original.clone())
+            .expect("fast");
+
+        // Editing while fast is selected auto-saves into fast.
+        settings
+            .save_profile_value(ModelProfile {
+                model_path: path.clone(),
+                ctx_size: Some(1_024),
+                temperature: Some(0.5),
+                ..ModelProfile::default()
+            })
+            .expect("auto-save");
+        assert_eq!(
+            settings
+                .effective_model_profile(&path)
+                .expect("fast edited")
+                .ctx_size,
+            Some(1_024)
+        );
+
+        // Saving the draft under a new name restores fast and leaves both
+        // presets independent.
+        settings
+            .save_preset_from_source(
+                &path,
+                "long context",
+                ModelProfile {
+                    model_path: path.clone(),
+                    ctx_size: Some(16_384),
+                    temperature: Some(0.9),
+                    ..ModelProfile::default()
+                },
+                Some(&ModelPresetSource {
+                    name: Some("fast".into()),
+                    profile: Some(fast_original),
+                }),
+            )
+            .expect("fork");
+
+        let fast = settings
+            .model_presets
+            .get(&profile_key(&path).expect("key"))
+            .and_then(|list| list.iter().find(|preset| preset.name == "fast"))
+            .expect("fast stays")
+            .profile
+            .clone();
+        assert_eq!(fast.ctx_size, Some(2_048));
+        assert_eq!(fast.temperature, Some(0.2));
+
+        settings.select_model_preset(&path, Some("fast")).expect("fast");
+        assert_eq!(settings.llama_ctx_size, 2_048);
+        settings
+            .select_model_preset(&path, Some("long context"))
+            .expect("long");
+        assert_eq!(settings.llama_ctx_size, 16_384);
+        settings.select_model_preset(&path, None).expect("default");
+        assert_eq!(settings.llama_ctx_size, 4_096);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forking_from_default_drops_an_autosaved_base_but_keeps_the_baseline() {
+        let root = profile_root("preset-fork-default");
+        let main = root.join("default.gguf");
+        fs::write(&main, b"gguf").expect("write model");
+        let path = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.default_profile = Some(ModelProfile {
+            ctx_size: Some(4_096),
+            ..ModelProfile::default()
+        });
+        // Editing Default auto-saved a base profile from the draft values.
+        settings
+            .upsert_model_profile(ModelProfile {
+                model_path: path.clone(),
+                ctx_size: Some(8_192),
+                ..ModelProfile::default()
+            })
+            .expect("auto-saved base");
+
+        settings
+            .save_preset_from_source(
+                &path,
+                "long context",
+                ModelProfile {
+                    model_path: path.clone(),
+                    ctx_size: Some(8_192),
+                    ..ModelProfile::default()
+                },
+                Some(&ModelPresetSource {
+                    name: None,
+                    profile: None,
+                }),
+            )
+            .expect("fork from default");
+
+        assert!(
+            settings.find_model_profile(&path).is_none(),
+            "Default must return to the global baseline, not the draft base"
+        );
+        assert_eq!(
+            settings.default_profile.as_ref().and_then(|p| p.ctx_size),
+            Some(4_096),
+            "saving another preset must not recapture the baseline"
+        );
+        settings.select_model_preset(&path, None).expect("default");
+        assert_eq!(settings.llama_ctx_size, 4_096);
+        settings
+            .select_model_preset(&path, Some("long context"))
+            .expect("long");
+        assert_eq!(settings.llama_ctx_size, 8_192);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn forking_from_default_restores_a_saved_base_profile() {
+        let root = profile_root("preset-fork-base");
+        let main = root.join("base.gguf");
+        fs::write(&main, b"gguf").expect("write model");
+        let path = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        let base_original = ModelProfile {
+            model_path: path.clone(),
+            ctx_size: Some(6_144),
+            ..ModelProfile::default()
+        };
+        settings
+            .upsert_model_profile(base_original.clone())
+            .expect("base");
+        // Editing Default updates the base profile until the new preset is
+        // saved under its own name.
+        settings
+            .save_profile_value(ModelProfile {
+                model_path: path.clone(),
+                ctx_size: Some(12_288),
+                ..ModelProfile::default()
+            })
+            .expect("auto-save");
+        settings
+            .save_preset_from_source(
+                &path,
+                "large",
+                ModelProfile {
+                    model_path: path.clone(),
+                    ctx_size: Some(12_288),
+                    ..ModelProfile::default()
+                },
+                Some(&ModelPresetSource {
+                    name: None,
+                    profile: Some(base_original),
+                }),
+            )
+            .expect("fork from default");
+
+        assert_eq!(
+            settings
+                .find_model_profile(&path)
+                .expect("base restored")
+                .ctx_size,
+            Some(6_144)
+        );
+        settings.select_model_preset(&path, None).expect("default");
+        assert_eq!(settings.llama_ctx_size, 6_144);
+        settings
+            .select_model_preset(&path, Some("large"))
+            .expect("large");
+        assert_eq!(settings.llama_ctx_size, 12_288);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saving_under_the_selected_preset_name_keeps_the_edits() {
+        let root = profile_root("preset-update");
+        let main = root.join("update.gguf");
+        fs::write(&main, b"gguf").expect("write model");
+        let path = main.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        let original = ModelProfile {
+            model_path: path.clone(),
+            ctx_size: Some(2_048),
+            ..ModelProfile::default()
+        };
+        settings
+            .save_named_preset(&path, "fast", original.clone())
+            .expect("fast");
+        settings
+            .save_profile_value(ModelProfile {
+                model_path: path.clone(),
+                ctx_size: Some(1_024),
+                ..ModelProfile::default()
+            })
+            .expect("edit");
+        settings
+            .save_preset_from_source(
+                &path,
+                "fast",
+                ModelProfile {
+                    model_path: path.clone(),
+                    ctx_size: Some(1_024),
+                    temperature: Some(0.4),
+                    ..ModelProfile::default()
+                },
+                Some(&ModelPresetSource {
+                    name: Some("fast".into()),
+                    profile: Some(original),
+                }),
+            )
+            .expect("update");
+
+        let updated = settings
+            .effective_model_profile(&path)
+            .expect("updated fast");
+        assert_eq!(updated.ctx_size, Some(1_024));
+        assert_eq!(updated.temperature, Some(0.4));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migration_drops_a_duplicate_base_profile_but_keeps_a_distinct_one() {
+        let root = profile_root("duplicate-base-migration");
+        let duplicate = root.join("duplicate.jns");
+        let distinct = root.join("distinct.jns");
+        fs::write(&duplicate, b"jns").expect("write duplicate model");
+        fs::write(&distinct, b"jns").expect("write distinct model");
+        let duplicate_path = duplicate.to_string_lossy().to_string();
+        let distinct_path = distinct.to_string_lossy().to_string();
+
+        let mut settings = AppSettings::default();
+        settings.settings_revision = 1;
+        settings.default_profile = Some(ModelProfile {
+            janas_ctx: Some(16_384),
+            janas_cache_gib: Some(0.0),
+            ..ModelProfile::default()
+        });
+        settings.model_profiles.insert(
+            profile_key(&duplicate_path).expect("duplicate key"),
+            ModelProfile {
+                model_path: duplicate_path.clone(),
+                janas_ctx: Some(16_384),
+                janas_cache_gib: Some(12.0),
+                ..ModelProfile::default()
+            },
+        );
+        settings.model_profiles.insert(
+            profile_key(&distinct_path).expect("distinct key"),
+            ModelProfile {
+                model_path: distinct_path.clone(),
+                janas_ctx: Some(4_096),
+                janas_cache_gib: Some(12.0),
+                ..ModelProfile::default()
+            },
+        );
+        settings.model_presets.insert(
+            profile_key(&duplicate_path).expect("preset key"),
+            vec![ModelPreset {
+                name: "big cache".into(),
+                profile: ModelProfile {
+                    model_path: duplicate_path.clone(),
+                    janas_ctx: Some(16_384),
+                    janas_cache_gib: Some(12.0),
+                    temperature: Some(0.7),
+                    ..ModelProfile::default()
+                },
+            }],
+        );
+        settings.model_presets.insert(
+            profile_key(&distinct_path).expect("distinct preset key"),
+            vec![ModelPreset {
+                name: "small ctx".into(),
+                profile: ModelProfile {
+                    model_path: distinct_path.clone(),
+                    janas_ctx: Some(4_096),
+                    ..ModelProfile::default()
+                },
+            }],
+        );
+        settings
+            .active_presets
+            .insert(profile_key(&duplicate_path).expect("active key"), "big cache".into());
+
+        settings.migrate();
+
+        assert!(
+            settings.find_model_profile(&duplicate_path).is_none(),
+            "the duplicated base profile is removed so Default reaches the baseline"
+        );
+        assert!(
+            settings.find_model_profile(&distinct_path).is_some(),
+            "a base profile that differs from its presets is kept"
+        );
+        settings
+            .select_model_preset(&duplicate_path, None)
+            .expect("default");
+        assert_eq!(settings.cache_gib, 0.0);
+        settings
+            .select_model_preset(&duplicate_path, Some("big cache"))
+            .expect("preset");
+        assert_eq!(settings.cache_gib, 12.0);
         let _ = fs::remove_dir_all(&root);
     }
 }

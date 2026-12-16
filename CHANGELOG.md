@@ -4,6 +4,12 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [0.3.4] - 2026-12-16
+
+### Fixed
+
+- **Named profiles and Default switch cleanly.** Editing a model auto-saved into the selected profile, so preparing a new profile overwrote the profile it was copied from and created a base profile with the same values as the preset. Saving a new preset now restores the source profile first and keeps both profiles independent. Default returns to the model's saved base profile, or the global baseline when the preset was created without a saved base. A one-time migration drops base profiles that an older build duplicated from a named preset.
+
 ## [0.3.3] - 2026-12-15
 
 ### Added

@@ -291,6 +291,11 @@ export function EnginePanel({
   // The last edit that is waiting for the debounce to save it.
   const pendingProfile = useRef<ModelProfile | null>(null);
   const pendingTimer = useRef<number | null>(null);
+  // The saved profile this editing session started from. Auto-save edits the
+  // live profile, so "Save as preset" uses this snapshot to restore the source
+  // when the user forks a new preset from it.
+  const sourcePreset = useRef<string | null>(null);
+  const sourceProfile = useRef<ModelProfile | null>(null);
   // The picker keeps its own selection, so a persona stays editable after the
   // chat prompt has been changed away from its text.
   const selectedPersona = personas.find((persona) => persona.id === personaId);
@@ -352,23 +357,23 @@ export function EnginePanel({
     setPresetNames([]);
     setActivePreset(null);
     setPresetDraft("");
+    sourcePreset.current = null;
+    sourceProfile.current = null;
     if (!activeModelPath) return;
     let cancelled = false;
-    void api
-      .getModelProfile(activeModelPath)
-      .then((found) => {
-        if (cancelled || !found) return;
-        setProfile(found);
-      })
-      .catch(() => undefined);
-    void api
-      .listModelPresets(activeModelPath)
-      .then((state) => {
-        if (cancelled) return;
-        setPresetNames(state.names);
-        setActivePreset(state.active);
-      })
-      .catch(() => undefined);
+    void Promise.all([
+      api.getModelProfile(activeModelPath).catch(() => null),
+      api
+        .listModelPresets(activeModelPath)
+        .catch(() => ({ names: [], active: null })),
+    ]).then(([found, state]) => {
+      if (cancelled) return;
+      sourcePreset.current = state.active;
+      sourceProfile.current = found ?? null;
+      setProfile(found ?? null);
+      setPresetNames(state.names);
+      setActivePreset(state.active);
+    });
     return () => {
       cancelled = true;
     };
@@ -538,6 +543,10 @@ export function EnginePanel({
         try {
           await api.saveModelProfile(next);
           setProfile(next);
+          // Apply runtime commits the edits to the selected profile, so a
+          // later new preset restores this saved version.
+          sourcePreset.current = activePreset;
+          sourceProfile.current = next;
           if (samplingOverrides === null) onSamplingOverridesChange({});
         } catch (err) {
           setProfileNotice(`Could not save the profile: ${errorMessage(err)}`);
@@ -567,6 +576,8 @@ export function EnginePanel({
   const adoptPreset = (result: ModelPresetResult) => {
     onAdoptSettings(result.settings);
     setForm(formFrom(result.settings));
+    sourcePreset.current = result.active;
+    sourceProfile.current = result.profile;
     setProfile(result.profile);
     setPresetNames(result.names);
     setActivePreset(result.active);
@@ -609,6 +620,10 @@ export function EnginePanel({
           activeModelPath,
           name,
           buildProfile(activeModelPath, true),
+          {
+            name: sourcePreset.current,
+            profile: sourceProfile.current,
+          },
         ),
       );
     } catch (err) {
@@ -654,6 +669,8 @@ export function EnginePanel({
       onAdoptSettings(next);
       setForm(formFrom(next));
       setProfile(null);
+      sourcePreset.current = null;
+      sourceProfile.current = null;
       setProfileDirty(false);
       setSamplingDirty(false);
       // Drop the profile's sampling layer, so the global values show again.
