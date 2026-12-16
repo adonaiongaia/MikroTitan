@@ -77,6 +77,10 @@ pub struct HardwareProfile {
     /// 0 when the platform does not expose free memory.
     pub ram_available_bytes: u64,
     pub gpu_backend: GpuBackend,
+    /// True when the GPU shares system RAM with the CPU (an iGPU). Kept out
+    /// of the serialized profile because only the launch guards use it.
+    #[serde(skip)]
+    pub gpu_integrated: bool,
     pub gpu_name: Option<String>,
     pub vram_total_bytes: u64,
     /// 0 when the driver does not publish a used-bytes counter.
@@ -439,6 +443,12 @@ fn detect_hardware() -> HardwareProfile {
     } else {
         summary.cpu
     };
+    let gpu_integrated = platform
+        .gpus
+        .iter()
+        .find(|gpu| gpu.backend == platform.preferred_backend)
+        .map(|gpu| gpu.integrated)
+        .unwrap_or(false);
 
     HardwareProfile {
         os: summary.os,
@@ -448,6 +458,7 @@ fn detect_hardware() -> HardwareProfile {
         ram_total_bytes: ram_total,
         ram_available_bytes: ram_available.min(ram_total),
         gpu_backend: backend,
+        gpu_integrated,
         gpu_name: platform.gpus.first().map(|gpu| gpu.name.clone()),
         vram_total_bytes: vram_total,
         vram_free_bytes: vram_free.min(vram_total),
@@ -686,6 +697,7 @@ mod tests {
             } else {
                 GpuBackend::None
             },
+            gpu_integrated: false,
             gpu_name: (vram_gib > 0).then(|| "Test GPU".to_string()),
             vram_total_bytes: vram_gib * GIB,
             vram_free_bytes: vram_gib * GIB,

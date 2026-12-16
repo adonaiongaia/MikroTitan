@@ -678,9 +678,11 @@ impl<R: Runtime> EngineSupervisor<R> {
     ///
     /// Two protections share this path:
     ///
-    /// 1. A binary installed by an update that has never reached `Ready` is
-    ///    treated as a regression and swapped back to `.bak` once.
-    /// 2. Otherwise the launch moves one rung down the GPU ladder.
+    /// 1. The launch moves one rung down the GPU ladder first, so a build that
+    ///    only fails on one GPU path can still prove itself.
+    /// 2. Once no rung remains, a binary installed by an update that has never
+    ///    reached `Ready` is treated as a regression and swapped back to `.bak`
+    ///    once.
     ///
     /// Returns true when a replacement launch was started. Deliberately
     /// conservative: user-supplied flags and clean exits never trigger it.
@@ -704,7 +706,13 @@ impl<R: Runtime> EngineSupervisor<R> {
         let marker = binary::unverified_update(app, EngineKind::Llama);
         let backup = binary::has_rollback_backup(app, EngineKind::Llama);
 
-        if should_auto_rollback(marker.is_some(), backup, &settings.llama_extra_args) {
+        let has_fallback = !active.launch.fallbacks.is_empty();
+        if should_auto_rollback(
+            marker.is_some(),
+            backup,
+            &settings.llama_extra_args,
+            has_fallback,
+        ) {
             match binary::auto_rollback(app, EngineKind::Llama).await {
                 Ok(result) => {
                     let failed = marker.and_then(|marker| marker.version);
@@ -817,11 +825,19 @@ impl<R: Runtime> EngineSupervisor<R> {
 }
 
 /// An automatic rollback is only safe when the failing binary has never proved
-/// itself, a previous build really exists to restore, and the exit cannot be
-/// explained by flags the user typed. A crash caused by Extra llama arguments
-/// must never discard the update silently.
-fn should_auto_rollback(unverified_update: bool, has_backup: bool, extra_args: &str) -> bool {
-    unverified_update && has_backup && extra_args.trim().is_empty()
+/// itself, a previous build really exists to restore, no lower GPU fallback
+/// rung is left to try, and the exit cannot be explained by flags the user
+/// typed. A crash on a GPU build must first get the chance to run with the next
+/// fallback; discarding the whole update on its first GPU launch throws away
+/// builds that work on the CPU or host KV path. A crash caused by Extra llama
+/// arguments must never discard the update silently.
+fn should_auto_rollback(
+    unverified_update: bool,
+    has_backup: bool,
+    extra_args: &str,
+    has_fallback: bool,
+) -> bool {
+    unverified_update && has_backup && !has_fallback && extra_args.trim().is_empty()
 }
 
 fn snapshot_from_launch(
@@ -1406,14 +1422,16 @@ mod hardening_tests {
     use super::*;
 
     #[test]
-    fn auto_rollback_needs_an_unverified_update_a_backup_and_no_user_flags() {
-        assert!(should_auto_rollback(true, true, ""));
-        assert!(should_auto_rollback(true, true, "   "));
+    fn auto_rollback_needs_an_unverified_update_a_backup_no_fallback_and_no_user_flags() {
+        assert!(should_auto_rollback(true, true, "", false));
+        assert!(should_auto_rollback(true, true, "   ", false));
         // No update on probation, or nothing to restore.
-        assert!(!should_auto_rollback(false, true, ""));
-        assert!(!should_auto_rollback(true, false, ""));
+        assert!(!should_auto_rollback(false, true, "", false));
+        assert!(!should_auto_rollback(true, false, "", false));
+        // A remaining GPU fallback rung gets a chance before the update is undone.
+        assert!(!should_auto_rollback(true, true, "", true));
         // Flags the user typed could explain the crash on their own.
-        assert!(!should_auto_rollback(true, true, "-nkvo"));
+        assert!(!should_auto_rollback(true, true, "-nkvo", false));
     }
 
     #[test]

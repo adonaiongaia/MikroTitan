@@ -467,6 +467,16 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             pinned_to_cpu = pins_cpu(&args);
             build_warnings.push(warning);
         }
+        if let Some(warning) = guard_integrated_gpu_memory(
+            &mut args,
+            settings,
+            &layout,
+            &output,
+            &crate::fit::hardware_profile(),
+        ) {
+            pinned_to_cpu = true;
+            build_warnings.push(warning);
+        }
         apply_launch_step(&mut args, &effective, &layout);
         // An offloaded projector aborts the Vulkan vision warmup even when the
         // model itself fits the GPU, so keep the projector on the CPU on every
@@ -872,6 +882,83 @@ fn guard_vulkan_swa_kv_cache(
     };
     Some(format!(
         "llama.cpp's Vulkan backend aborts while reserving the KV cache of sliding-window or hybrid models when that cache is offloaded to the GPU (upstream issue #29082; b{limit} is the last known-good build). {action} Do not add `-kvo`: forcing GPU KV offload reproduces this abort for this model."
+    ))
+}
+
+/// On an integrated GPU the "VRAM" is the same system RAM the CPU uses. When
+/// Auto offload would transfer a model whose weights plus KV cache already do
+/// not fit safely in RAM, the GPU copy and the host page cache contend for the
+/// same memory and the process can OOM. Run those launches on the CPU with the
+/// model mmap'ed from disk, which keeps the memory reclaimable. Discrete GPUs
+/// have separate VRAM, and explicit layer counts, devices, fit flags or MoE
+/// placement flags always override this guard.
+fn guard_integrated_gpu_memory(
+    args: &mut Vec<String>,
+    settings: &AppSettings,
+    layout: &LlamaLayout,
+    output: &ProbeOutput,
+    hardware: &crate::fit::HardwareProfile,
+) -> Option<String> {
+    if settings.llama_gpu_layers >= 0
+        || !layout.ngl_auto
+        || layout.ngl_flag.is_none()
+        || !hardware.gpu_integrated
+        || hardware.ram_total_bytes == 0
+        || !super::reports_vulkan(&output.devices)
+        || pins_cpu(args)
+        || !advertises(&output.help_text, "--device")
+        || sets_extra_flag(
+            &settings.llama_extra_args,
+            &[
+                "-ngl",
+                "--gpu-layers",
+                "--n-gpu-layers",
+                "--device",
+                "-dev",
+                "--fit",
+                "-fit",
+                "--fit-target",
+                "-fitt",
+                "--fit-ctx",
+                "-fitc",
+                "--cpu-moe",
+                "-cmoe",
+                "--n-cpu-moe",
+                "-ncmoe",
+                "--override-tensor",
+                "-ot",
+            ],
+        )
+    {
+        return None;
+    }
+    let model = settings::expand_home(settings.llama_model_path.trim());
+    let file_size = std::fs::metadata(&model).map(|meta| meta.len()).unwrap_or(0);
+    if file_size == 0 {
+        return None;
+    }
+    let layers = crate::gguf::layer_count(&model.to_string_lossy());
+    let estimate = crate::fit::estimate_model_fit(
+        file_size,
+        layers,
+        settings.llama_ctx_size,
+        hardware,
+    );
+    let ram_budget = if hardware.ram_available_bytes > 0 {
+        hardware.ram_available_bytes.min(hardware.ram_total_bytes)
+    } else {
+        hardware.ram_total_bytes
+    };
+    let safe_limit = ram_budget.saturating_mul(9) / 10;
+    if estimate.total_needed_bytes <= safe_limit {
+        return None;
+    }
+    force_cpu_launch(args, layout);
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    Some(format!(
+        "Auto GPU offload was disabled for this model on the integrated GPU: its weights plus KV cache need about {:.1} GiB, more than the {:.1} GiB of shared system memory that is safe to use. This launch runs on the CPU with `--device none`, so the model stays mmap'ed from disk instead of competing with a GPU copy for RAM. For a Mixture-of-Experts model, turn on Direct CPU MoE Compute in Engine Settings to keep the experts in RAM while the GPU runs the rest. Add `--n-gpu-layers` or `--device` in Extra llama arguments to override.",
+        estimate.total_needed_bytes as f64 / GIB,
+        ram_budget as f64 / GIB,
     ))
 }
 
@@ -2259,6 +2346,89 @@ mod tests {
         let mut legacy_args = vec!["--model".to_string()];
         assert!(guard_cpu_only_target(&mut legacy_args, &settings, &legacy_output).is_none());
         assert_eq!(legacy_args, vec!["--model".to_string()]);
+    }
+
+    #[test]
+    fn integrated_gpu_guard_keeps_oversized_models_on_the_cpu() {
+        let path = std::env::temp_dir().join(format!(
+            "mikrotitan-igpu-guard-{}.gguf",
+            uuid::Uuid::new_v4()
+        ));
+        let file = std::fs::File::create(&path).expect("create sparse model");
+        file.set_len(64 * 1024 * 1024).expect("set sparse model size");
+        drop(file);
+
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = path.to_string_lossy().to_string();
+        settings.llama_ctx_size = 512;
+        settings.llama_gpu_layers = settings::AUTO_GPU_LAYERS;
+        let layout = test_layout(true);
+        let output = ProbeOutput {
+            version_line: Some("version: 1.2.0-dev (build 13385)".into()),
+            build: Some(13_385),
+            help_text: modern_help().into(),
+            devices: "Available devices:\n  Vulkan0: AMD Radeon 660M (RADV REMBRANDT) (16173 MiB)"
+                .into(),
+        };
+        let mib = 1024 * 1024;
+        let integrated = crate::fit::HardwareProfile {
+            ram_total_bytes: 128 * mib,
+            ram_available_bytes: 128 * mib,
+            gpu_backend: crate::fit::GpuBackend::Vulkan,
+            gpu_integrated: true,
+            ..Default::default()
+        };
+        let initial = vec![
+            "--model".to_string(),
+            path.to_string_lossy().to_string(),
+            "--n-gpu-layers".to_string(),
+            "auto".to_string(),
+        ];
+        let mut args = initial.clone();
+        let warning =
+            guard_integrated_gpu_memory(&mut args, &settings, &layout, &output, &integrated)
+                .expect("oversized model warning");
+        assert!(warning.contains("Direct CPU MoE Compute"));
+        let ngl = args
+            .iter()
+            .position(|argument| argument == "--n-gpu-layers")
+            .expect("ngl flag");
+        assert_eq!(args[ngl + 1], "0");
+        assert_eq!(
+            args[args.len() - 2..].to_vec(),
+            vec!["--device".to_string(), "none".to_string()]
+        );
+
+        // A discrete GPU, an explicit device or a model that fits are left alone.
+        let mut discrete = integrated.clone();
+        discrete.gpu_integrated = false;
+        let mut discrete_args = initial.clone();
+        assert!(
+            guard_integrated_gpu_memory(&mut discrete_args, &settings, &layout, &output, &discrete)
+                .is_none()
+        );
+        let mut override_args = initial.clone();
+        settings.llama_extra_args = "--device Vulkan0".into();
+        assert!(
+            guard_integrated_gpu_memory(
+                &mut override_args,
+                &settings,
+                &layout,
+                &output,
+                &integrated
+            )
+            .is_none()
+        );
+        settings.llama_extra_args.clear();
+        let mut roomy = integrated.clone();
+        roomy.ram_total_bytes = 64 * 1024 * mib;
+        roomy.ram_available_bytes = 64 * 1024 * mib;
+        let mut roomy_args = initial;
+        assert!(
+            guard_integrated_gpu_memory(&mut roomy_args, &settings, &layout, &output, &roomy)
+                .is_none()
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

@@ -117,6 +117,9 @@ pub struct GpuInfo {
     pub backend: String,
     pub name: String,
     pub cuda_version: Option<String>,
+    /// True for an integrated GPU that shares system RAM with the CPU.
+    #[serde(default)]
+    pub integrated: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -423,6 +426,32 @@ async fn provision_llama(
         Err(err) => return (failed_llama(err.to_string()), None),
     };
     let existing = path.is_file();
+    let library_cleanup = if existing {
+        let bin_for_cleanup = bin.clone();
+        match tokio::task::spawn_blocking(move || {
+            binary::reconcile_runtime_libraries(&bin_for_cleanup, EngineKind::Llama)
+        })
+        .await
+        {
+            Ok(Ok(cleanup)) => cleanup,
+            Ok(Err(err)) => {
+                warnings.push(format!("Could not clean stale llama.cpp libraries: {err}"));
+                binary::LibraryCleanup::default()
+            }
+            Err(err) => {
+                warnings.push(format!("The llama.cpp library cleanup task failed: {err}"));
+                binary::LibraryCleanup::default()
+            }
+        }
+    } else {
+        binary::LibraryCleanup::default()
+    };
+    if library_cleanup.removed > 0 {
+        warnings.push(format!(
+            "Removed {} stale llama.cpp libraries from the managed bin folder.",
+            library_cleanup.removed
+        ));
+    }
     let existing_probe = if existing {
         run_cli_probe(&path, Some(&bin))
             .await
@@ -468,6 +497,7 @@ async fn provision_llama(
         && !installed_has_gpu
         && gpu_candidate.is_some()
         && !suppressed;
+    let mixed_repair = library_cleanup.legacy_mixed;
     if gpu_reinstall {
         if let Some(candidate) = gpu_candidate {
             warnings.push(format!(
@@ -475,9 +505,16 @@ async fn provision_llama(
                 profile.preferred_backend, candidate.backend, candidate.asset.name
             ));
         }
+    } else if mixed_repair {
+        if let Some(candidate) = gpu_candidate {
+            warnings.push(format!(
+                "The managed llama.cpp libraries were mixed from different releases. Reinstalling the {} build from {}.",
+                candidate.backend, candidate.asset.name
+            ));
+        }
     }
 
-    if existing && !force && !gpu_reinstall {
+    if existing && !force && !gpu_reinstall && !mixed_repair {
         if let Some(probe) = existing_probe {
             if suppressed {
                 if let Some(candidate) = gpu_candidate {
@@ -1281,6 +1318,7 @@ pub fn detect_platform() -> PlatformProfile {
             backend: "metal".into(),
             name: "Apple Silicon (Metal)".into(),
             cuda_version: None,
+            integrated: true,
         });
     } else if os != "macos" {
         if let Some(gpu) = detect_nvidia() {
@@ -1389,6 +1427,7 @@ fn detect_nvidia() -> Option<GpuInfo> {
         backend: "cuda".into(),
         name: name.unwrap_or_else(|| "NVIDIA CUDA GPU".into()),
         cuda_version,
+        integrated: false,
     })
 }
 
@@ -1407,56 +1446,138 @@ fn parse_cuda_version(text: &str) -> Option<String> {
     })
 }
 
-fn detect_rocm() -> Option<GpuInfo> {
-    #[cfg(target_os = "linux")]
-    let installed = Path::new("/opt/rocm").exists() || Path::new("/dev/kfd").exists();
-    #[cfg(target_os = "windows")]
-    let installed =
-        env::var_os("ROCM_PATH").is_some() || Path::new("C:\\Program Files\\AMD\\ROCm").exists();
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    let installed = false;
-
-    if !installed {
-        return None;
-    }
-    let name = run_short("rocminfo", &[], Duration::from_secs(3))
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                let trimmed = line.trim();
-                let value = trimmed.strip_prefix("Name:")?.trim();
-                if value.is_empty() || value.to_ascii_lowercase().contains("cpu") {
-                    None
-                } else {
-                    Some(value.to_string())
+/// Pick the first real GPU agent from `rocminfo`. `rocminfo` lists the CPU
+/// agent first on every host and its `Name:` is often just the Ryzen model, so
+/// look at `Device Type`/`Vendor Name`/`Uuid` instead of guessing from the
+/// name. Missing output or a CPU-only host must not look like a ROCm GPU.
+fn parse_rocm_gpu_name(text: &str) -> Option<String> {
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Agent ") {
+            if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
+                if !current.is_empty() {
+                    blocks.push(std::mem::take(&mut current));
                 }
-            })
-        })
-        .unwrap_or_else(|| "AMD ROCm GPU".into());
+                continue;
+            }
+        }
+        current.push(trimmed);
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    blocks.into_iter().find_map(|block| {
+        let mut name = None;
+        let mut marketing = None;
+        let mut device_type = None;
+        let mut vendor = None;
+        let mut uuid = None;
+        for line in block {
+            if let Some(value) = line.strip_prefix("Name:") {
+                name = Some(value.trim());
+            } else if let Some(value) = line.strip_prefix("Marketing Name:") {
+                marketing = Some(value.trim());
+            } else if let Some(value) = line.strip_prefix("Device Type:") {
+                device_type = Some(value.trim());
+            } else if let Some(value) = line.strip_prefix("Vendor Name:") {
+                vendor = Some(value.trim());
+            } else if let Some(value) = line.strip_prefix("Uuid:") {
+                uuid = Some(value.trim());
+            }
+        }
+        let is_gpu = device_type
+            .is_some_and(|value| value.eq_ignore_ascii_case("GPU"))
+            || (vendor.is_some_and(|value| value.eq_ignore_ascii_case("AMD"))
+                && uuid.is_some_and(|value| value.to_ascii_uppercase().starts_with("GPU-")));
+        if !is_gpu {
+            return None;
+        }
+        marketing
+            .filter(|value| !value.is_empty())
+            .or(name.filter(|value| !value.is_empty()))
+            .map(str::to_string)
+    })
+}
+
+fn detect_rocm() -> Option<GpuInfo> {
+    let output = run_short("rocminfo", &[], Duration::from_secs(3)).or_else(|| {
+        let tool = Path::new("/opt/rocm/bin/rocminfo");
+        if tool.is_file() {
+            run_short(tool.to_string_lossy().as_ref(), &[], Duration::from_secs(3))
+        } else {
+            None
+        }
+    })?;
+    let name = parse_rocm_gpu_name(&output)?;
     Some(GpuInfo {
         vendor: "amd".into(),
         backend: "rocm".into(),
         name,
         cuda_version: None,
+        integrated: false,
     })
+}
+
+/// Parse the first GPU block from `vulkaninfo --summary`. The device type is
+/// what distinguishes an integrated GPU, whose "VRAM" is shared system RAM,
+/// from a discrete card with its own memory.
+fn parse_vulkan_summary(text: &str) -> Option<(String, bool)> {
+    let mut name: Option<String> = None;
+    let mut integrated = false;
+    let mut inline_fallback: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("GPU")
+            .and_then(|rest| rest.strip_suffix(':'))
+        {
+            if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
+                if name.is_some() {
+                    break;
+                }
+                integrated = false;
+                continue;
+            }
+        }
+        if let Some(value) = trimmed.strip_prefix("deviceType") {
+            let value = value
+                .trim_start_matches([' ', '=', '\t'])
+                .trim();
+            integrated = value.contains("INTEGRATED_GPU");
+            continue;
+        }
+        if let Some(value) = trimmed.strip_prefix("deviceName") {
+            let value = value
+                .trim_start_matches([' ', '=', '\t'])
+                .trim();
+            if name.is_none() && !value.is_empty() {
+                name = Some(value.to_string());
+            }
+            continue;
+        }
+        if inline_fallback.is_none() {
+            if let Some(rest) = trimmed.strip_prefix("GPU0:") {
+                let value = rest.trim();
+                if !value.is_empty() {
+                    inline_fallback = Some(value.to_string());
+                }
+            }
+        }
+    }
+    name.map(|found| (found, integrated))
+        .or_else(|| inline_fallback.map(|found| (found, false)))
 }
 
 fn detect_vulkan() -> Option<GpuInfo> {
     let output = run_short("vulkaninfo", &["--summary"], Duration::from_secs(4));
-    let name = output.as_deref().and_then(|text| {
-        text.lines().find_map(|line| {
-            let trimmed = line.trim();
-            let value = trimmed
-                .strip_prefix("deviceName")
-                .or_else(|| trimmed.strip_prefix("GPU0:"))
-                .map(str::trim)
-                .unwrap_or("");
-            if value.is_empty() {
-                None
-            } else {
-                Some(value.trim_start_matches('=').trim().to_string())
-            }
-        })
-    });
+    let parsed = output.as_deref().and_then(parse_vulkan_summary);
+    let name = parsed.as_ref().map(|(name, _)| name.clone());
+    let integrated = parsed
+        .as_ref()
+        .is_some_and(|(_, integrated)| *integrated);
 
     let has_loader = {
         #[cfg(target_os = "linux")]
@@ -1488,6 +1609,7 @@ fn detect_vulkan() -> Option<GpuInfo> {
         backend: "vulkan".into(),
         name: name.unwrap_or_else(|| "Vulkan-compatible GPU".into()),
         cuda_version: None,
+        integrated,
     })
 }
 
@@ -2244,6 +2366,7 @@ mod tests {
                         backend: backend.into(),
                         name: "test GPU".into(),
                         cuda_version: (backend == "cuda").then(|| "12.8".into()),
+                        integrated: false,
                     }]
                 })
                 .unwrap_or_default(),
@@ -2561,6 +2684,73 @@ mod tests {
             Some("12.4".into())
         );
         assert_eq!(parse_cuda_version("no gpu here"), None);
+    }
+
+    #[test]
+    fn parses_vulkan_integrated_and_discrete_devices() {
+        let integrated = r#"
+Devices:
+========
+GPU0:
+	apiVersion         = 1.4.318
+	vendorID           = 0x1002
+	deviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+	deviceName         = AMD Radeon 660M (RADV REMBRANDT)
+	deviceUUID         = 00000000-0300-0000-0000-000000000000
+GPU1:
+	deviceType         = PHYSICAL_DEVICE_TYPE_CPU
+	deviceName         = llvmpipe (LLVM 20.1.2, 256 bits)
+"#;
+        assert_eq!(
+            parse_vulkan_summary(integrated),
+            Some(("AMD Radeon 660M (RADV REMBRANDT)".into(), true))
+        );
+        let discrete = r#"
+Devices:
+========
+GPU0:
+	deviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+	deviceName         = NVIDIA GeForce RTX 4070
+"#;
+        assert_eq!(
+            parse_vulkan_summary(discrete),
+            Some(("NVIDIA GeForce RTX 4070".into(), false))
+        );
+        assert_eq!(parse_vulkan_summary("no devices"), None);
+    }
+
+    #[test]
+    fn parses_rocm_gpu_agent_and_rejects_cpu_only_output() {
+        let output = r#"
+*******
+Agent 1
+*******
+  Name:                    AMD Ryzen 7 7840HS w/ Radeon 780M Graphics
+  Uuid:                    CPU-XX
+  Marketing Name:          AMD Ryzen 7 7840HS w/ Radeon 780M Graphics
+  Vendor Name:             CPU
+  Device Type:             CPU
+
+*******
+Agent 2
+*******
+  Name:                    gfx1103
+  Uuid:                    GPU-XX
+  Marketing Name:          AMD Radeon 780M Graphics
+  Vendor Name:             AMD
+  Device Type:             GPU
+"#;
+        assert_eq!(
+            parse_rocm_gpu_name(output),
+            Some("AMD Radeon 780M Graphics".into())
+        );
+        let cpu_only = output.split("Agent 2").next().unwrap_or(output);
+        assert_eq!(parse_rocm_gpu_name(cpu_only), None);
+        assert_eq!(parse_rocm_gpu_name("rocminfo: command not found"), None);
+        assert_eq!(
+            parse_rocm_gpu_name("Agent 1\nName: gfx1037\nDevice Type: GPU\n"),
+            Some("gfx1037".into())
+        );
     }
 
     #[test]

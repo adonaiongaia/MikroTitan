@@ -15,6 +15,7 @@
 //! to the executable or into the resource directory.
 
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -1198,6 +1199,7 @@ pub(crate) fn set_executable(path: &Path) -> AppResult<()> {
 
 #[derive(Debug, Clone)]
 struct PreparedInstall {
+    kind: EngineKind,
     target: PathBuf,
     backup: Option<PathBuf>,
     lib_backup: PathBuf,
@@ -1214,6 +1216,56 @@ fn prepare_install(
     let lib_backup = bin.join(".rollback").join(kind.storage_name());
     let existing = target.is_file();
     let temp = bin.join(format!(".{}.{}.new", kind.binary_stem(), Uuid::new_v4()));
+    let rollback_root = bin.join(".rollback");
+    let lib_stage = rollback_root.join(format!(
+        ".{}-{}.new",
+        kind.storage_name(),
+        Uuid::new_v4()
+    ));
+    let lib_displaced = rollback_root.join(format!(
+        ".{}-{}.old",
+        kind.storage_name(),
+        Uuid::new_v4()
+    ));
+
+    // Snapshot the current libraries into a staging folder before moving the
+    // binary or touching the live libraries. A failed copy (for example a full
+    // disk) must leave the working install and its rollback snapshot intact.
+    let snapshot = fs::create_dir_all(&lib_stage)
+        .map_err(|err| {
+            super::io_error(
+                "Could not create the rollback library folder",
+                &lib_stage,
+                err,
+            )
+        })
+        .and_then(|_| copy_runtime_libraries(bin, &lib_stage, kind));
+    if let Err(err) = snapshot {
+        let _ = fs::remove_dir_all(&lib_stage);
+        return Err(err);
+    }
+    if lib_backup.exists() {
+        if let Err(err) = fs::rename(&lib_backup, &lib_displaced) {
+            let _ = fs::remove_dir_all(&lib_stage);
+            return Err(super::io_error(
+                "Could not replace the old rollback libraries",
+                &lib_backup,
+                err,
+            ));
+        }
+    }
+    if let Err(err) = fs::rename(&lib_stage, &lib_backup) {
+        if lib_displaced.exists() {
+            let _ = fs::rename(&lib_displaced, &lib_backup);
+        }
+        let _ = fs::remove_dir_all(&lib_stage);
+        return Err(super::io_error(
+            "Could not save the rollback libraries",
+            &lib_backup,
+            err,
+        ));
+    }
+    let _ = fs::remove_dir_all(&lib_displaced);
 
     let outcome = (|| -> AppResult<()> {
         if existing {
@@ -1230,16 +1282,6 @@ fn prepare_install(
             })?;
         }
 
-        if lib_backup.exists() {
-            fs::remove_dir_all(&lib_backup).map_err(|err| {
-                super::io_error("Could not clear the old rollback libraries", &lib_backup, err)
-            })?;
-        }
-        fs::create_dir_all(&lib_backup).map_err(|err| {
-            super::io_error("Could not create the rollback library folder", &lib_backup, err)
-        })?;
-        copy_runtime_libraries(bin, &lib_backup)?;
-
         for source in companions {
             let Some(name) = source.file_name() else {
                 continue;
@@ -1251,6 +1293,20 @@ fn prepare_install(
             set_executable(&destination)?;
         }
 
+        // A release archive owns a fixed set of backend libraries. Files from
+        // older release archives must not stay beside the new binary: an old
+        // libggml-base/libggml-vulkan pair can otherwise load next to the new
+        // libggml and abort at the first model load. The previous set is safe
+        // in `.rollback/<engine>` already.
+        if kind == EngineKind::Llama {
+            let keep: HashSet<String> = companions
+                .iter()
+                .filter_map(|source| source.file_name())
+                .map(|name| name.to_string_lossy().to_string())
+                .collect();
+            prune_stale_backend_libraries(bin, &keep)?;
+        }
+
         fs::copy(staged_binary, &temp).map_err(|err| {
             super::io_error("Could not copy the new binary into place", &temp, err)
         })?;
@@ -1258,24 +1314,324 @@ fn prepare_install(
         fs::rename(&temp, &target).map_err(|err| {
             super::io_error("Could not atomically replace the engine binary", &target, err)
         })?;
+        if kind == EngineKind::Llama {
+            let _ = write_library_manifest(bin, kind);
+        }
         Ok(())
     })();
 
     match outcome {
         Ok(()) => Ok(PreparedInstall {
+            kind,
             target,
             backup: existing.then_some(backup),
             lib_backup,
         }),
         Err(err) => {
             let _ = fs::remove_file(&temp);
-            let _ = restore_previous(&target, &backup, &lib_backup, existing);
+            let _ = restore_previous(&target, &backup, &lib_backup, existing, kind);
             Err(err)
         }
     }
 }
 
-fn copy_runtime_libraries(bin: &Path, destination: &Path) -> AppResult<()> {
+fn is_llama_backend_library(name: &str) -> bool {
+    if !is_runtime_library(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    ["libggml", "ggml", "libllama", "llama", "libmtmd", "mtmd"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn is_llama_runtime_library(name: &str) -> bool {
+    if is_llama_backend_library(name) {
+        return true;
+    }
+    if !is_runtime_library(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    ["libcudart", "cudart", "libcublas", "cublas"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Shared libraries that belong to the given engine. Janas libraries stay
+/// untouched by a llama.cpp install and the reverse.
+fn library_belongs_to(kind: EngineKind, name: &str) -> bool {
+    match kind {
+        EngineKind::Llama => is_llama_runtime_library(name),
+        EngineKind::Janas => is_runtime_library(name),
+    }
+}
+
+/// Remove llama.cpp backend/API libraries that are absent from the release
+/// being installed or restored. CUDA runtime files, Janas libraries and
+/// unrelated files are kept: the runtime installer manages them separately.
+fn prune_stale_backend_libraries(bin: &Path, keep: &HashSet<String>) -> AppResult<usize> {
+    let entries = fs::read_dir(bin)
+        .map_err(|err| super::io_error("Could not read the managed bin folder", bin, err))?;
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|value| value.to_string_lossy().to_string()) else {
+            continue;
+        };
+        if !is_llama_backend_library(&name) || keep.contains(&name) {
+            continue;
+        }
+        fs::remove_file(&path).map_err(|err| {
+            super::io_error("Could not remove a stale llama.cpp library", &path, err)
+        })?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LibraryCleanup {
+    pub removed: usize,
+    /// Older installs without a manifest had stale library generations beside
+    /// the current ones. Removing them repairs the immediate crash, then a
+    /// clean reinstall gives the engine a consistent release set.
+    pub legacy_mixed: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LibraryManifest {
+    files: Vec<String>,
+}
+
+fn library_manifest_path(bin: &Path, kind: EngineKind) -> PathBuf {
+    bin.join(".runtime")
+        .join(format!("{}-libraries.json", kind.storage_name()))
+}
+
+fn read_library_manifest(bin: &Path, kind: EngineKind) -> Option<LibraryManifest> {
+    let raw = fs::read_to_string(library_manifest_path(bin, kind)).ok()?;
+    let manifest: LibraryManifest = serde_json::from_str(&raw).ok()?;
+    (!manifest.files.is_empty()).then_some(manifest)
+}
+
+/// Snapshot the llama.cpp backend/API libraries owned by the release beside the
+/// current binary. CUDA runtime libraries have their own downloader and stay
+/// out of this manifest. Best-effort metadata: a verified install must not
+/// fail because the small manifest could not be written.
+fn write_library_manifest(bin: &Path, kind: EngineKind) -> AppResult<()> {
+    if kind != EngineKind::Llama {
+        return Ok(());
+    }
+    let path = library_manifest_path(bin, kind);
+    let mut files = Vec::new();
+    if bin.is_dir() {
+        let entries = fs::read_dir(bin)
+            .map_err(|err| super::io_error("Could not read the managed bin folder", bin, err))?;
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if !entry_path.is_file() {
+                continue;
+            }
+            let Some(name) = entry_path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+            else {
+                continue;
+            };
+            if is_llama_backend_library(&name) {
+                files.push(name);
+            }
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        let _ = fs::remove_file(&path);
+        return Ok(());
+    }
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    fs::create_dir_all(dir)
+        .map_err(|err| super::io_error("Could not create the runtime metadata folder", dir, err))?;
+    let temp = dir.join(format!(
+        ".{}-libraries.{}.tmp",
+        kind.storage_name(),
+        Uuid::new_v4()
+    ));
+    let payload = serde_json::to_vec_pretty(&LibraryManifest { files }).map_err(|err| {
+        AppError::message(format!(
+            "Could not encode the llama.cpp library manifest: {err}"
+        ))
+    })?;
+    fs::write(&temp, payload)
+        .map_err(|err| super::io_error("Could not write the llama.cpp library manifest", &temp, err))?;
+    if fs::rename(&temp, &path).is_err() {
+        // Windows cannot replace an existing file with rename.
+        let _ = fs::remove_file(&path);
+        if let Err(err) = fs::rename(&temp, &path) {
+            let _ = fs::remove_file(&temp);
+            return Err(super::io_error(
+                "Could not save the llama.cpp library manifest",
+                &path,
+                err,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn files_have_same_content(left: &Path, right: &Path) -> bool {
+    let (Ok(left_meta), Ok(right_meta)) = (fs::metadata(left), fs::metadata(right)) else {
+        return false;
+    };
+    if !left_meta.is_file() || !right_meta.is_file() || left_meta.len() != right_meta.len() {
+        return false;
+    }
+    let (Ok(mut left_file), Ok(mut right_file)) = (File::open(left), File::open(right)) else {
+        return false;
+    };
+    let mut left_buf = [0u8; 64 * 1024];
+    let mut right_buf = [0u8; 64 * 1024];
+    loop {
+        let read = match left_file.read(&mut left_buf) {
+            Ok(0) => return true,
+            Ok(read) => read,
+            Err(_) => return false,
+        };
+        if right_file.read_exact(&mut right_buf[..read]).is_err() {
+            return false;
+        }
+        if left_buf[..read] != right_buf[..read] {
+            return false;
+        }
+    }
+}
+
+/// Split a versioned Unix shared library name into its unversioned base and
+/// numeric version. Returns None for unversioned names and non-`.so.` names.
+fn versioned_so_parts(name: &str) -> Option<(&str, Vec<u64>)> {
+    let marker = ".so.";
+    let index = name.find(marker)?;
+    let base = &name[..index + 3];
+    let rest = &name[index + marker.len()..];
+    if rest.is_empty() {
+        return None;
+    }
+    let parts = rest
+        .split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    if parts.is_empty() {
+        return None;
+    }
+    Some((base, parts))
+}
+
+/// Clean libraries left by older installs that had no manifest. A release
+/// alias such as `libllama.so` is the source of truth for the current release:
+/// keep that release's full versioned file and its SONAME alias, and remove the
+/// other generations (`libggml-base.so.0`, old minor versions, and leftovers
+/// from an aborted update). Unversioned backend plugins are handled by the
+/// normal install prune, and become unloadable once their old base is gone.
+fn prune_mixed_soname_generations(bin: &Path) -> AppResult<usize> {
+    let entries = fs::read_dir(bin)
+        .map_err(|err| super::io_error("Could not read the managed bin folder", bin, err))?;
+    let mut groups: HashMap<String, Vec<(String, Vec<u64>)>> = HashMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+        else {
+            continue;
+        };
+        if !is_llama_backend_library(&name) {
+            continue;
+        }
+        let Some((base, parts)) = versioned_so_parts(&name) else {
+            continue;
+        };
+        groups
+            .entry(base.to_string())
+            .or_default()
+            .push((name, parts));
+    }
+
+    let mut removed = 0usize;
+    for (base, files) in groups {
+        let unversioned = bin.join(&base);
+        if !unversioned.is_file() {
+            continue;
+        }
+        let matching: Vec<(String, Vec<u64>)> = files
+            .iter()
+            .filter(|(name, _)| files_have_same_content(&bin.join(name), &unversioned))
+            .cloned()
+            .collect();
+        let current_major = matching
+            .iter()
+            .filter(|(_, parts)| parts.len() >= 2)
+            .max_by(|(_, left), (_, right)| left.cmp(right))
+            .or_else(|| matching.iter().max_by(|(_, left), (_, right)| left.cmp(right)))
+            .and_then(|(_, parts)| parts.first().copied());
+        let Some(major) = current_major else {
+            continue;
+        };
+        let keep_full = matching
+            .iter()
+            .filter(|(_, parts)| parts.len() >= 2 && parts.first() == Some(&major))
+            .max_by(|(_, left), (_, right)| left.cmp(right))
+            .map(|(name, _)| name.clone());
+        let soname_alias = format!("{base}.{major}");
+        for (name, _) in files {
+            if name == soname_alias || keep_full.as_deref() == Some(name.as_str()) {
+                continue;
+            }
+            let path = bin.join(&name);
+            fs::remove_file(&path).map_err(|err| {
+                super::io_error("Could not remove a stale llama.cpp library", &path, err)
+            })?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Run on normal startup before probing the installed llama.cpp binary. A
+/// manifest from a current install removes leftovers from an interrupted
+/// update. Older installs have no manifest, so their mixed SONAME generations
+/// are cleaned conservatively and reported as `legacy_mixed` so the caller can
+/// refresh the install with a consistent release.
+pub(crate) fn reconcile_runtime_libraries(
+    bin: &Path,
+    kind: EngineKind,
+) -> AppResult<LibraryCleanup> {
+    if kind != EngineKind::Llama || !bin.is_dir() {
+        return Ok(LibraryCleanup::default());
+    }
+    if let Some(manifest) = read_library_manifest(bin, kind) {
+        let keep: HashSet<String> = manifest.files.into_iter().collect();
+        let removed = prune_stale_backend_libraries(bin, &keep)?;
+        return Ok(LibraryCleanup {
+            removed,
+            legacy_mixed: false,
+        });
+    }
+    let removed = prune_mixed_soname_generations(bin)?;
+    Ok(LibraryCleanup {
+        removed,
+        legacy_mixed: removed > 0,
+    })
+}
+
+fn copy_runtime_libraries(bin: &Path, destination: &Path, kind: EngineKind) -> AppResult<()> {
     let entries = fs::read_dir(bin)
         .map_err(|err| super::io_error("Could not read the managed bin folder", bin, err))?;
     for entry in entries.flatten() {
@@ -1286,7 +1642,7 @@ fn copy_runtime_libraries(bin: &Path, destination: &Path) -> AppResult<()> {
         let Some(name) = path.file_name().map(|value| value.to_string_lossy().to_string()) else {
             continue;
         };
-        if !is_runtime_library(&name) {
+        if !library_belongs_to(kind, &name) {
             continue;
         }
         let target = destination.join(&name);
@@ -1296,10 +1652,11 @@ fn copy_runtime_libraries(bin: &Path, destination: &Path) -> AppResult<()> {
     Ok(())
 }
 
-fn restore_runtime_libraries(bin: &Path, backup: &Path) -> AppResult<()> {
+fn restore_runtime_libraries(bin: &Path, backup: &Path, kind: EngineKind) -> AppResult<()> {
     if !backup.is_dir() {
         return Ok(());
     }
+    let mut keep = HashSet::new();
     let entries = fs::read_dir(backup)
         .map_err(|err| super::io_error("Could not read the rollback libraries", backup, err))?;
     for entry in entries.flatten() {
@@ -1307,14 +1664,21 @@ fn restore_runtime_libraries(bin: &Path, backup: &Path) -> AppResult<()> {
         if !path.is_file() {
             continue;
         }
-        let Some(name) = path.file_name() else {
+        let Some(name) = path.file_name().map(|value| value.to_string_lossy().to_string()) else {
             continue;
         };
-        let destination = bin.join(name);
+        if !library_belongs_to(kind, &name) {
+            continue;
+        }
+        let destination = bin.join(&name);
         fs::copy(&path, &destination).map_err(|err| {
             super::io_error("Could not restore a shared library", &destination, err)
         })?;
         set_executable(&destination)?;
+        keep.insert(name);
+    }
+    if kind == EngineKind::Llama {
+        prune_stale_backend_libraries(bin, &keep)?;
     }
     Ok(())
 }
@@ -1324,11 +1688,12 @@ fn restore_previous(
     backup: &Path,
     lib_backup: &Path,
     existing: bool,
+    kind: EngineKind,
 ) -> AppResult<()> {
     let bin = target.parent().ok_or_else(|| {
         AppError::message("The managed binary path has no parent directory.")
     })?;
-    restore_runtime_libraries(bin, lib_backup)?;
+    restore_runtime_libraries(bin, lib_backup, kind)?;
 
     if backup.is_file() {
         if target.exists() {
@@ -1344,6 +1709,9 @@ fn restore_previous(
         fs::remove_file(target).map_err(|err| {
             super::io_error("Could not remove the failed first install", target, err)
         })?;
+    }
+    if kind == EngineKind::Llama {
+        let _ = write_library_manifest(bin, kind);
     }
     Ok(())
 }
@@ -1382,15 +1750,20 @@ fn restore_after_failed_verify(bin: &Path, prepared: &PreparedInstall) -> AppRes
         })?;
         set_executable(&prepared.target)?;
     }
-    restore_runtime_libraries(bin, &prepared.lib_backup)?;
+    restore_runtime_libraries(bin, &prepared.lib_backup, prepared.kind)?;
+    if prepared.kind == EngineKind::Llama {
+        let _ = write_library_manifest(bin, prepared.kind);
+    }
     Ok(())
 }
 
 #[derive(Debug, Clone)]
 struct PreparedRollback {
+    kind: EngineKind,
     target: PathBuf,
     failed: Option<PathBuf>,
     current_libs: PathBuf,
+    previous_libs: PathBuf,
 }
 
 fn prepare_rollback(bin: &Path, kind: EngineKind) -> AppResult<PreparedRollback> {
@@ -1425,7 +1798,7 @@ fn prepare_rollback(bin: &Path, kind: EngineKind) -> AppResult<PreparedRollback>
     fs::create_dir_all(&current_libs).map_err(|err| {
         super::io_error("Could not save the current libraries before rollback", &current_libs, err)
     })?;
-    copy_runtime_libraries(bin, &current_libs)?;
+    copy_runtime_libraries(bin, &current_libs, kind)?;
 
     let had_target = target.is_file();
     if had_target {
@@ -1439,25 +1812,78 @@ fn prepare_rollback(bin: &Path, kind: EngineKind) -> AppResult<PreparedRollback>
         }
         return Err(super::io_error("Could not restore the .bak binary", &target, err));
     }
-    if let Err(err) = restore_runtime_libraries(bin, &previous_libs) {
-        // Put the newer binary and its libraries back before reporting failure.
-        let _ = fs::copy(&target, &backup);
-        let _ = fs::remove_file(&target);
-        if had_target {
-            let _ = fs::rename(&failed, &target);
-        }
-        let _ = restore_runtime_libraries(bin, &current_libs);
+    if let Err(err) = restore_runtime_libraries(bin, &previous_libs, kind)
+        .and_then(|_| set_executable(&target))
+    {
+        let _ = undo_prepared_rollback(
+            bin,
+            kind,
+            &target,
+            &backup,
+            &failed,
+            had_target,
+            &current_libs,
+        );
         return Err(err);
     }
-    if let Err(err) = set_executable(&target) {
-        return Err(err);
+    if kind == EngineKind::Llama {
+        let _ = write_library_manifest(bin, kind);
     }
 
     Ok(PreparedRollback {
+        kind,
         target,
         failed: had_target.then_some(failed),
         current_libs,
+        previous_libs,
     })
+}
+
+/// Put the newer binary and its libraries back after a failed rollback swap.
+fn undo_prepared_rollback(
+    bin: &Path,
+    kind: EngineKind,
+    target: &Path,
+    backup: &Path,
+    failed: &Path,
+    had_target: bool,
+    current_libs: &Path,
+) -> AppResult<()> {
+    if had_target {
+        if !failed.is_file() {
+            return Err(AppError::message(format!(
+                "The newer binary {} is missing, so the rollback cannot be undone.",
+                failed.display()
+            )));
+        }
+        if backup.exists() {
+            fs::remove_file(backup).map_err(|err| {
+                super::io_error("Could not replace the old .bak file", backup, err)
+            })?;
+        }
+        if target.is_file() {
+            fs::rename(target, backup).map_err(|err| {
+                super::io_error("Could not preserve the previous binary as .bak", backup, err)
+            })?;
+        }
+        fs::rename(failed, target).map_err(|err| {
+            super::io_error("Could not restore the newer binary", target, err)
+        })?;
+    } else if target.is_file() {
+        if backup.exists() {
+            fs::remove_file(backup).map_err(|err| {
+                super::io_error("Could not replace the old .bak file", backup, err)
+            })?;
+        }
+        fs::rename(target, backup).map_err(|err| {
+            super::io_error("Could not restore the .bak binary", backup, err)
+        })?;
+    }
+    restore_runtime_libraries(bin, current_libs, kind)?;
+    if kind == EngineKind::Llama {
+        let _ = write_library_manifest(bin, kind);
+    }
+    Ok(())
 }
 
 fn finish_rollback(bin: &Path, prepared: &PreparedRollback) -> AppResult<()> {
@@ -1469,27 +1895,52 @@ fn finish_rollback(bin: &Path, prepared: &PreparedRollback) -> AppResult<()> {
         }
     }
     let rollback_root = bin.join(".rollback");
-    if prepared.current_libs.starts_with(&rollback_root) && prepared.current_libs.exists() {
-        let _ = fs::remove_dir_all(&prepared.current_libs);
+    for dir in [&prepared.current_libs, &prepared.previous_libs] {
+        if dir.starts_with(&rollback_root) && dir.exists() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
     Ok(())
 }
 
 fn undo_rollback(bin: &Path, prepared: &PreparedRollback) -> AppResult<()> {
-    if prepared.target.exists() {
+    if let Some(failed) = &prepared.failed {
+        if !failed.is_file() {
+            return Err(AppError::message(format!(
+                "The newer binary {} is missing, so the rollback cannot be undone.",
+                failed.display()
+            )));
+        }
+        let backup = super::backup_path(&prepared.target);
+        if prepared.target.is_file() {
+            if backup.exists() {
+                fs::remove_file(&backup).map_err(|err| {
+                    super::io_error("Could not replace the old .bak file", &backup, err)
+                })?;
+            }
+            // Keep the restored .bak binary available so a later manual
+            // rollback still has a previous build to return to.
+            fs::rename(&prepared.target, &backup).map_err(|err| {
+                super::io_error("Could not preserve the previous binary as .bak", &backup, err)
+            })?;
+        }
+        fs::rename(failed, &prepared.target).map_err(|err| {
+            super::io_error("Could not restore the newer binary", &prepared.target, err)
+        })?;
+        set_executable(&prepared.target)?;
+    } else if prepared.target.exists() {
         fs::remove_file(&prepared.target).map_err(|err| {
             super::io_error("Could not remove the failed rollback binary", &prepared.target, err)
         })?;
     }
-    if let Some(failed) = &prepared.failed {
-        if failed.is_file() {
-            fs::rename(failed, &prepared.target).map_err(|err| {
-                super::io_error("Could not restore the newer binary", &prepared.target, err)
-            })?;
-            set_executable(&prepared.target)?;
-        }
+    restore_runtime_libraries(bin, &prepared.current_libs, prepared.kind)?;
+    if prepared.kind == EngineKind::Llama {
+        let _ = write_library_manifest(bin, prepared.kind);
     }
-    restore_runtime_libraries(bin, &prepared.current_libs)?;
+    let rollback_root = bin.join(".rollback");
+    if prepared.current_libs.starts_with(&rollback_root) && prepared.current_libs.exists() {
+        let _ = fs::remove_dir_all(&prepared.current_libs);
+    }
     Ok(())
 }
 
@@ -1620,6 +2071,270 @@ mod tests {
         assert!(safe_relative(Path::new("lib/libllama.so")));
         assert!(!safe_relative(Path::new("../libllama.so")));
         assert!(!safe_relative(Path::new("/tmp/libllama.so")));
+    }
+
+    #[test]
+    fn library_ownership_keeps_llama_pruning_away_from_janas() {
+        assert!(is_llama_backend_library("libggml-base.so.0.29.0"));
+        assert!(is_llama_backend_library("libggml-vulkan.so"));
+        assert!(is_llama_backend_library("libllama.so.1.2.0"));
+        assert!(is_llama_runtime_library("libcudart.so.12"));
+        assert!(!is_llama_backend_library("libcudart.so.12"));
+        assert!(!is_llama_runtime_library("libjanas_llm.so"));
+        assert!(!library_belongs_to(EngineKind::Llama, "libjanas_llm.so"));
+        assert!(library_belongs_to(EngineKind::Llama, "libggml-vulkan.so"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_prunes_stale_llama_libraries_and_rollback_restores_them() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("llama-lib-prune-{}", uuid::Uuid::new_v4()));
+        let bin = root.join("bin");
+        let payload = root.join("payload");
+        fs::create_dir_all(&bin).expect("create managed bin");
+        fs::create_dir_all(&payload).expect("create payload directory");
+
+        let target = bin.join(EngineKind::Llama.binary_name());
+        fs::write(&target, b"old binary").expect("write old binary");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod old binary");
+        fs::write(bin.join("libggml-base.so.0.29.0"), b"stale base 0").unwrap();
+        fs::write(bin.join("libggml-base.so.0"), b"stale base 0").unwrap();
+        fs::write(bin.join("libggml-base.so.1.2.0"), b"old base 1").unwrap();
+        fs::write(bin.join("libggml-vulkan.so"), b"stale vulkan").unwrap();
+        fs::write(bin.join("libjanas_llm.so"), b"janas library").unwrap();
+
+        let staged_binary = root.join("staged-llama-server");
+        fs::write(&staged_binary, b"new binary").expect("write staged binary");
+        fs::set_permissions(&staged_binary, fs::Permissions::from_mode(0o755))
+            .expect("chmod staged binary");
+        let new_base = payload.join("libggml-base.so.1.3.0");
+        let new_base_alias = payload.join("libggml-base.so.1");
+        let new_vulkan = payload.join("libggml-vulkan.so");
+        fs::write(&new_base, b"new base").unwrap();
+        fs::write(&new_base_alias, b"new base").unwrap();
+        fs::write(&new_vulkan, b"new vulkan").unwrap();
+        let companions = vec![new_base, new_base_alias, new_vulkan];
+
+        let prepared = prepare_install(&bin, EngineKind::Llama, &staged_binary, &companions)
+            .expect("install new build");
+        let installed_manifest = read_library_manifest(&bin, EngineKind::Llama)
+            .expect("install writes a library manifest");
+        assert!(installed_manifest.files.iter().any(|name| name == "libggml-base.so.1.3.0"));
+        assert!(installed_manifest.files.iter().any(|name| name == "libggml-vulkan.so"));
+        assert!(!installed_manifest.files.iter().any(|name| name == "libggml-base.so.0.29.0"));
+        assert!(!bin.join("libggml-base.so.0.29.0").exists());
+        assert!(!bin.join("libggml-base.so.0").exists());
+        assert!(!bin.join("libggml-base.so.1.2.0").exists());
+        assert_eq!(fs::read(bin.join("libggml-base.so.1.3.0")).unwrap(), b"new base");
+        assert_eq!(fs::read(bin.join("libggml-vulkan.so")).unwrap(), b"new vulkan");
+        assert_eq!(fs::read(bin.join("libjanas_llm.so")).unwrap(), b"janas library");
+        assert_eq!(
+            fs::read(prepared.lib_backup.join("libggml-vulkan.so")).unwrap(),
+            b"stale vulkan"
+        );
+
+        let rollback = prepare_rollback(&bin, EngineKind::Llama).expect("prepare rollback");
+        let rollback_manifest = read_library_manifest(&bin, EngineKind::Llama)
+            .expect("rollback rewrites the library manifest");
+        assert!(rollback_manifest
+            .files
+            .iter()
+            .any(|name| name == "libggml-base.so.0.29.0"));
+        assert!(!rollback_manifest
+            .files
+            .iter()
+            .any(|name| name == "libggml-base.so.1.3.0"));
+        assert_eq!(fs::read(&rollback.target).unwrap(), b"old binary");
+        assert_eq!(
+            fs::read(bin.join("libggml-base.so.0.29.0")).unwrap(),
+            b"stale base 0"
+        );
+        assert_eq!(fs::read(bin.join("libggml-vulkan.so")).unwrap(), b"stale vulkan");
+        assert!(!bin.join("libggml-base.so.1.3.0").exists());
+        assert!(!bin.join("libggml-base.so.1").exists());
+        assert_eq!(fs::read(bin.join("libjanas_llm.so")).unwrap(), b"janas library");
+
+        finish_rollback(&bin, &rollback).expect("finish rollback");
+        assert!(!bin.join("llama-server.bak").exists());
+        assert!(!bin.join(".rollback").join("llama").exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_rollback_verification_keeps_bak_and_restores_new_libraries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("llama-undo-rollback-{}", uuid::Uuid::new_v4()));
+        let bin = root.join("bin");
+        let payload = root.join("payload");
+        fs::create_dir_all(&bin).expect("create managed bin");
+        fs::create_dir_all(&payload).expect("create payload directory");
+
+        let target = bin.join(EngineKind::Llama.binary_name());
+        fs::write(&target, b"old binary").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(bin.join("libggml-old.so"), b"old library").unwrap();
+        let staged_binary = root.join("staged-llama-server");
+        fs::write(&staged_binary, b"new binary").unwrap();
+        fs::set_permissions(&staged_binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let new_lib = payload.join("libggml-new.so");
+        fs::write(&new_lib, b"new library").unwrap();
+
+        prepare_install(&bin, EngineKind::Llama, &staged_binary, &[new_lib])
+            .expect("install new build");
+        let rollback = prepare_rollback(&bin, EngineKind::Llama).expect("prepare rollback");
+        assert_eq!(fs::read(&rollback.target).unwrap(), b"old binary");
+        assert!(!bin.join("llama-server.bak").exists());
+
+        undo_rollback(&bin, &rollback).expect("undo rollback");
+        assert_eq!(fs::read(&target).unwrap(), b"new binary");
+        assert_eq!(
+            fs::read(bin.join("llama-server.bak")).unwrap(),
+            b"old binary"
+        );
+        assert_eq!(fs::read(bin.join("libggml-new.so")).unwrap(), b"new library");
+        assert!(!bin.join("libggml-old.so").exists());
+        assert!(!rollback.current_libs.exists());
+        assert!(bin.join(".rollback").join("llama").join("libggml-old.so").is_file());
+        let undone_manifest = read_library_manifest(&bin, EngineKind::Llama)
+            .expect("undo rewrites the library manifest");
+        assert!(undone_manifest.files.iter().any(|name| name == "libggml-new.so"));
+        assert!(!undone_manifest.files.iter().any(|name| name == "libggml-old.so"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_install_copy_restores_previous_binary_and_libraries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "llama-install-restore-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let bin = root.join("bin");
+        let payload = root.join("payload");
+        fs::create_dir_all(&bin).expect("create managed bin");
+        fs::create_dir_all(&payload).expect("create payload");
+        let target = bin.join(EngineKind::Llama.binary_name());
+        fs::write(&target, b"old binary").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(bin.join("libggml-old.so"), b"old library").unwrap();
+        let staged = root.join("staged-llama-server");
+        fs::write(&staged, b"new binary").unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+        let new_lib = payload.join("libggml-new.so");
+        fs::write(&new_lib, b"new library").unwrap();
+
+        // The second companion is missing, so the library copy fails after the
+        // first new library was written over the working folder.
+        let missing = payload.join("libjanas-missing.so");
+        let result = prepare_install(
+            &bin,
+            EngineKind::Llama,
+            &staged,
+            &[new_lib, missing],
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old binary");
+        assert_eq!(fs::read(bin.join("libggml-old.so")).unwrap(), b"old library");
+        assert!(!bin.join("libggml-new.so").exists());
+        assert!(!bin.join("llama-server.bak").exists());
+        let manifest = read_library_manifest(&bin, EngineKind::Llama).expect("manifest");
+        assert!(manifest.files.iter().any(|name| name == "libggml-old.so"));
+        assert!(!manifest.files.iter().any(|name| name == "libggml-new.so"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_cleanup_prunes_manifest_leftovers_and_keeps_other_engines() {
+        let root = std::env::temp_dir().join(format!("llama-manifest-clean-{}", uuid::Uuid::new_v4()));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).expect("create managed bin");
+        fs::write(bin.join("libggml-base.so"), b"current base").unwrap();
+        fs::write(bin.join("libggml-base.so.1"), b"current base").unwrap();
+        fs::write(bin.join("libggml-base.so.1.3.0"), b"current base").unwrap();
+        fs::write(bin.join("libggml-vulkan.so"), b"current vulkan").unwrap();
+        fs::write(bin.join("libcudart.so.12"), b"cuda runtime").unwrap();
+        fs::write(bin.join("libjanas_llm.so"), b"janas").unwrap();
+        write_library_manifest(&bin, EngineKind::Llama).expect("write current manifest");
+        let initial_manifest =
+            read_library_manifest(&bin, EngineKind::Llama).expect("manifest exists");
+        assert!(!initial_manifest
+            .files
+            .iter()
+            .any(|name| name == "libcudart.so.12"));
+        assert!(bin.join("libcudart.so.12").is_file());
+
+        // Simulate files left by an interrupted update after the manifest was
+        // written for the working install.
+        fs::write(bin.join("libggml-base.so.0"), b"old base").unwrap();
+        fs::write(bin.join("libggml-base.so.0.29.0"), b"old base").unwrap();
+        fs::write(bin.join("libggml-base.so.1.4.0"), b"new leftover").unwrap();
+
+        let cleanup = reconcile_runtime_libraries(&bin, EngineKind::Llama)
+            .expect("reconcile runtime libraries");
+        assert_eq!(cleanup.removed, 3);
+        assert!(!cleanup.legacy_mixed);
+        assert!(!bin.join("libggml-base.so.0").exists());
+        assert!(!bin.join("libggml-base.so.0.29.0").exists());
+        assert!(!bin.join("libggml-base.so.1.4.0").exists());
+        assert!(bin.join("libggml-base.so.1.3.0").is_file());
+        assert!(bin.join("libggml-vulkan.so").is_file());
+        assert!(bin.join("libcudart.so.12").is_file());
+        assert!(bin.join("libjanas_llm.so").is_file());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_cleanup_removes_mixed_legacy_soname_generations() {
+        let root = std::env::temp_dir().join(format!("llama-legacy-clean-{}", uuid::Uuid::new_v4()));
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).expect("create managed bin");
+        fs::write(bin.join("libggml-base.so"), b"base 1.2").unwrap();
+        fs::write(bin.join("libggml-base.so.1"), b"base 1.2").unwrap();
+        fs::write(bin.join("libggml-base.so.1.2.0"), b"base 1.2").unwrap();
+        fs::write(bin.join("libggml-base.so.0"), b"base 0.29").unwrap();
+        fs::write(bin.join("libggml-base.so.0.29.0"), b"base 0.29").unwrap();
+        fs::write(bin.join("libggml-base.so.1.3.0"), b"base 1.3").unwrap();
+        fs::write(bin.join("libggml.so"), b"ggml stub").unwrap();
+        fs::write(bin.join("libggml.so.1"), b"ggml stub").unwrap();
+        fs::write(bin.join("libggml.so.1.2.0"), b"ggml stub").unwrap();
+        fs::write(bin.join("libggml.so.1.3.0"), b"ggml stub").unwrap();
+        fs::write(bin.join("libggml.so.0"), b"old ggml").unwrap();
+        fs::write(bin.join("libggml-vulkan.so"), b"backend").unwrap();
+        fs::write(bin.join("libjanas_llm.so"), b"janas").unwrap();
+
+        let cleanup = reconcile_runtime_libraries(&bin, EngineKind::Llama)
+            .expect("reconcile legacy libraries");
+        assert!(cleanup.legacy_mixed);
+        assert_eq!(cleanup.removed, 5);
+        assert!(!bin.join("libggml-base.so.0").exists());
+        assert!(!bin.join("libggml-base.so.0.29.0").exists());
+        assert!(!bin.join("libggml-base.so.1.3.0").exists());
+        assert!(bin.join("libggml-base.so.1.2.0").is_file());
+        assert!(!bin.join("libggml.so.0").exists());
+        assert!(!bin.join("libggml.so.1.2.0").exists());
+        assert!(bin.join("libggml.so.1.3.0").is_file());
+        assert!(bin.join("libggml-vulkan.so").is_file());
+        assert!(bin.join("libjanas_llm.so").is_file());
+
+        // A second startup has nothing left to clean.
+        let second = reconcile_runtime_libraries(&bin, EngineKind::Llama)
+            .expect("second reconcile");
+        assert_eq!(second.removed, 0);
+        assert!(!second.legacy_mixed);
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

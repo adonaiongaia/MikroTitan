@@ -646,6 +646,7 @@ mod tests {
             backend: "cuda".into(),
             name: "NVIDIA GeForce GTX 1660 Ti".into(),
             cuda_version: Some("12.4".into()),
+            integrated: false,
         });
         SetupReport {
             status: SetupStatus::Ready,

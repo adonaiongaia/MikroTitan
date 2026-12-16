@@ -195,6 +195,7 @@ export interface SetupGpu {
   backend: string;
   name: string;
   cuda_version: string | null;
+  integrated: boolean;
 }
 
 export interface SetupPlatform {

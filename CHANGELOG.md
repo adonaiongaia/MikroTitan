@@ -4,6 +4,18 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [0.3.5] - 2026-12-16
+
+### Fixed
+
+- **llama.cpp stays updated on AMD Vulkan machines and repairs mixed library folders on startup.** ROCm detection now needs a real GPU agent from `rocminfo`, so a host that only exposes `/dev/kfd` selects the Vulkan build. Install, rollback, failed-verification restore and rollback undo remove stale `libggml*`, `libllama*` and `libmtmd*` files and write a library manifest. At normal startup the app prunes files outside that manifest, or for older installs without one, removes mixed SONAME generations and refreshes the preferred build automatically. CUDA runtime files and Janas libraries stay untouched. An unverified update also tries the remaining GPU fallback steps (host KV, then CPU) before automatic rollback.
+- **Library cleanup and rollback survive failures.** Manifest-backed startup cleanup trusts the manifest and no longer runs the legacy generation pass over its files. Installs stage their rollback library snapshot before moving the binary, so a failed copy cannot remove working libraries. A failed rollback swap restores the newer binary and `.bak` with renames and recovers from permission errors too.
+- **Integrated GPU auto offload no longer exhausts shared system RAM.** Vulkan device detection now reads `PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU` from `vulkaninfo`. When Auto GPU offload would need more than 90% of available system RAM for the model weights, runtime overhead and KV cache on an integrated GPU, the launch uses `--n-gpu-layers 0 --device none` so the model stays memory-mapped from disk. Explicit layer counts, devices, `--fit` flags and MoE placement flags still win. The warning points Mixture-of-Experts users to Direct CPU MoE Compute.
+
+### Documentation
+
+- **The README covers the 0.3.5 runtime cleanup and memory guard.** Quickstart and build examples now name 0.3.5, the runtime folder layout lists the library manifest and in-progress rollback folder, and the verification summary records the 0.3.5 artifact and checks. The provisioning and binary-update sections describe manifest pruning, library ownership, staged rollback snapshots and fallback-before-rollback, and a new integrated-GPU memory guard section explains the CPU fallback and Direct CPU MoE suggestion.
+
 ## [0.3.4] - 2026-12-16
 
 ### Added

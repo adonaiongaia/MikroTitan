@@ -72,7 +72,7 @@ All six images were captured from the 0.2.7 debug build on Linux x86-64 with pla
 
 ## Quickstart (AppImage)
 
-1. **Launch it.** `chmod +x "MikroTitan_0.3.4_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
+1. **Launch it.** `chmod +x "MikroTitan_0.3.5_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
 2. **Let first-run setup finish.** The window opens immediately while the backend detects the CPU/GPU and downloads `llama-server` plus the current Janas release's `janas-server`, `janas-chat`, `gguf2jns`, `janas-mcp`, `janas-get`, `hf2jns_mtp` and the other managed model tools into its managed `bin` folder. Progress, installed versions and warnings are in **Settings → Automatic engine setup**; **Retry setup** runs it again. **Settings → GPU doctor** checks the resulting GPU path and tells you which piece to repair. The first run needs network access for both engines; later launches reuse the managed tools.
 3. **Get a model.** Open **Models**, search Hugging Face, or pick a **janas-get** id from the catalog strip. **Details** shows the model card, licence and languages before you choose. A pre-converted `.jns` build downloads ready to load; a `.gguf` is converted in **Compiler**. Pick a quantization and download it. If the repository lists a detached MTP head, download that file too and use **Convert MTP head** in the tray. The main file lands in your models folder and appears in **Library**. If it is already in LM Studio or Ollama, use **Library → Import models** instead; the dialog links it into the same folder and leaves the original in place.
 4. **Load it.** Press **Use** in **Library**, or pick the file in the model selector at the top of the chat. A `.gguf` loads with llama.cpp; a `.jns` loads with Janas. To run a GGUF on Janas, compile it first in the **Compiler**; the pre-flight names a missing shard, unsupported architecture, MTP block and disk requirement before the job starts. If the `.jns` has a detached MTP head, **Pair MTP** in **Library** builds `<model>-mtp.jns` beside it. The Janas / llama.cpp switch and runtime flags live in **Engine Settings** on the right.
@@ -112,6 +112,8 @@ All mutable engine files resolve through Tauri's `app_local_data_dir()`, never t
   libjanas_*.so                libraries from the same Janas release
   *.bak                        exactly one previous copy per Janas tool
   .rollback/llama/             libraries that belong with llama-server.bak
+  .rollback/llama-current/     libraries saved during an in-progress rollback
+  .runtime/llama-libraries.json  manifest of llama.cpp backend libraries
   .staging/<uuid>/             download and extraction workspace
 <app_config_dir>/settings.json
 ```
@@ -120,10 +122,11 @@ All mutable engine files resolve through Tauri's `app_local_data_dir()`, never t
 
 `src-tauri/src/provision.rs` runs once in the background at startup. It never blocks the window and never writes into the AppImage mount. The startup task:
 
-- Detects Linux/macOS/Windows, x86-64/ARM64, AVX2, Apple Silicon/Metal, NVIDIA CUDA (including the driver's CUDA version), AMD ROCm and Vulkan.
+- Detects Linux/macOS/Windows, x86-64/ARM64, AVX2, Apple Silicon/Metal, NVIDIA CUDA (including the driver's CUDA version), AMD ROCm and Vulkan. ROCm detection requires a real GPU agent from `rocminfo`, so a host with only `/dev/kfd` selects the Vulkan build.
 - Resolves the canonical `ggml-org/llama.cpp` repository (formerly `ggerganov/llama.cpp`) from the GitHub Releases API, preferring the latest stable tag. Because the current stable release may only contain `nightly-tag.txt`, it falls back to the newest release that actually contains a matching build and records that fallback in the report.
 - Selects CUDA, ROCm, Vulkan, Metal or CPU assets by OS, architecture and backend, then retries the CPU asset if a GPU build is rejected by its startup probe.
 - Installs `llama-server` through the same verified downloader, extraction guard, permission and rollback path used by Settings.
+- Reconciles llama.cpp's shared libraries before probing the installed binary. Installs, restores and rollback undo keep only the release's `libggml*`, `libllama*` and `libmtmd*` files, leave CUDA runtime and Janas libraries alone, and write `.runtime/llama-libraries.json`; startup prunes files outside that manifest. Older installs without a manifest remove mixed SONAME generations and trigger a clean reinstall of the preferred build.
 - Fetches the current pre-built `janas-server`, `janas-chat`, `gguf2jns` and `janas-mcp` tools from `prabanta-dev/janas` when they are missing, installs their shared libraries, and keeps one `.bak` per tool. No Janas binaries are bundled or pinned; existing working managed copies are left unchanged until you press **Retry setup**, which updates them to the current release.
 - Creates and secures the engine cache (`~/.cache/janas` on Linux, the platform cache equivalent on macOS, and `%LOCALAPPDATA%\janas\cache` on Windows) without following a final-path symlink.
 
@@ -147,9 +150,13 @@ The process dies with `SIGABRT`, which the app only sees as an immediate exit. U
 
 `-nkvo` is not a free substitute here: it leaves attention on the CPU while the weights stay on the GPU. Measured on a Radeon 660M iGPU with a 4 B Q5_K_M sliding-window model, that split produced 6.7 tok/s against 14.2 tok/s for a full CPU launch and 17.1 tok/s for b12236 with GPU KV offload, so a CPU launch is the safer automatic default. The substitution emits an `engine://adapter-warning` that names the issue and both overrides: `-nkvo` in **Extra llama arguments** keeps the weights on the GPU with a host KV cache (better when the model is larger than RAM), and `-kvo` forces GPU KV offload back on. Any explicit `--device`, `-nkvo` or `-kvo` in the extra arguments disables the fallback. On a convolution hybrid such as LFM2 the host-KV split does not help either: b13107 segfaults with `-nkvo` and with partial offload, so the warning for that family names `--device none` as the only launch that reaches `/health`. Full-attention models, CPU-only launches, CUDA/ROCm/Metal hosts, b12236 and older, and b13132 or newer are untouched. b13132 was checked with the same LFM2 24B model at the app's 16K context: it put all 41 layers on Vulkan0, with a 320 MiB Vulkan0 KV buffer and a 213.76 MiB compute buffer, and reached `/health`. Both bounds come from `compat.json` when it is reachable (`vulkan_broken_above_build` and `vulkan_fixed_in_build`), with b12236 and b13132 as the built-in defaults, so a later fix or regression does not need an app release.
 
+##### Integrated GPU memory guard
+
+When `vulkaninfo --summary` reports `PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU`, the device's free memory is shared system RAM. If Auto GPU layers would offload a model whose weights, runtime overhead and KV cache need more than 90% of available system RAM, the launch is pinned to the CPU with `--n-gpu-layers 0 --device none`. The model stays memory-mapped instead of competing with a GPU copy for the same RAM. The guard ignores discrete GPUs, lets explicit layer counts, devices, `--fit` flags and MoE placement flags win, and emits an `engine://adapter-warning` that points Mixture-of-Experts users to **Direct CPU MoE Compute**.
+
 #### Engine binary updates, backup and rollback
 
-`download_and_extract_binary(engine_type, download_url)` accepts only `https://` URLs (HTTP is allowed for loopback test servers), streams progress on `engine://binary-progress`, and rejects archives that contain absolute paths, parent traversal, symlinks, too many entries or more than 8 GiB extracted. It stages the download under `bin/.staging`, installs companion libraries, sets `0o755`, renames the current binary to `[binary_name].bak`, and runs the new binary's probe. Release archives express SONAME aliases such as `libllama.so.0` as symlinks; safe extraction skips those links, so the installer materializes the aliases as regular library files before probing. A failed probe restores both the `.bak` binary and its library snapshot automatically. `rollback_binary(engine_type)` performs the same verified swap in reverse; the UI exposes both actions in Settings.
+`download_and_extract_binary(engine_type, download_url)` accepts only `https://` URLs (HTTP is allowed for loopback test servers), streams progress on `engine://binary-progress`, and rejects archives that contain absolute paths, parent traversal, symlinks, too many entries or more than 8 GiB extracted. It stages the download under `bin/.staging`, installs companion libraries, sets `0o755`, renames the current binary to `[binary_name].bak`, and runs the new binary's probe. Release archives express SONAME aliases such as `libllama.so.0` as symlinks; safe extraction skips those links, so the installer materializes the aliases as regular library files before probing. Each llama.cpp install writes `bin/.runtime/llama-libraries.json` with the backend libraries (`libggml*`, `libllama*`, `libmtmd*`) the release owns; stale backend files are removed on install, rollback, failed-verification restore and rollback undo, while CUDA runtime files and Janas libraries stay untouched. The library snapshot for `.rollback/<engine>` is staged in a temporary folder before the binary is moved, so a failed copy leaves the working install and its earlier rollback snapshot intact. A failed probe restores both the `.bak` binary and its library snapshot automatically; a failed rollback swap restores the newer binary and `.bak` with renames. `rollback_binary(engine_type)` performs the same verified swap in reverse; the UI exposes both actions in Settings. An unverified llama.cpp update tries its remaining GPU fallback steps (host KV, then CPU) before the watchdog rolls it back.
 
 A CUDA llama.cpp build is installed with the version-matched `cudart-*` archive from the same release, because upstream ships the CUDA user-space libraries (cudart, cuBLAS, cuBLASLt) separately. Without them the binary fails its startup probe on a driver-only machine and setup would install the CPU build while the GPU stayed idle. If a GPU archive still fails, setup records it in `bin/.runtime/llama-gpu-fallback.json` and keeps the CPU build instead of downloading the same archive on every launch; **Retry setup** clears that path. A working CPU build on a host whose probe reports no matching GPU device is replaced with the accelerator build once.
 
@@ -220,7 +227,7 @@ The config path stays unsuffixed; Tauri selects the file matching the build targ
 
 MikroTitan updates itself from its own GitHub Releases. It does not use the Tauri updater plugin: there is no signing key, no `latest.json` manifest and no update server. The updater is a small Rust module plus the **Settings → Updates** card.
 
-- **Check:** at startup in the background, and whenever **Check for updates** is pressed, the backend reads `https://api.github.com/repos/adonaiongaia/MikroTitan/releases`, skips drafts and pre-releases, and compares the newest version with `env!("CARGO_PKG_VERSION")`. A semantic `tag_name` (`v0.3.4`) supplies the version; for the rolling `MikroTitan` tag it is parsed from the `MikroTitan_<version>_amd64.AppImage` asset name. The asset filename must carry that exact version and an x86-64 build is required; a mismatched or ARM-only asset is not offered for in-place installation.
+- **Check:** at startup in the background, and whenever **Check for updates** is pressed, the backend reads `https://api.github.com/repos/adonaiongaia/MikroTitan/releases`, skips drafts and pre-releases, and compares the newest version with `env!("CARGO_PKG_VERSION")`. A semantic `tag_name` (`v0.3.5`) supplies the version; for the rolling `MikroTitan` tag it is parsed from the `MikroTitan_<version>_amd64.AppImage` asset name. The asset filename must carry that exact version and an x86-64 build is required; a mismatched or ARM-only asset is not offered for in-place installation.
 - **Notify once:** a startup hit emits `app://update-available` and queues the notice in Rust until the webview listener is attached, so a check that finishes before the first render is not lost. The mount and the event share a drained queue, and one version is toasted at most once per mount.
 - **Download and verify:** only `https://` assets are accepted. The file streams to a hidden `.<name>.update` beside `$APPIMAGE` with `app://update-progress` events. Before anything is replaced it must be non-empty and start with `\x7fELF`; it is then marked `0o755`.
 - **Swap:** the running AppImage is never moved. It is copied or hard-linked to `.<name>.bak` (the managed backup slot for that versioned filename, replaced each time), then the verified staged file is installed under the release asset's versioned filename on the same filesystem. A new versioned filename gets its own `.bak`, so older backups can remain. If installing the staged file fails, the provisional `.bak` is removed and the running AppImage is unchanged. The old path is removed only after desktop entries are retargeted and managed entries are synced; if that fails, the old path is kept so existing launchers still work. The running process keeps the old inode until it restarts.
@@ -450,7 +457,7 @@ The build ends with `scripts/check-appimage-glibc.sh`, which extracts the AppIma
 The artifact is written to:
 
 ```text
-src-tauri/target/release/bundle/appimage/MikroTitan_0.3.4_amd64.AppImage
+src-tauri/target/release/bundle/appimage/MikroTitan_0.3.5_amd64.AppImage
 ```
 
 Run it with `chmod +x` and execute directly. The image bundles its WebKitGTK/GTK runtime libraries (verified with `ldd` on the extracted payload); a graphical Linux session with working display and GPU drivers is still required.
@@ -465,7 +472,7 @@ If Docker is installed but the host is not Ubuntu 22.04, build the release artif
 npm run appimage:docker
 ```
 
-This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.3.4_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
+This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.3.5_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
 
 ### Publishing an update
 
@@ -477,12 +484,12 @@ The updater compares the release with the version compiled into the app, so **a 
 4. Run **Actions → Build AppImage** on the release branch (or `main` after merging) with the release tag (`MikroTitan`), or build with Docker and upload it yourself.
 5. Confirm the release is published — not a draft or pre-release — and its asset name carries the new version.
 
-With the rolling `MikroTitan` tag there is no semantic version in the tag, so the updater reads it from the asset filename. A release tag such as `v0.3.4` supplies the version directly. The workflow replaces an asset on an existing release; create the GitHub Release once if it does not exist yet. No manifest or signing step is involved. Older AppImage assets may stay on the rolling release; the updater only offers an x86-64 asset whose filename matches the release version.
+With the rolling `MikroTitan` tag there is no semantic version in the tag, so the updater reads it from the asset filename. A release tag such as `v0.3.5` supplies the version directly. The workflow replaces an asset on an existing release; create the GitHub Release once if it does not exist yet. No manifest or signing step is involved. Older AppImage assets may stay on the rolling release; the updater only offers an x86-64 asset whose filename matches the release version.
 
 Upload a local Docker build with the GitHub UI (**Releases → the release → Edit → Attach binaries**) or:
 
 ```bash
-gh release upload MikroTitan release/MikroTitan_0.3.4_amd64.AppImage --clobber
+gh release upload MikroTitan release/MikroTitan_0.3.5_amd64.AppImage --clobber
 ```
 
 Older builds see the release on their next startup check. The artifact details in the [Verification summary](#verification-summary) describe the historical local Docker build that was inspected; an Actions rebuild uses the same base image but is not byte-identical, so compare the published asset's SHA-256 if you want the README to name it exactly.
@@ -682,6 +689,8 @@ The OpenAI-compatible `/v1/chat/completions` SSE proxy is reused for both engine
 ## Notes, limitations and verification
 
 ### Verification summary
+
+The **0.3.5** build repeated the Ubuntu 22.04 Docker path on 2026-12-16 with the llama.cpp library cleanup, rollback hardening and integrated-GPU memory guard. The version guard reported `0.3.5` for all six manifest entries, the glibc 2.35 check passed in the container and on the host, `cargo check --all-targets`, `npm run check`, `npm test` (27 files, 249 tests), `cargo test` (637 passed, 3 ignored) and the dual-engine harness passed. The local artifact is `release/MikroTitan_0.3.5_amd64.AppImage` (96,209,400 bytes; SHA-256 `0306e90d8e4e561eefa3b36804c0abd41b05f1584e72706065005cf0609be338`). Manifest pruning, legacy generation cleanup, the staged rollback snapshot, rollback undo and the integrated-GPU memory guard are covered by Rust unit tests, and the library manifest in the live managed bin folder matches its 39 llama.cpp backend files with Janas libraries left in place. A live Qwen4 launch and the UI were not part of this verification.
 
 The **0.3.4** build repeated the Ubuntu 22.04 Docker path on 2026-12-16 with the scheduled wakeup timer feature and its review fixes. The version guard reported `0.3.4` for all six manifest entries, the glibc 2.35 check passed in the container and on the host, `npm run check`, `npm test` (249 tests), `cargo test` (628 passed, 3 ignored) and the dual-engine harness passed. The local artifact is `release/MikroTitan_0.3.4_amd64.AppImage` (96,197,112 bytes; SHA-256 `3d1d30c11e8670ad93a2d9b1166ca536eb8a8cd6c4a3f65d975696bbdb236d39`). The scheduler store, schedule calculation, unattended tool policy, timeout and trace reconstruction are covered by Rust unit and end-to-end tests, but the Schedules view and a live scheduled run were not clicked through in a window.
 
