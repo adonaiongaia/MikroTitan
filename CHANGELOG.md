@@ -6,9 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [0.3.4] - 2026-12-16
 
+### Added
+
+- **Scheduled agent wakeup timers.** A new **Schedules** view in the left rail creates, edits, enables and deletes timed agent tasks. Each timer has a name, a starting prompt, a schedule that repeats every N minutes or hours, runs daily at a local time (optionally on chosen weekdays), or fires once at a local date and time, and a **Run if missed** switch. The card shows a live **Next run** countdown, the **Last run** status badge (`Success`, `Error`, `Skipped` or `Never run`) with its error text, the engine and model, workspace, MCP tool scope, step and time limits, and the unload mode, with **Run Now**, **Open audit chat**, **Edit** and **Delete** actions. Toasts announce when a scheduled run starts and finishes, and the chat list refreshes for each new audit chat.
+- **Just-in-time model loading with an optional unload.** A timer starts the engine only when it fires. It reuses a ready engine with the same kind and model, or starts the chosen engine with the timer's model, llama.cpp companions (projector, draft model, MTP head, draft max), context size and sampling settings, then waits for **Ready** without changing the saved model selection. When **Unload model after task completes** is on, the engine stops after the run only if no chat stream, agent run or other user activity happened in the last 5 minutes; the activity timestamp is refreshed when a chat stream or agent run starts and finishes.
+- **Runs wait for user sessions and never backlog.** The scheduler checks enabled timers every 15 seconds and runs one job at a time. A due timer queues while a chat stream or agent run is active and starts once the engine is idle. A timer that fell due while the app was closed or the machine slept is marked `skipped` instead of firing a backlog; with **Run if missed** on, one catch-up run is queued instead.
+- **Isolated audit chats.** Every scheduled run saves a new chat session titled `[Auto] <Task Name> - <Date/Time>` with the timer's workspace, MCP scope and an `auto_schedule_id` marker, so the prompt, reply, tool calls and guardrail stops can be reviewed in chat history after the run.
+- **Unattended guardrails and least-privilege MCP tools.** Each timer stores its own **Max agent steps** (default 10, up to 100) and **Execution timeout** (default 300 seconds, 10–7200) and an unattended tool policy. Tools that need approval are skipped instead of opening an approval card, and the step records a blocked observation for the model. The editor stores an explicit list of allowed MCP tools per server, and a server with no checked tools exposes nothing to the run; read-only MCP tools are allowed, while mutating or destructive ones are skipped in unattended mode. A timeout cancels the run and records the stop in the trace.
+- **Crash-safe timer storage.** Each timer is one JSON file under `schedules/` in the app data directory, written atomically with a newest-good copy in `schedules/backups/`, and a timer deleted during a run is not recreated when the run ends.
+
 ### Fixed
 
 - **Named profiles and Default switch cleanly.** Editing a model auto-saved into the selected profile, so preparing a new profile overwrote the profile it was copied from and created a base profile with the same values as the preset. Saving a new preset now restores the source profile first and keeps both profiles independent. Default returns to the model's saved base profile, or the global baseline when the preset was created without a saved base. A one-time migration drops base profiles that an older build duplicated from a named preset.
+
+### Documentation
+
+- **The README documents scheduled agent wakeup timers.** The introduction, highlights, quickstart, a new **Scheduled agent wakeup timers** section, the source tree, the IPC command table, the event table and the limitations now cover the Schedules view, schedule types, just-in-time loading, the idle unload rule, run queueing, missed runs, `[Auto]` audit chats, unattended guardrails, the MCP tool allow-list, timer storage, the `schedule_list`, `schedule_save`, `schedule_delete` and `schedule_run_now` commands, and the `schedule://run-queued`, `schedule://run-started` and `schedule://run-finished` events.
 
 ## [0.3.3] - 2026-12-15
 
