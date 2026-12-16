@@ -6,6 +6,7 @@ export type ViewId =
   | "benchmark"
   | "knowledge"
   | "mcp"
+  | "schedules"
   | "settings";
 
 export type EngineStatus = "disconnected" | "indexing" | "loading_model" | "ready";
@@ -1578,6 +1579,8 @@ export interface McpServerInput {
   env: string;
   cwd: string;
   auto_approve: boolean;
+  /** Explicit tool allow-list; absent exposes all tools. */
+  allowed_tools?: string[] | null;
 }
 
 export interface McpTool {
@@ -1602,6 +1605,84 @@ export interface McpActivityEvent {
   tool: string;
   level: "info" | "error" | string;
   message: string;
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled Agent Wakeup Timers
+// ---------------------------------------------------------------------------
+
+export type ScheduleType = "interval" | "daily" | "once";
+export type ScheduleLastStatus = "success" | "error" | "skipped" | null;
+
+export interface ScheduleEngineConfig {
+  engine: EngineKind;
+  /** Main model path; empty uses the current settings model for the engine. */
+  modelPath: string;
+  /** llama.cpp companions; include the settings value to override per task. */
+  mmprojPath?: string | null;
+  draftPath?: string | null;
+  mtpPath?: string | null;
+  draftMax?: number | null;
+  contextSize?: number | null;
+  temperature: number;
+  topP: number;
+  topK: number;
+  minP?: number | null;
+  repeatPenalty?: number | null;
+  maxTokens?: number | null;
+  thinking?: boolean | null;
+  systemPrompt?: string;
+  /** Unattended tool policy; mutating MCP tools are always skipped. */
+  approvalPolicy?: AgentApprovalPolicy;
+}
+
+export interface ScheduleMcpScope {
+  serverId: string;
+  serverName: string;
+  command: string;
+  args: string[];
+  env: string;
+  cwd: string;
+  /** Explicit tool allow-list. Empty exposes no tools from this server. */
+  allowedTools: string[];
+}
+
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  enabled: boolean;
+  scheduleType: ScheduleType;
+  intervalMinutes: number;
+  /** HH:MM in local time. */
+  dailyTime: string;
+  /** 0 = Sunday … 6 = Saturday. Empty means every day. */
+  daysOfWeek: number[];
+  /** Epoch milliseconds for a one-time schedule. */
+  onceAt: number | null;
+  runIfMissed: boolean;
+  startingPrompt: string;
+  engineConfig: ScheduleEngineConfig;
+  workspaceId: string;
+  mcpToolScopes: ScheduleMcpScope[];
+  unloadAfterRun: boolean;
+  maxAgentSteps: number;
+  executionTimeoutSeconds: number;
+  lastRunAt: number | null;
+  lastStatus: ScheduleLastStatus;
+  lastError?: string | null;
+  lastSessionId?: string | null;
+  nextRunAt?: number | null;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface ScheduleRunEvent {
+  task_id: string;
+  name: string;
+  status: string;
+  session_id: string | null;
+  message: string;
+  at: number;
 }
 
 // ---------------------------------------------------------------------------

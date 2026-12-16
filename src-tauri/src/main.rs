@@ -32,6 +32,7 @@ mod native_audio;
 mod provision;
 mod rag;
 mod sandbox;
+mod schedules;
 mod settings;
 mod system;
 mod updater;
@@ -170,8 +171,10 @@ async fn stream_chat(
     store: State<'_, Arc<SettingsStore>>,
     memory: State<'_, Arc<MemoryStore>>,
     knowledge: State<'_, Arc<KnowledgeStore>>,
+    schedules: State<'_, Arc<schedules::ScheduleManager>>,
     request: ChatRequest,
 ) -> AppResult<()> {
+    schedules.note_user_activity();
     let engine = engine.inner().clone();
     let memory = memory.inner().clone();
     let knowledge = knowledge.inner().clone();
@@ -194,9 +197,13 @@ async fn stream_chat(
     config.ctx_size = active.context_window;
     config.llama_ctx_size = active.context_window;
     config.model_path = active.model;
-    engine
+    let result = engine
         .stream_chat(&app, &config, &memory, knowledge, request)
-        .await
+        .await;
+    // A finished turn is recent user activity too, so the scheduled-task
+    // unload rule does not stop an engine the user just finished using.
+    schedules.note_user_activity();
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -726,7 +733,7 @@ fn main() {
             app.manage(artifact_frame::ArtifactFrames::default());
             let port = store.get().port;
             let memory = Arc::new(MemoryStore::load(data_dir.join("memory.json")));
-            let chat_store = ChatStore::load(data_dir.join("chat-sessions"));
+            let chat_store = Arc::new(ChatStore::load(data_dir.join("chat-sessions")));
             // The vault lives beside the chats in the *local* data directory, so
             // a roaming profile or a synced home never copies an index of the
             // user's documents to another machine.
@@ -744,10 +751,10 @@ fn main() {
 
             app.manage(store.clone());
             app.manage(Arc::new(benchmarks));
-            app.manage(Arc::new(chat_store));
+            app.manage(chat_store.clone());
             app.manage(knowledge.clone());
             app.manage(memory.clone());
-            app.manage(engine);
+            app.manage(engine.clone());
             app.manage(supervisor.clone());
             app.manage(binaries.clone());
             app.manage(provisioner.clone());
@@ -761,12 +768,44 @@ fn main() {
             app.manage(Arc::new(DownloadManager::new()));
             app.manage(Arc::new(whisper::WhisperManager::new()));
             app.manage(Arc::new(native_audio::NativeAudioCapture::new()));
-            app.manage(Arc::new(agent::AgentManager::with_checkpoints(
+            let agent_manager = Arc::new(agent::AgentManager::with_checkpoints(
                 data_dir.join("agent-checkpoints"),
-            )));
-            app.manage(Arc::new(agent::ApprovalRuleStore::load(
+            ));
+            let approvals = Arc::new(agent::ApprovalRuleStore::load(
                 data_dir.join("agent-approvals.json"),
-            )));
+            ));
+            app.manage(agent_manager.clone());
+            app.manage(approvals.clone());
+
+            // Scheduled Agent Wakeup Timers live in the machine-local data
+            // directory and run on a backend loop, independent of the webview.
+            let schedule_manager = Arc::new(schedules::ScheduleManager::load(
+                local_data_dir.join("schedules"),
+            ));
+            app.manage(schedule_manager.clone());
+            let app_for_schedules = app.handle().clone();
+            let schedules_for_boot = schedule_manager.clone();
+            let supervisor_for_schedules = supervisor.clone();
+            let store_for_schedules = store.clone();
+            let chats_for_schedules = chat_store.clone();
+            let agent_for_schedules = agent_manager.clone();
+            let approvals_for_schedules = approvals.clone();
+            let knowledge_for_schedules = knowledge.clone();
+            let engine_for_schedules = engine.clone();
+            tauri::async_runtime::spawn(async move {
+                schedules::run_scheduler_loop(
+                    app_for_schedules,
+                    schedules_for_boot,
+                    supervisor_for_schedules,
+                    store_for_schedules,
+                    chats_for_schedules,
+                    agent_for_schedules,
+                    approvals_for_schedules,
+                    knowledge_for_schedules,
+                    engine_for_schedules,
+                )
+                .await;
+            });
 
             // The gateway is a local HTTP server that can opt into LAN access.
             // It is managed before the async boot so RunEvent::Exit can always
@@ -990,12 +1029,25 @@ fn main() {
             git::git_branches,
             git::git_checkout,
             git::git_draft_commit_message,
+            schedules::schedule_list,
+            schedules::schedule_save,
+            schedules::schedule_delete,
+            schedules::schedule_run_now,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build MikroTitan");
 
     app.run(|app_handle, event| {
         if let tauri::RunEvent::Exit = event {
+            // Stop scheduling and cancel an active scheduled agent run before
+            // the shared engine shutdown below tears down its server.
+            if let Some(manager) = app_handle.try_state::<Arc<schedules::ScheduleManager>>() {
+                if let Some(run_id) = manager.shutdown() {
+                    if let Some(agent) = app_handle.try_state::<Arc<agent::AgentManager>>() {
+                        agent.cancel(&run_id);
+                    }
+                }
+            }
             // One cleanup path for a normal quit and for `app.restart()`:
             // MCP servers, a converter child, the gateway and the engines all
             // stop before the process image goes away.

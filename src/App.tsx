@@ -11,6 +11,7 @@ import { McpView } from "./components/mcp/McpView";
 import { DownloadsTray } from "./components/models/DownloadsTray";
 import { ModelLibraryView } from "./components/models/ModelLibraryView";
 import { ModelsView } from "./components/models/ModelsView";
+import { SchedulesView } from "./components/schedules/SchedulesView";
 import { SettingsView } from "./components/settings/SettingsView";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { Sidebar } from "./components/Sidebar";
@@ -25,7 +26,7 @@ import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { api, Events } from "./lib/api";
 import { engineLabel } from "./lib/engine-controller";
 import { errorMessage } from "./lib/format";
-import type { AppUpdateInfo, ViewId } from "./types";
+import type { AppUpdateInfo, ScheduleRunEvent, ViewId } from "./types";
 
 const HEADINGS: Record<ViewId, { title: string; subtitle: string }> = {
   chat: {
@@ -55,6 +56,10 @@ const HEADINGS: Record<ViewId, { title: string; subtitle: string }> = {
   mcp: {
     title: "MCP Server Hub",
     subtitle: "Register, probe and inspect local tool servers",
+  },
+  schedules: {
+    title: "Scheduled Wakeup Timers",
+    subtitle: "Background agent tasks with on-demand model loading",
   },
   settings: {
     title: "Settings",
@@ -219,6 +224,54 @@ export default function App() {
     };
   }, []);
 
+  // Scheduled timers run in Rust even when the window is minimized. Surface
+  // their lifecycle as toasts and refresh chat history so each [Auto] audit
+  // session appears as soon as it is written.
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const attach = async () => {
+      const started = await listen<ScheduleRunEvent>(
+        Events.scheduleRunStarted,
+        (event) => {
+          if (event.payload.name) {
+            setToast(`Scheduled task started: ${event.payload.name}`);
+          }
+          window.dispatchEvent(new Event("janas:chat-history-changed"));
+        },
+      );
+      const finished = await listen<ScheduleRunEvent>(
+        Events.scheduleRunFinished,
+        (event) => {
+          const { name, status, message } = event.payload;
+          if (status === "success") {
+            setToast(`Scheduled task finished: ${name}`);
+          } else if (status === "skipped") {
+            setToast(`Scheduled task skipped: ${name}`);
+          } else {
+            setToast(
+              message
+                ? `Scheduled task failed: ${name} — ${message}`
+                : `Scheduled task failed: ${name}`,
+            );
+          }
+          window.dispatchEvent(new Event("janas:chat-history-changed"));
+        },
+      );
+      if (disposed) {
+        started();
+        finished();
+      } else {
+        unlisteners.push(started, finished);
+      }
+    };
+    void attach().catch(() => undefined);
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) unlisten();
+    };
+  }, []);
+
   // A profile can drop a companion file that no longer exists. The engine panel
   // is not mounted while the Library is open, so the app shell shows the
   // non-blocking warning instead.
@@ -366,6 +419,15 @@ export default function App() {
           ) : null}
           {view === "knowledge" ? <KnowledgeVaultView /> : null}
           {view === "mcp" ? <McpView /> : null}
+          {view === "schedules" ? (
+            <SchedulesView
+              onOpenSession={(sessionId) => {
+                chat.setActiveId(sessionId);
+                setView("chat");
+                window.dispatchEvent(new Event("janas:chat-history-changed"));
+              }}
+            />
+          ) : null}
           {view === "settings" ? <SettingsView engine={engine} /> : null}
         </div>
       </main>

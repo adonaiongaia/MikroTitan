@@ -1,4 +1,5 @@
 import {
+  AlarmClock,
   Binary,
   Boxes,
   Compass,
@@ -55,6 +56,12 @@ const NAV: Array<{
     icon: Database,
   },
   { id: "mcp", label: "MCP Hub", hint: "Local tool servers", icon: Plug },
+  {
+    id: "schedules",
+    label: "Schedules",
+    hint: "Wakeup timers",
+    icon: AlarmClock,
+  },
   { id: "settings", label: "Settings", hint: "Runtime and paths", icon: Settings },
 ];
 

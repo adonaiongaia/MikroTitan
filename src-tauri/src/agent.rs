@@ -173,6 +173,15 @@ impl Risk {
             Risk::Irreversible => "This command is irreversible, so it always needs confirmation.",
         }
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            Risk::ReadOnly => "read-only",
+            Risk::Mutating => "mutating",
+            Risk::Destructive => "destructive",
+            Risk::Irreversible => "irreversible",
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -246,6 +255,10 @@ pub struct AgentRequest {
     pub rag_top_k: Option<usize>,
     #[serde(default)]
     pub rag_max_tokens: Option<usize>,
+    /// True for a scheduled/unattended run. Tools that would open an approval
+    /// card are skipped with an observation instead of waiting for a user.
+    #[serde(default)]
+    pub unattended: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -689,6 +702,22 @@ pub struct AgentDoneEvent {
     pub handoff_written: bool,
 }
 
+/// What a finished run produced, returned from [`run_agent`]. Scheduled tasks
+/// use it to fill the isolated audit chat and their last-run status.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentRunSummary {
+    pub status: String,
+    pub final_content: String,
+    pub iterations: u32,
+    pub stop_reason: Option<String>,
+    pub error: Option<String>,
+    pub changed_files: u32,
+    pub changes: Vec<RunFileChange>,
+    pub workspace_root: Option<String>,
+    pub handoff_written: bool,
+    pub rag_sources: Vec<rag::RetrievedChunk>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentHandoffInfo {
     pub content: String,
@@ -751,11 +780,16 @@ pub struct AgentNoticeEvent {
     pub message: String,
 }
 
+/// A synchronous listener for every agent event. The scheduled-task runner
+/// uses it to build the isolated chat trace without needing a webview.
+pub type AgentEventObserver = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
 /// Where run progress goes. Production emits Tauri events; the headless tests
 /// capture the same payloads in memory, so the loop never needs a webview.
 #[derive(Clone, Default)]
 struct AgentEvents {
     app: Option<AppHandle>,
+    observer: Option<AgentEventObserver>,
     #[cfg(test)]
     captured: Option<Arc<Mutex<Vec<CapturedEvent>>>>,
 }
@@ -768,9 +802,10 @@ struct CapturedEvent {
 }
 
 impl AgentEvents {
-    fn tauri(app: &AppHandle) -> Self {
+    fn tauri(app: &AppHandle, observer: Option<AgentEventObserver>) -> Self {
         Self {
             app: Some(app.clone()),
+            observer,
             #[cfg(test)]
             captured: None,
         }
@@ -780,6 +815,7 @@ impl AgentEvents {
     fn capture() -> Self {
         Self {
             app: None,
+            observer: None,
             captured: Some(Arc::new(Mutex::new(Vec::new()))),
         }
     }
@@ -791,9 +827,13 @@ impl AgentEvents {
         if let Some(app) = &self.app {
             let _ = app.emit(name, payload.clone());
         }
+        let value = serde_json::to_value(payload).ok();
+        if let (Some(observer), Some(value)) = (&self.observer, &value) {
+            observer(name, value);
+        }
         #[cfg(test)]
         if let Some(sink) = &self.captured {
-            if let Ok(value) = serde_json::to_value(payload) {
+            if let Some(value) = value {
                 if let Ok(mut guard) = sink.lock() {
                     guard.push(CapturedEvent {
                         name: name.to_string(),
@@ -1373,7 +1413,15 @@ impl AgentManager {
         }
     }
 
-    fn cancel(&self, run_id: &str) -> bool {
+    /// Number of agent runs currently executing (user or scheduled).
+    pub fn active_run_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|guard| guard.runs.len())
+            .unwrap_or(0)
+    }
+
+    pub fn cancel(&self, run_id: &str) -> bool {
         let control = self
             .state
             .lock()
@@ -1397,20 +1445,21 @@ impl AgentManager {
 // Commands
 // ---------------------------------------------------------------------------
 
-#[tauri::command(rename_all = "snake_case")]
-pub async fn agent_start(
-    app: AppHandle,
-    manager: State<'_, Arc<AgentManager>>,
-    supervisor: State<'_, Arc<crate::engines::EngineSupervisor>>,
-    store: State<'_, Arc<SettingsStore>>,
-    approvals: State<'_, Arc<ApprovalRuleStore>>,
-    knowledge: State<'_, Arc<KnowledgeStore>>,
-    request: AgentRequest,
-) -> AppResult<()> {
-    let manager = manager.inner().clone();
-    let supervisor = supervisor.inner().clone();
-    let approvals = approvals.inner().clone();
-    let knowledge = knowledge.inner().clone();
+struct PreparedAgentRun {
+    control: Arc<RunControl>,
+    journal: Arc<RunJournal>,
+    checkpoint_setup: CheckpointSetup,
+    config: AgentRuntimeConfig,
+}
+
+async fn prepare_agent_run(
+    _app: &AppHandle,
+    manager: &Arc<AgentManager>,
+    supervisor: &Arc<crate::engines::EngineSupervisor>,
+    store: &Arc<SettingsStore>,
+    approvals: &Arc<ApprovalRuleStore>,
+    request: &AgentRequest,
+) -> AppResult<PreparedAgentRun> {
     let settings = store.get();
 
     if request.run_id.trim().is_empty() {
@@ -1493,22 +1542,83 @@ pub async fn agent_start(
             );
         }
     }
+    Ok(PreparedAgentRun {
+        control,
+        journal,
+        checkpoint_setup,
+        config,
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn agent_start(
+    app: AppHandle,
+    manager: State<'_, Arc<AgentManager>>,
+    supervisor: State<'_, Arc<crate::engines::EngineSupervisor>>,
+    store: State<'_, Arc<SettingsStore>>,
+    approvals: State<'_, Arc<ApprovalRuleStore>>,
+    knowledge: State<'_, Arc<KnowledgeStore>>,
+    schedules: State<'_, Arc<crate::schedules::ScheduleManager>>,
+    request: AgentRequest,
+) -> AppResult<()> {
+    schedules.note_user_activity();
+    let manager = manager.inner().clone();
+    let supervisor = supervisor.inner().clone();
+    let store = store.inner().clone();
+    let approvals = approvals.inner().clone();
+    let knowledge = knowledge.inner().clone();
+    let schedules_for_run = schedules.inner().clone();
+    let prepared = prepare_agent_run(&app, &manager, &supervisor, &store, &approvals, &request).await?;
     let app_for_run = app.clone();
     let manager_for_run = manager.clone();
     tauri::async_runtime::spawn(async move {
-        run_agent(
+        let _ = run_agent(
             app_for_run,
             manager_for_run,
-            control,
-            journal,
-            checkpoint_setup,
-            config,
+            prepared.control,
+            prepared.journal,
+            prepared.checkpoint_setup,
+            prepared.config,
             knowledge,
             request,
+            None,
         )
         .await;
+        // A finished user run counts as recent activity, so a scheduled task
+        // that runs soon after does not unload the model under the user.
+        schedules_for_run.note_user_activity();
     });
     Ok(())
+}
+
+/// Start an agent run for the scheduler. The caller awaits the returned handle
+/// so it can enforce the task timeout and write the isolated audit session.
+pub async fn spawn_unattended_run(
+    app: &AppHandle,
+    manager: Arc<AgentManager>,
+    supervisor: Arc<crate::engines::EngineSupervisor>,
+    store: Arc<SettingsStore>,
+    approvals: Arc<ApprovalRuleStore>,
+    knowledge: Arc<KnowledgeStore>,
+    request: AgentRequest,
+    observer: AgentEventObserver,
+) -> AppResult<tauri::async_runtime::JoinHandle<AgentRunSummary>> {
+    let prepared = prepare_agent_run(app, &manager, &supervisor, &store, &approvals, &request).await?;
+    let app = app.clone();
+    Ok(tauri::async_runtime::spawn(async move {
+        run_agent(
+            app,
+            manager,
+            prepared.control,
+            prepared.journal,
+            prepared.checkpoint_setup,
+            prepared.config,
+            knowledge,
+            request,
+            Some(observer),
+        )
+        .await
+    }))
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2458,7 +2568,8 @@ async fn run_agent(
     config: AgentRuntimeConfig,
     knowledge: Arc<KnowledgeStore>,
     request: AgentRequest,
-) {
+    observer: Option<AgentEventObserver>,
+) -> AgentRunSummary {
     let CheckpointSetup {
         checkpoint,
         note,
@@ -2475,7 +2586,7 @@ async fn run_agent(
         .connect_timeout(Duration::from_secs(5))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
-    let events = AgentEvents::tauri(&app);
+    let events = AgentEvents::tauri(&app, observer);
     let context = RunContext {
         events: &events,
         control: &control,
@@ -2498,24 +2609,26 @@ async fn run_agent(
     }
 
     let outcome = execute(&context).await;
+    let mut error_message: Option<String> = None;
     let (status, final_content, iterations, stop_reason) = match outcome {
         Ok(finish) => (
-            finish.status,
+            finish.status.to_string(),
             finish.final_content,
             finish.iterations,
             finish.stop_reason,
         ),
-        Err(AgentFailure::Aborted) => ("aborted", String::new(), 0, None),
+        Err(AgentFailure::Aborted) => ("aborted".to_string(), String::new(), 0, None),
         Err(AgentFailure::Fatal(message)) => {
-            let _ = app.emit(
+            events.emit(
                 "agent:error",
-                AgentErrorEvent {
+                &AgentErrorEvent {
                     run_id: run_id.clone(),
                     conversation_id: conversation_id.clone(),
-                    message,
+                    message: message.clone(),
                 },
             );
-            ("error", String::new(), 0, None)
+            error_message = Some(message);
+            ("error".to_string(), String::new(), 0, None)
         }
     };
 
@@ -2525,9 +2638,9 @@ async fn run_agent(
             match tauri::async_runtime::spawn_blocking(move || checkpoint.finish()).await {
                 Ok(Ok(changed)) => Some(changed),
                 Ok(Err(error)) => {
-                    let _ = app.emit(
+                    events.emit(
                         "agent:notice",
-                        AgentNoticeEvent {
+                        &AgentNoticeEvent {
                             run_id: run_id.clone(),
                             conversation_id: conversation_id.clone(),
                             message: format!(
@@ -2538,9 +2651,9 @@ async fn run_agent(
                     None
                 }
                 Err(error) => {
-                    let _ = app.emit(
+                    events.emit(
                         "agent:notice",
-                        AgentNoticeEvent {
+                        &AgentNoticeEvent {
                             run_id: run_id.clone(),
                             conversation_id: conversation_id.clone(),
                             message: format!(
@@ -2566,13 +2679,13 @@ async fn run_agent(
     // Early stop reasons are exactly when a fresh chat needs the work resumed
     // without the whole transcript. Completed runs write on demand from the
     // Agent card instead, so an ordinary finish never touches the workspace.
-    let handoff_written = match status {
+    let handoff_written = match status.as_str() {
         "budget_exceeded" => {
-            write_run_handoff(&context, "budget-stop", status, stop_reason.as_deref())
+            write_run_handoff(&context, "budget-stop", &status, stop_reason.as_deref())
         }
-        "no_progress" => write_run_handoff(&context, "no-progress", status, stop_reason.as_deref()),
+        "no_progress" => write_run_handoff(&context, "no-progress", &status, stop_reason.as_deref()),
         "max_iterations" => {
-            write_run_handoff(&context, "iteration-limit", status, stop_reason.as_deref())
+            write_run_handoff(&context, "iteration-limit", &status, stop_reason.as_deref())
         }
         _ => false,
     };
@@ -2581,23 +2694,35 @@ async fn run_agent(
     // as this event arrives, and undo refuses while a run is active.
     manager.finish(&run_id);
     let rag_sources = context.knowledge_sources.list();
-    let _ = app.emit(
+    events.emit(
         "agent:done",
-        AgentDoneEvent {
+        &AgentDoneEvent {
             run_id: run_id.clone(),
             conversation_id,
-            status: status.to_string(),
+            status: status.clone(),
             iterations,
             elapsed_ms: started.elapsed().as_millis() as u64,
-            stop_reason,
-            final_content,
+            stop_reason: stop_reason.clone(),
+            final_content: final_content.clone(),
             changed_files,
-            changes,
-            workspace_root,
-            rag_sources,
+            changes: changes.clone(),
+            workspace_root: workspace_root.clone(),
+            rag_sources: rag_sources.clone(),
             handoff_written,
         },
     );
+    AgentRunSummary {
+        status,
+        final_content,
+        iterations,
+        stop_reason,
+        error: error_message,
+        changed_files,
+        changes,
+        workspace_root,
+        handoff_written,
+        rag_sources,
+    }
 }
 
 async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> {
@@ -3027,7 +3152,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                         .map(|guard| guard.route(&tool_name).is_some())
                 })
                 .unwrap_or(false);
-            let decision = approval_decision(
+            let decision = approval_decision_for(
                 risk,
                 &tool_name,
                 is_mcp,
@@ -3036,6 +3161,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 &context.control.command_rules(),
                 &arguments_value,
                 workspace.as_deref(),
+                request.unattended,
             );
             let requires_approval = decision.requires_approval;
             // verify_changes may auto-detect its command. The trace step and the
@@ -3055,6 +3181,30 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 decision.risk,
                 requires_approval,
             );
+
+            if requires_approval && request.unattended {
+                let output = format!(
+                    "Skipped by unattended safety policy: `{tool_name}` (risk: {}) needs user approval, and no user is available during a scheduled run. Continue without it or configure the task's scope or approval policy.",
+                    decision.risk.label()
+                );
+                context.tool_result(
+                    &step_id,
+                    &tool_name,
+                    ToolResultSignal {
+                        ok: false,
+                        output: &output,
+                        duration_ms: 0,
+                        truncated: false,
+                        blocked: true,
+                        rejected: false,
+                    },
+                );
+                messages.push(tool_message(&call.id, &tool_name, &output));
+                if let Some(reason) = runaway.failed() {
+                    return Ok(no_progress_finish(reason, iterations));
+                }
+                continue;
+            }
 
             if requires_approval {
                 let preview =
@@ -4275,6 +4425,7 @@ struct ApprovalDecision {
     rememberable: Option<String>,
 }
 
+#[cfg(test)]
 fn approval_decision(
     risk: Risk,
     tool: &str,
@@ -4284,6 +4435,30 @@ fn approval_decision(
     allowed_commands: &[String],
     arguments: &Value,
     workspace: Option<&Path>,
+) -> ApprovalDecision {
+    approval_decision_for(
+        risk,
+        tool,
+        is_mcp,
+        policy,
+        file_edits_allowed,
+        allowed_commands,
+        arguments,
+        workspace,
+        false,
+    )
+}
+
+fn approval_decision_for(
+    risk: Risk,
+    tool: &str,
+    is_mcp: bool,
+    policy: ApprovalPolicy,
+    file_edits_allowed: bool,
+    allowed_commands: &[String],
+    arguments: &Value,
+    workspace: Option<&Path>,
+    unattended: bool,
 ) -> ApprovalDecision {
     // verify_changes executes a shell command inside a sub-agent, so it goes
     // through run_command's approval policy: the same remembered rules,
@@ -4330,7 +4505,7 @@ fn approval_decision(
             .iter()
             .any(|rule| command_matches_rule(command, rule))
     });
-    let requires_approval = if policy == ApprovalPolicy::Auto {
+    let mut requires_approval = if policy == ApprovalPolicy::Auto {
         false
     } else if is_mcp {
         true
@@ -4342,6 +4517,19 @@ fn approval_decision(
     } else {
         risk.requires_approval(policy)
     };
+    if unattended {
+        // No user can answer an approval card during a scheduled run.
+        // Read-only MCP tools are safe to run without a prompt; every
+        // mutating or destructive MCP call keeps (or gains) the gate so the
+        // loop skips it instead of letting an unattended agent change an
+        // external system. Irreversible and sensitive calls already returned
+        // above with the gate set, so they are skipped too.
+        if is_mcp && risk == Risk::ReadOnly && policy != ApprovalPolicy::All {
+            requires_approval = false;
+        } else if is_mcp && risk != Risk::ReadOnly {
+            requires_approval = true;
+        }
+    }
     ApprovalDecision {
         requires_approval,
         risk,
@@ -8515,6 +8703,195 @@ mod tests {
         assert!(Risk::Irreversible.requires_approval(ApprovalPolicy::Destructive));
     }
 
+    fn unattended_decision(
+        risk: Risk,
+        tool: &str,
+        is_mcp: bool,
+        policy: ApprovalPolicy,
+        file_edits_allowed: bool,
+        arguments: Value,
+    ) -> ApprovalDecision {
+        approval_decision_for(
+            risk,
+            tool,
+            is_mcp,
+            policy,
+            file_edits_allowed,
+            &[],
+            &arguments,
+            None,
+            true,
+        )
+    }
+
+    #[test]
+    fn unattended_mcp_policy_allows_reads_and_gates_every_mutation() {
+        for policy in [ApprovalPolicy::Destructive, ApprovalPolicy::Auto] {
+            let read_only = unattended_decision(
+                Risk::ReadOnly,
+                "mcp__docs__search",
+                true,
+                policy,
+                false,
+                json!({ "query": "rust" }),
+            );
+            assert!(
+                !read_only.requires_approval,
+                "{policy:?} should allow read-only MCP tools while unattended"
+            );
+        }
+        let strict = unattended_decision(
+            Risk::ReadOnly,
+            "mcp__docs__search",
+            true,
+            ApprovalPolicy::All,
+            false,
+            json!({ "query": "rust" }),
+        );
+        assert!(
+            strict.requires_approval,
+            "the strict policy keeps its gate, so unattended runs skip the call"
+        );
+
+        for policy in [
+            ApprovalPolicy::Destructive,
+            ApprovalPolicy::Auto,
+            ApprovalPolicy::All,
+        ] {
+            for risk in [Risk::Mutating, Risk::Destructive] {
+                let decision = unattended_decision(
+                    risk,
+                    "mcp__issues__create",
+                    true,
+                    policy,
+                    false,
+                    json!({ "title": "New issue" }),
+                );
+                assert!(
+                    decision.requires_approval,
+                    "{policy:?}/{risk:?} MCP mutations need a user, so unattended runs skip them"
+                );
+            }
+        }
+
+        // Interactive Auto still runs a mutating MCP tool; only unattended
+        // mode adds the extra gate.
+        let interactive = approval_decision(
+            Risk::Mutating,
+            "mcp__issues__create",
+            true,
+            ApprovalPolicy::Auto,
+            false,
+            &[],
+            &json!({ "title": "New issue" }),
+            None,
+        );
+        assert!(!interactive.requires_approval);
+    }
+
+    #[test]
+    fn unattended_builtin_tools_respect_policy_limits_and_sensitive_guards() {
+        let root = temp_workspace("unattended");
+
+        let allowed_edit = approval_decision_for(
+            Risk::Mutating,
+            "write_file",
+            false,
+            ApprovalPolicy::Destructive,
+            true,
+            &[],
+            &json!({ "path": "src/lib.rs", "content": "x" }),
+            Some(&root),
+            true,
+        );
+        assert!(
+            !allowed_edit.requires_approval,
+            "without a workspace file-edit allowance the edit is skipped"
+        );
+
+        let gated_edit = approval_decision_for(
+            Risk::Mutating,
+            "write_file",
+            false,
+            ApprovalPolicy::Destructive,
+            false,
+            &[],
+            &json!({ "path": "src/lib.rs", "content": "x" }),
+            Some(&root),
+            true,
+        );
+        assert!(
+            gated_edit.requires_approval,
+            "the default destructive policy skips edits without the allowance"
+        );
+
+        let gated_shell = approval_decision_for(
+            Risk::Destructive,
+            "run_command",
+            false,
+            ApprovalPolicy::Destructive,
+            true,
+            &[],
+            &json!({ "command": "cargo test" }),
+            Some(&root),
+            true,
+        );
+        assert!(
+            gated_shell.requires_approval,
+            "the destructive policy skips shell commands while unattended"
+        );
+
+        let auto_shell = approval_decision_for(
+            Risk::Destructive,
+            "run_command",
+            false,
+            ApprovalPolicy::Auto,
+            false,
+            &[],
+            &json!({ "command": "cargo test" }),
+            Some(&root),
+            true,
+        );
+        assert!(
+            !auto_shell.requires_approval,
+            "the auto policy still allows ordinary shell commands"
+        );
+
+        let irreversible = approval_decision_for(
+            Risk::Destructive,
+            "run_command",
+            false,
+            ApprovalPolicy::Auto,
+            true,
+            &[],
+            &json!({ "command": "git push --force origin main" }),
+            Some(&root),
+            true,
+        );
+        assert!(
+            irreversible.requires_approval,
+            "irreversible commands always need a user, so they are skipped"
+        );
+        assert_eq!(irreversible.risk, Risk::Irreversible);
+
+        let sensitive = approval_decision_for(
+            Risk::ReadOnly,
+            "read_file",
+            false,
+            ApprovalPolicy::Auto,
+            false,
+            &[],
+            &json!({ "path": ".env" }),
+            Some(&root),
+            true,
+        );
+        assert!(
+            sensitive.requires_approval,
+            "sensitive paths keep their gate and are skipped while unattended"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn irreversible_commands_always_ask_even_under_full_auto() {
         for command in [
@@ -9671,6 +10048,7 @@ mod tests {
             rag_collections: Vec::new(),
             rag_top_k: None,
             rag_max_tokens: None,
+            unattended: false,
         }
     }
 

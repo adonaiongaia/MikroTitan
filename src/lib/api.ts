@@ -76,6 +76,7 @@ import type {
   MemoryFact,
   ProjectIngest,
   SandboxStatus,
+  ScheduledTask,
   SearchRequest,
   SetupReport,
   StorageBenchmark,
@@ -125,6 +126,9 @@ export const Events = {
   appUpdateAvailable: "app://update-available",
   modelImportProgress: "model-import://progress",
   modelProfileNotice: "model://profile-notice",
+  scheduleRunQueued: "schedule://run-queued",
+  scheduleRunStarted: "schedule://run-started",
+  scheduleRunFinished: "schedule://run-finished",
 } as const;
 
 export const api = {
@@ -536,6 +540,15 @@ export const api = {
     invoke<string | null>("agent_validate_workspace", { path }),
   agentApprovalRules: (workspace: string) =>
     invoke<string[]>("agent_approval_rules", { workspace }),
+
+  scheduleList: () => invoke<ScheduledTask[]>("schedule_list"),
+  scheduleSave: (task: ScheduledTask) =>
+    invoke<ScheduledTask>("schedule_save", { task }),
+  scheduleDelete: (id: string) =>
+    invoke<boolean>("schedule_delete", { id }),
+  /** Queue a task for immediate execution; waits for the engine to be idle. */
+  scheduleRunNow: (id: string) =>
+    invoke<boolean>("schedule_run_now", { id }),
 
   /** Workspace-scoped Git. Every command runs inside the pinned folder. */
   gitStatus: (workspacePath: string) =>

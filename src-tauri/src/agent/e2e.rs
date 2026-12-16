@@ -220,6 +220,7 @@ fn request_with(workspace: &Path, policy: ApprovalPolicy) -> AgentRequest {
         rag_collections: Vec::new(),
         rag_top_k: None,
         rag_max_tokens: None,
+        unattended: false,
     }
 }
 
@@ -1760,4 +1761,77 @@ fn abort_stops_a_pending_approval() {
         .captured()
         .iter()
         .any(|event| event.name == "agent:approval_needed"));
+}
+
+#[test]
+fn unattended_run_skips_tools_that_need_approval() {
+    let root = workspace("unattended");
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| {
+        match engine_turns.fetch_add(1, Ordering::SeqCst) {
+            0 => sse_tool(
+                "write_file",
+                r#"{"path":"blocked.txt","content":"changed\n"}"#,
+                "call_1",
+            ),
+            _ => sse_text("The edit was skipped by the unattended policy."),
+        }
+    });
+
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Destructive);
+    request.unattended = true;
+    request.max_iterations = 4;
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control.clone(),
+        events.clone(),
+        &journal,
+    )
+    .expect("unattended run should finish");
+
+    assert_eq!(finish.status, "completed");
+    let captured = events.captured();
+    assert!(
+        !captured
+            .iter()
+            .any(|event| event.name == "agent:approval_needed"),
+        "an unattended run must not wait for an approval card"
+    );
+    let result = captured
+        .iter()
+        .find(|event| event.name == "agent:tool_result")
+        .expect("skipped tool result");
+    assert_eq!(result.payload["ok"], false);
+    assert_eq!(result.payload["blocked"], true);
+    assert_eq!(result.payload["rejected"], false);
+    let output = result.payload["output"].as_str().unwrap_or_default();
+    assert!(
+        output.contains("Skipped by unattended safety policy"),
+        "{output}"
+    );
+    assert!(
+        !root.join("blocked.txt").exists(),
+        "the skipped write must not touch the workspace"
+    );
+    let requests = engine.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the model gets the skip observation and then finishes"
+    );
+    assert!(
+        requests[1]
+            .to_string()
+            .contains("Skipped by unattended safety policy"),
+        "the second request must carry the blocked observation"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

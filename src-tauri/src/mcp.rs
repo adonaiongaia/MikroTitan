@@ -47,6 +47,11 @@ pub struct McpServerSpec {
     /// in for this server. Agent mode keeps its own approval policy.
     #[serde(default)]
     pub auto_approve: bool,
+    /// Explicit allow-list of tool names for this connection. `None` exposes
+    /// every tool the server advertises; `Some([])` exposes none. Scheduled
+    /// unattended runs always use an explicit list for least privilege.
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
 }
 
 impl McpServerSpec {
@@ -569,6 +574,7 @@ struct RuntimeRoute {
 impl McpRuntime {
     pub fn connect(specs: &[McpServerSpec]) -> Self {
         let mut sessions = Vec::new();
+        let mut allowed_by_session: Vec<Option<Vec<String>>> = Vec::new();
         let mut warnings = Vec::new();
         let mut auto_approve = HashSet::new();
 
@@ -581,7 +587,10 @@ impl McpRuntime {
                 auto_approve.insert(spec.display_name());
             }
             match McpSession::start(spec) {
-                Ok(session) => sessions.push(session),
+                Ok(session) => {
+                    sessions.push(session);
+                    allowed_by_session.push(spec.allowed_tools.clone());
+                }
                 Err(err) => warnings.push(format!("{}: {}", spec.display_name(), err.message)),
             }
         }
@@ -592,6 +601,11 @@ impl McpRuntime {
 
         for (session_index, session) in sessions.iter().enumerate() {
             for tool in &session.tools {
+                if let Some(allowed) = allowed_by_session.get(session_index).and_then(|list| list.as_ref()) {
+                    if !allowed.iter().any(|name| name == &tool.name) {
+                        continue;
+                    }
+                }
                 let exposed = unique_tool_name(&mut used_names, session_index, &tool.name);
                 routes.insert(
                     exposed.clone(),
@@ -961,6 +975,7 @@ mod tests {
             env: String::new(),
             cwd: String::new(),
             auto_approve: false,
+            allowed_tools: None,
         };
         let probe = probe_server(&spec);
         assert!(!probe.ok);
@@ -1007,6 +1022,7 @@ done
             env: "MCP_TEST_VALUE=works".into(),
             cwd: String::new(),
             auto_approve: false,
+            allowed_tools: None,
         };
         let mut runtime = McpRuntime::connect(&[spec]);
         assert!(runtime.warnings().is_empty());

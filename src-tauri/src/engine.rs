@@ -5,7 +5,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -200,11 +200,25 @@ pub struct EngineManager {
     snapshot: Mutex<EngineSnapshot>,
     cancelled: Mutex<HashMap<String, Arc<AtomicBool>>>,
     approvals: Mutex<HashMap<String, oneshot::Sender<ChatApproval>>>,
+    /// Number of chat turns currently streaming through this manager. The
+    /// scheduled-task runner waits for this to reach zero so it never
+    /// interrupts or shares the engine with an active user turn.
+    active_chats: AtomicUsize,
     http: reqwest::Client,
     /// True once this launch printed a `janas-server: state:` line. From then
     /// on the log words are only a fallback for older builds and must not
     /// override the engine's own state machine.
     explicit_state: AtomicBool,
+}
+
+/// Decrements the active-chat counter on every exit path, including errors
+/// and cancellation returns.
+struct ChatActivityGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ChatActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl EngineManager {
@@ -225,9 +239,15 @@ impl EngineManager {
             }),
             cancelled: Mutex::new(HashMap::new()),
             approvals: Mutex::new(HashMap::new()),
+            active_chats: AtomicUsize::new(0),
             http,
             explicit_state: AtomicBool::new(false),
         }
+    }
+
+    /// Chat turns that are still streaming (or waiting for their first byte).
+    pub fn active_chat_count(&self) -> usize {
+        self.active_chats.load(Ordering::SeqCst)
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
@@ -643,6 +663,8 @@ impl EngineManager {
 
         let url = format!("{}/v1/chat/completions", settings.base_url());
         let cancel = self.register_chat(&request.request_id);
+        self.active_chats.fetch_add(1, Ordering::SeqCst);
+        let _activity = ChatActivityGuard(&self.active_chats);
         let started = Instant::now();
         let mut first_token_ms: Option<u64> = None;
         let mut usage: Option<serde_json::Value> = None;
