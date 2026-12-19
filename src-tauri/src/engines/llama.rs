@@ -544,6 +544,7 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             started_at_ms: now_ms(),
             probe,
             metrics_enabled: layout.metrics,
+            calibration_supported: false,
             api_key: settings.api_key.trim().to_string(),
             fallbacks,
             exit_rx: Some(exit_rx),

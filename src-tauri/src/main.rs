@@ -48,6 +48,7 @@ use chat_store::{ChatBackupInfo, ChatImportSummary, ChatStore, ChatStoreStats, S
 use converter::{ConversionStarted, ConvertRequest, ConverterManager};
 use engine::{ChatRequest, EngineManager, EngineSnapshot, EngineStatus};
 use engines::binary::BinaryManager;
+use engines::janas::{JanasCalibrationAction, JanasCalibrationState};
 use engines::{ActiveEngineInfo, EngineKind, EngineSupervisor};
 use error::{AppError, AppResult};
 use huggingface::{
@@ -161,6 +162,55 @@ async fn get_active_engine(
     supervisor: State<'_, Arc<EngineSupervisor>>,
 ) -> AppResult<Option<ActiveEngineInfo>> {
     Ok(supervisor.inner().clone().active_info().await)
+}
+
+/// Read the active Janas model's calibration state. This only polls the
+/// server's status; it never starts a calibration run.
+#[tauri::command]
+async fn get_janas_calibration(
+    supervisor: State<'_, Arc<EngineSupervisor>>,
+) -> AppResult<JanasCalibrationState> {
+    supervisor
+        .inner()
+        .janas_calibration(JanasCalibrationAction::Status)
+        .await
+}
+
+/// Start an explicit calibration run. `retune` forgets the saved choices
+/// first (`/retune`); false continues or starts from what was measured.
+#[tauri::command]
+async fn start_janas_calibration(
+    supervisor: State<'_, Arc<EngineSupervisor>>,
+    retune: bool,
+) -> AppResult<JanasCalibrationState> {
+    let action = if retune {
+        JanasCalibrationAction::Retune
+    } else {
+        JanasCalibrationAction::Start
+    };
+    supervisor.inner().janas_calibration(action).await
+}
+
+/// Stop the running calibration; janas-server keeps the passes it measured.
+#[tauri::command]
+async fn stop_janas_calibration(
+    supervisor: State<'_, Arc<EngineSupervisor>>,
+) -> AppResult<JanasCalibrationState> {
+    supervisor
+        .inner()
+        .janas_calibration(JanasCalibrationAction::Stop)
+        .await
+}
+
+/// Keep the current tuning choices after the server reports changed hardware.
+#[tauri::command]
+async fn accept_janas_calibration_hardware(
+    supervisor: State<'_, Arc<EngineSupervisor>>,
+) -> AppResult<JanasCalibrationState> {
+    supervisor
+        .inner()
+        .janas_calibration(JanasCalibrationAction::Keep)
+        .await
 }
 
 #[tauri::command]
@@ -884,6 +934,10 @@ fn main() {
             stop_engine,
             switch_engine,
             get_active_engine,
+            get_janas_calibration,
+            start_janas_calibration,
+            stop_janas_calibration,
+            accept_janas_calibration_hardware,
             capabilities::get_backend_capabilities,
             update_live_lora_scales,
             stream_chat,

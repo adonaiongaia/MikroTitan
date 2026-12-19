@@ -1413,7 +1413,7 @@ fn janas_health_detail(health: &JanasHealth, host: &str, port: u16) -> String {
             health.preload_done, health.preload_total
         ),
         "calibrating" => format!(
-            "Janas is ready on {host}:{port} and calibrating the model for this machine. Replies are served meanwhile."
+            "Janas is ready on {host}:{port} and calibrating the model for this machine. Chat requests wait until calibration finishes."
         ),
         _ => format!("Janas is ready on {host}:{port}"),
     }

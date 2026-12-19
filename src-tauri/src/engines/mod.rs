@@ -116,8 +116,12 @@ pub struct EngineLaunch {
     /// True when the binary can expose Prometheus metrics and the adapter
     /// enabled them. Janas needs `--monitor` for its `/metrics` route.
     pub metrics_enabled: bool,
+    /// True when the build advertises Janas's calibration surface. The app
+    /// still starts calibration only when the user asks for it.
+    pub calibration_supported: bool,
     /// The key this launch passed to the engine, kept only for the private
-    /// `/metrics` scrape. It is never serialized, logged or published.
+    /// `/metrics` scrape and local Janas requests. It is never serialized,
+    /// logged or published.
     pub api_key: String,
     /// Fallback rungs still available for this process. The supervisor walks
     /// them only when the child exits before `/health` answers, so a binary
@@ -145,6 +149,8 @@ pub struct ActiveEngineInfo {
     pub adapter: String,
     pub warning: Option<String>,
     pub started_at_ms: u64,
+    /// True when the running build advertises Janas calibration routes.
+    pub calibration_supported: bool,
 }
 
 impl From<&EngineLaunch> for ActiveEngineInfo {
@@ -161,6 +167,7 @@ impl From<&EngineLaunch> for ActiveEngineInfo {
             adapter: launch.probe.adapter.clone(),
             warning: launch.probe.warning.clone(),
             started_at_ms: launch.started_at_ms,
+            calibration_supported: launch.calibration_supported,
         }
     }
 }
@@ -363,6 +370,56 @@ impl<R: Runtime> EngineSupervisor<R> {
             }
         }
         Ok(())
+    }
+
+    /// Proxy one explicit Janas calibration request to the active server.
+    ///
+    /// The server owns the measurement, its saved tuning profile and the
+    /// hardware fingerprint. The key stays inside this launch record; only
+    /// the request goes over loopback. Nothing here starts calibration on its
+    /// own, and a running chat or agent turn blocks a new measurement.
+    pub async fn janas_calibration(
+        &self,
+        action: janas::JanasCalibrationAction,
+    ) -> AppResult<janas::JanasCalibrationState> {
+        let (host, port, api_key) = {
+            let active = self.active.lock().await;
+            let Some(active) = active.as_ref() else {
+                return Err(AppError::message(
+                    "Start Janas with a model and wait for Ready before calibrating it.",
+                ));
+            };
+            if active.info.kind != EngineKind::Janas {
+                return Err(AppError::message(
+                    "Calibration is available only while Janas is the active engine. Switch to Janas first.",
+                ));
+            }
+            if !self.process_alive(active) {
+                return Err(AppError::message(
+                    "Janas is not running. Start it and wait for Ready before calibrating.",
+                ));
+            }
+            (
+                active.launch.host.clone(),
+                active.launch.port,
+                active.launch.api_key.clone(),
+            )
+        };
+        if self.janas.snapshot().status != EngineStatus::Ready {
+            return Err(AppError::message(
+                "Janas is still loading the model. Wait for Ready before calibrating it.",
+            ));
+        }
+        if matches!(
+            action,
+            janas::JanasCalibrationAction::Start | janas::JanasCalibrationAction::Retune
+        ) && self.janas.active_chat_count() > 0
+        {
+            return Err(AppError::message(
+                "A chat reply or agent run is still using Janas. Wait for it to finish before starting calibration.",
+            ));
+        }
+        janas::request_calibration(&host, port, &api_key, action).await
     }
 
     pub async fn snapshot(&self) -> EngineSnapshot {

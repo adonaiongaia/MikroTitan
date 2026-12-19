@@ -74,6 +74,7 @@ import { GpuOffloadControl } from "../ui/GpuOffloadControl";
 import { StatusPill } from "../ui/StatusPill";
 import { Toggle } from "../ui/Toggle";
 import { TokenTicker } from "./TokenTicker";
+import { JanasCalibrationCard } from "./JanasCalibrationCard";
 
 interface EnginePanelProps {
   collapsed: boolean;
@@ -91,6 +92,10 @@ interface EnginePanelProps {
   engineRunning: boolean;
   engineBusy: boolean;
   engineStatus: EngineStatus;
+  /** The active engine is Janas, has a process and is Ready. */
+  janasCalibrationReady: boolean;
+  /** The active Janas build advertises `--calibrate`. */
+  janasCalibrationSupported: boolean;
   /** Adapter defaults, GPU fallbacks and auto-rollbacks raised by the backend. */
   adapterWarning: AdapterWarningEvent | null;
   onDismissAdapterWarning: () => void;
@@ -228,6 +233,8 @@ export function EnginePanel({
   engineRunning,
   engineBusy,
   engineStatus,
+  janasCalibrationReady,
+  janasCalibrationSupported,
   adapterWarning,
   onDismissAdapterWarning,
   onOpenEngineSetup,
@@ -1248,6 +1255,9 @@ export function EnginePanel({
             update={update}
             telemetry={engineTelemetry}
             modelPath={activeModelPath}
+            calibrationReady={janasCalibrationReady}
+            calibrationSupported={janasCalibrationSupported}
+            streaming={streaming}
             onOpenModelLibrary={onOpenModelLibrary}
           />
         )}
@@ -2537,12 +2547,18 @@ function JanasEngineSection({
   update,
   telemetry,
   modelPath,
+  calibrationReady,
+  calibrationSupported,
+  streaming,
   onOpenModelLibrary,
 }: {
   form: EngineForm;
   update: <K extends keyof EngineForm>(key: K, value: EngineForm[K]) => void;
   telemetry: EngineTelemetry | null;
   modelPath: string;
+  calibrationReady: boolean;
+  calibrationSupported: boolean;
+  streaming: boolean;
   onOpenModelLibrary: () => void;
 }) {
   return (
@@ -2550,6 +2566,17 @@ function JanasEngineSection({
       <CompanionSummary
         modelPath={modelPath}
         onOpenModelLibrary={onOpenModelLibrary}
+      />
+      <JanasCalibrationCard
+        key={modelPath}
+        ready={calibrationReady}
+        supported={calibrationSupported}
+        streaming={streaming}
+        manualPlacement={
+          form.prompt_on !== "auto" ||
+          form.reply_on !== "auto" ||
+          form.drafts_on !== "auto"
+        }
       />
       <EngineCard title="Engine parameters" icon={<HardDrive className="h-3 w-3" />}>
         <SelectField

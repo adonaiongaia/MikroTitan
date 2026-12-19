@@ -44,6 +44,7 @@ import type {
   GitReviewDiff,
   GitStatusReport,
   HardwareProfile,
+  JanasCalibrationState,
   ModelFitEstimate,
   HfModel,
   HfModelCard,
@@ -143,6 +144,18 @@ export const api = {
 
   getEngineStatus: () => invoke<EngineSnapshot>("get_engine_status"),
   getActiveEngine: () => invoke<ActiveEngineInfo | null>("get_active_engine"),
+  /** Read the active Janas model's calibration state without starting it. */
+  getJanasCalibration: () =>
+    invoke<JanasCalibrationState>("get_janas_calibration"),
+  /** Start calibration, or retune when `retune` forgets saved choices first. */
+  startJanasCalibration: (retune: boolean) =>
+    invoke<JanasCalibrationState>("start_janas_calibration", { retune }),
+  /** Stop calibration; Janas keeps the passes already measured. */
+  stopJanasCalibration: () =>
+    invoke<JanasCalibrationState>("stop_janas_calibration"),
+  /** Keep the current tuning after Janas reports that hardware changed. */
+  acceptJanasCalibrationHardware: () =>
+    invoke<JanasCalibrationState>("accept_janas_calibration_hardware"),
   getBackendCapabilities: () =>
     invoke<BackendCapabilities>("get_backend_capabilities"),
   updateLiveLoraScales: (loras: LoraAttachment[]) =>

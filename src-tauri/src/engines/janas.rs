@@ -11,13 +11,14 @@ use std::{
 };
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::{
     engine::EngineManager,
     error::{AppError, AppResult},
     settings::{self, AppSettings},
-    util::now_ms,
+    util::{now_ms, truncate_line},
 };
 
 use super::{
@@ -146,6 +147,8 @@ struct JanasLayout {
     kv_mode: bool,
     /// The build advertises `--monitor`, which also serves `/metrics`.
     monitor: bool,
+    /// The build advertises `--calibrate` and the `/janas/calibration` routes.
+    calibration: bool,
 }
 
 fn janas_layout(output: &ProbeOutput) -> (JanasLayout, Vec<String>) {
@@ -159,6 +162,7 @@ fn janas_layout(output: &ProbeOutput) -> (JanasLayout, Vec<String>) {
     let cache_dir = advertises(help, "--cache-dir");
     let kv_mode = advertises(help, "--kv");
     let monitor = advertises(help, "--monitor");
+    let calibration = advertises(help, "--calibrate");
 
     if !help.trim().is_empty() && !advertises(help, "--cache") {
         warnings.push(
@@ -174,6 +178,7 @@ fn janas_layout(output: &ProbeOutput) -> (JanasLayout, Vec<String>) {
             cache_dir,
             kv_mode,
             monitor,
+            calibration,
         },
         warnings,
     )
@@ -234,6 +239,7 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
             started_at_ms: snapshot.started_at_ms.unwrap_or_else(now_ms),
             probe,
             metrics_enabled: layout.monitor,
+            calibration_supported: layout.calibration,
             api_key,
             // Janas owns its own device selection; the GPU ladder is llama-only.
             fallbacks: Vec::new(),
@@ -393,6 +399,208 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+// ---------------------------------------------------------------------------
+// Machine calibration
+// ---------------------------------------------------------------------------
+
+/// `GET /janas/calibration`, and the state returned by every action route.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct JanasCalibrationState {
+    /// 0 never calibrated, 1 partly, 2 done.
+    pub tuned: u8,
+    pub running: bool,
+    /// Progress of the running calibration, from 0 to 1.
+    pub fraction: f64,
+    pub seconds: f64,
+    /// The pass being measured: replies, drafts, prompts or short turns.
+    pub kind: Option<String>,
+    pub devices: String,
+    pub threads: i32,
+    /// True while calibration waits for the expert cache to finish loading.
+    pub loading: bool,
+    /// True when the model may take tens of minutes to calibrate.
+    pub long: bool,
+    /// "same", "changed" or "unknown".
+    pub hardware: String,
+    /// What changed since the tuning profile was made, one change per line.
+    pub changes: String,
+    pub eco_cost: JanasCalibrationEcoCost,
+    /// The last calibration failure, empty when there is none.
+    pub error: String,
+}
+
+impl Default for JanasCalibrationState {
+    fn default() -> Self {
+        Self {
+            tuned: 0,
+            running: false,
+            fraction: 0.0,
+            seconds: 0.0,
+            kind: None,
+            devices: String::new(),
+            threads: 0,
+            loading: false,
+            long: false,
+            hardware: "unknown".into(),
+            changes: String::new(),
+            eco_cost: JanasCalibrationEcoCost::default(),
+            error: String::new(),
+        }
+    }
+}
+
+/// Extra cost of running without the GPU, as fractions of the calibrated
+/// speed. A negative value means the server did not measure it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct JanasCalibrationEcoCost {
+    pub prompt: f64,
+    pub reply: f64,
+}
+
+impl Default for JanasCalibrationEcoCost {
+    fn default() -> Self {
+        Self {
+            prompt: -1.0,
+            reply: -1.0,
+        }
+    }
+}
+
+/// One explicit calibration action. Nothing outside this enum reaches the
+/// server's calibration routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JanasCalibrationAction {
+    Status,
+    Start,
+    Retune,
+    Stop,
+    Keep,
+}
+
+impl JanasCalibrationAction {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Status => "GET",
+            Self::Start | Self::Retune | Self::Stop | Self::Keep => "POST",
+        }
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Self::Status | Self::Start => "",
+            Self::Retune => "/retune",
+            Self::Stop => "/stop",
+            Self::Keep => "/keep",
+        }
+    }
+}
+
+fn calibration_error_text(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(message) = value
+            .pointer("/error/message")
+            .and_then(|message| message.as_str())
+            .or_else(|| value.pointer("/error").and_then(|error| error.as_str()))
+            .or_else(|| value.get("message").and_then(|message| message.as_str()))
+        {
+            return truncate_line(message.trim(), 300);
+        }
+    }
+    truncate_line(trimmed, 300)
+}
+
+fn calibration_http_error(status: reqwest::StatusCode, body: &str) -> AppError {
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return AppError::message(
+            "This Janas build does not provide the calibration routes. Update the Janas tools in Setup and restart Janas.",
+        );
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return AppError::message(
+            "Janas refused the calibration request. Restart Janas so the server uses the app's current API key.",
+        );
+    }
+    let detail = calibration_error_text(body);
+    if detail.is_empty() {
+        AppError::message(format!("Janas calibration failed (HTTP {status})."))
+    } else {
+        AppError::message(format!(
+            "Janas calibration failed (HTTP {status}): {detail}"
+        ))
+    }
+}
+
+fn parse_calibration_state(body: &str) -> AppResult<JanasCalibrationState> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::message(
+            "Janas returned an empty calibration status.",
+        ));
+    }
+    let mut state: JanasCalibrationState = serde_json::from_str(trimmed).map_err(|err| {
+        AppError::message(format!(
+            "Janas returned an unreadable calibration status: {err}"
+        ))
+    })?;
+    state.tuned = state.tuned.min(2);
+    state.fraction = if state.fraction.is_finite() {
+        state.fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    state.seconds = if state.seconds.is_finite() {
+        state.seconds.max(0.0)
+    } else {
+        0.0
+    };
+    state.threads = state.threads.max(0);
+    Ok(state)
+}
+
+/// Send one request to the active janas-server. The app never calls this on
+/// startup; the UI calls it from an explicit calibration button or its poll.
+pub async fn request_calibration(
+    host: &str,
+    port: u16,
+    api_key: &str,
+    action: JanasCalibrationAction,
+) -> AppResult<JanasCalibrationState> {
+    let url = format!("http://{host}:{port}/janas/calibration{}", action.path());
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(6))
+        .no_proxy()
+        .build()
+        .map_err(|err| {
+            AppError::message(format!("Could not prepare the calibration request: {err}"))
+        })?;
+    let mut request = if action.method() == "GET" {
+        client.get(&url)
+    } else {
+        client.post(&url)
+    };
+    if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key.trim());
+    }
+    let response = request.send().await.map_err(|err| {
+        AppError::message(format!(
+            "Could not reach janas-server for calibration: {err}"
+        ))
+    })?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(calibration_http_error(status, &body));
+    }
+    parse_calibration_state(&body)
+}
+
 /// Report the `.vision.jns` Janas will discover beside the selected model.
 /// This is only for UI state, the delete guard and the image guard; Janas has
 /// no `--mmproj` flag and finds the sidecar itself.
@@ -457,13 +665,14 @@ mod tests {
     #[test]
     fn only_flags_the_build_lists_are_used() {
         let native = ProbeOutput {
-            help_text: "--ctx-size --cache-dir --kv --monitor --cache".into(),
+            help_text: "--ctx-size --cache-dir --kv --monitor --calibrate --cache".into(),
             ..ProbeOutput::default()
         };
         let (layout, warnings) = janas_layout(&native);
         assert!(layout.cache_dir);
         assert!(layout.kv_mode);
         assert!(layout.monitor);
+        assert!(layout.calibration);
         assert!(warnings.is_empty());
 
         let legacy = ProbeOutput {
@@ -475,6 +684,7 @@ mod tests {
         assert!(!layout.cache_dir);
         assert!(!layout.kv_mode);
         assert!(!layout.monitor);
+        assert!(!layout.calibration);
     }
 
     #[test]
@@ -513,6 +723,88 @@ mod tests {
         assert!(has_flag(&arguments, "--monitor"));
         assert!(has_flag(&arguments, "--ctx-size"));
         assert!(!has_flag(&arguments, "--cache"));
+    }
+
+    #[test]
+    fn calibration_actions_use_the_documented_routes() {
+        assert_eq!(JanasCalibrationAction::Status.method(), "GET");
+        assert_eq!(JanasCalibrationAction::Status.path(), "");
+        for action in [
+            JanasCalibrationAction::Start,
+            JanasCalibrationAction::Retune,
+            JanasCalibrationAction::Stop,
+            JanasCalibrationAction::Keep,
+        ] {
+            assert_eq!(action.method(), "POST");
+        }
+        assert_eq!(JanasCalibrationAction::Start.path(), "");
+        assert_eq!(JanasCalibrationAction::Retune.path(), "/retune");
+        assert_eq!(JanasCalibrationAction::Stop.path(), "/stop");
+        assert_eq!(JanasCalibrationAction::Keep.path(), "/keep");
+    }
+
+    #[test]
+    fn calibration_state_parses_server_json_and_clamps_ranges() {
+        let full = parse_calibration_state(
+            r#"{
+                "tuned": 2,
+                "running": true,
+                "fraction": 0.625,
+                "seconds": 91.5,
+                "kind": "drafts",
+                "devices": "CPU + GPU",
+                "threads": 12,
+                "loading": true,
+                "long": false,
+                "hardware": "changed",
+                "changes": "gpu: driver 1 -> 2",
+                "eco_cost": {"prompt": 0.25, "reply": 0.1},
+                "error": "none"
+            }"#,
+        )
+        .expect("valid calibration state");
+        assert_eq!(full.tuned, 2);
+        assert!(full.running);
+        assert!(full.loading);
+        assert_eq!(full.kind.as_deref(), Some("drafts"));
+        assert_eq!(full.devices, "CPU + GPU");
+        assert_eq!(full.threads, 12);
+        assert_eq!(full.hardware, "changed");
+        assert_eq!(full.changes, "gpu: driver 1 -> 2");
+        assert_eq!(full.eco_cost.prompt, 0.25);
+        assert_eq!(full.eco_cost.reply, 0.1);
+
+        let minimal = parse_calibration_state(
+            r#"{"tuned": 9, "fraction": 2.5, "seconds": -4, "threads": -1}"#,
+        )
+        .expect("minimal calibration state");
+        assert_eq!(minimal.tuned, 2);
+        assert_eq!(minimal.fraction, 1.0);
+        assert_eq!(minimal.seconds, 0.0);
+        assert_eq!(minimal.threads, 0);
+        assert_eq!(minimal.hardware, "unknown");
+        assert_eq!(minimal.eco_cost.prompt, -1.0);
+        assert_eq!(minimal.eco_cost.reply, -1.0);
+        assert!(parse_calibration_state("  ").is_err());
+        assert!(parse_calibration_state("not json").is_err());
+    }
+
+    #[test]
+    fn calibration_http_errors_are_actionable() {
+        let old = calibration_http_error(reqwest::StatusCode::NOT_FOUND, "");
+        assert!(old.to_string().contains("calibration routes"));
+        let auth = calibration_http_error(reqwest::StatusCode::UNAUTHORIZED, "");
+        assert!(auth.to_string().contains("Restart Janas"));
+        let server = calibration_http_error(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"message":"the model is busy"}}"#,
+        );
+        assert!(server.to_string().contains("the model is busy"));
+        assert_eq!(
+            calibration_error_text(r#"{"message": "plain message"}"#),
+            "plain message"
+        );
+        assert_eq!(calibration_error_text("plain body"), "plain body");
     }
 }
 

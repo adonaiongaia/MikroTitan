@@ -2124,6 +2124,13 @@ export function ChatView({
         engineRunning={engine.snapshot.pid !== null}
         engineBusy={engine.busy}
         engineStatus={engine.snapshot.status}
+        janasCalibrationReady={
+          engine.active?.kind === "janas" &&
+          engine.active.pid !== null &&
+          engine.snapshot.pid !== null &&
+          engine.snapshot.status === "ready"
+        }
+        janasCalibrationSupported={engine.active?.calibration_supported === true}
         adapterWarning={engine.adapterWarning}
         onDismissAdapterWarning={engine.clearAdapterWarning}
         onOpenEngineSetup={onOpenSettings}

@@ -40,6 +40,37 @@ export interface ActiveEngineInfo {
   adapter: string;
   warning: string | null;
   started_at_ms: number;
+  /** True when the running build advertises Janas calibration routes. */
+  calibration_supported?: boolean;
+}
+
+/** State returned by Janas's `/janas/calibration` routes. */
+export interface JanasCalibrationState {
+  /** 0 never calibrated, 1 partly, 2 done. */
+  tuned: number;
+  running: boolean;
+  /** Progress of the running calibration, from 0 to 1. */
+  fraction: number;
+  seconds: number;
+  /** The pass being measured: replies, drafts, prompts or short turns. */
+  kind: string | null;
+  devices: string;
+  threads: number;
+  /** True while calibration waits for the expert cache to load. */
+  loading: boolean;
+  /** True when this model may take tens of minutes to calibrate. */
+  long: boolean;
+  /** Whether the machine matches the tuning profile. */
+  hardware: "same" | "changed" | "unknown" | string;
+  /** What changed since tuning, one change per line. */
+  changes: string;
+  /** Extra cost of running without the GPU, as fractions; -1 is unmeasured. */
+  eco_cost: {
+    prompt: number;
+    reply: number;
+  };
+  /** The last calibration failure, empty when there is none. */
+  error: string;
 }
 
 export interface EngineTelemetry {

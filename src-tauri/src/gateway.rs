@@ -2027,6 +2027,7 @@ mod tests {
             adapter: "test".into(),
             warning: None,
             started_at_ms: 0,
+            calibration_supported: false,
         };
         let backend = GatewayBackend::from(&info);
         assert_eq!(backend.model.as_deref(), Some("qwen"));

@@ -4,6 +4,16 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [0.3.6] - 2026-12-19
+
+### Added
+
+- **Explicit Janas machine calibration.** Engine Settings → **Machine calibration** uses `janas-server`'s own `GET`/`POST /janas/calibration`, `/retune`, `/stop` and `/keep` routes to measure and save the fastest threads and devices for the active model. It is available only when Janas is Ready and the probed build advertises `--calibrate`; that flag is checked in `--help` and never passed at launch. The card polls status only, shows the tuning state, progress, current pass, devices, threads and elapsed time, offers **Calibrate**, **Continue calibration** or **Retune** as fits the saved progress, and has **Stop** while running. When Janas reports that hardware changed, the card lists the changes and offers **Retune** or **Keep current tuning**. Starting or retuning is blocked while a chat or agent reply is streaming; chat, agent and gateway requests wait while calibration runs. Nothing starts automatically at startup. New commands: `get_janas_calibration`, `start_janas_calibration`, `stop_janas_calibration` and `accept_janas_calibration_hardware`; the backend sends the launch API key to the loopback routes and never exposes it to the webview. Active engine info adds `calibration_supported`.
+
+### Documentation
+
+- **The README covers the 0.3.6 calibration card.** Release and build examples now name 0.3.6, the highlights and Engine Settings section describe the explicit calibration action, progress, stop, hardware-change banner, manual placement note and waiting rules, the source tree and IPC table list the calibration helpers, card and four commands, and the verification summary records the 0.3.6 artifact and checks.
+
 ## [0.3.5] - 2026-12-16
 
 ### Fixed
