@@ -25,6 +25,7 @@ export type ShortcutId =
   | "toggle-agent"
   | "toggle-internet"
   | "open-shortcuts"
+  | "symbol-search"
   | "toggle-sessions"
   | "toggle-engine"
   | "dismiss"
@@ -125,6 +126,15 @@ export const SHORTCUTS: ShortcutDefinition[] = [
     category: "Chat & Composer",
     label: "Keyboard shortcuts",
     description: "Open this cheat sheet. Press ? outside a text field.",
+  },
+  {
+    id: "symbol-search",
+    variants: [{ key: "o", mod: true, shift: true }],
+    category: "Panels & Drawers",
+    label: "Symbol search",
+    description:
+      "Search workspace symbols or open a file outline, then insert a reference into the draft.",
+    allowInInput: true,
   },
   {
     id: "toggle-sessions",

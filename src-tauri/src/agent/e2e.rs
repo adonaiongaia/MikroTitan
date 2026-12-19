@@ -276,6 +276,7 @@ fn execute_headless_with_recorder(
             conversation_id: &request.conversation_id,
             recorder,
             knowledge: None,
+            symbols: None,
             knowledge_sources: Default::default(),
             run_state: PinnedRunState::default(),
             guards: AgentGuards::default(),

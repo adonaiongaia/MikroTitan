@@ -29,6 +29,7 @@ import type { AgentHandoffInfo, WhisperStatus } from "../../types";
 import { Button } from "../ui/Button";
 import { ProgressBar } from "../ui/ProgressBar";
 import { GitBadge } from "./GitDrawer";
+import { SymbolsBadge } from "./SymbolsDrawer";
 import {
   ContextBreakdownPopover,
   type ContextBreakdownCategory,
@@ -113,6 +114,10 @@ interface ComposerProps {
   gitBadge?: { branch: string; changes: number } | null;
   /** Opens the Git drawer from the workspace row. */
   onOpenGit?: () => void;
+  /** Indexed symbol count and spinner state for the pinned workspace. */
+  symbolsBadge?: { count: number; indexing: boolean } | null;
+  /** Opens the symbol search drawer from the workspace row. */
+  onOpenSymbols?: () => void;
   onPickProject: () => void;
   onClearProject: () => void;
   activity: string | null;
@@ -180,6 +185,8 @@ export function Composer({
   workspaceLocked,
   gitBadge,
   onOpenGit,
+  symbolsBadge,
+  onOpenSymbols,
   onPickProject,
   onClearProject,
   activity,
@@ -996,6 +1003,13 @@ export function Composer({
                   branch={gitBadge.branch}
                   changes={gitBadge.changes}
                   onClick={onOpenGit}
+                />
+              ) : null}
+              {onOpenSymbols && symbolsBadge ? (
+                <SymbolsBadge
+                  count={symbolsBadge.count}
+                  indexing={symbolsBadge.indexing}
+                  onClick={onOpenSymbols}
                 />
               ) : null}
               {workspaceLocked ? (

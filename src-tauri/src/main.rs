@@ -34,6 +34,7 @@ mod rag;
 mod sandbox;
 mod schedules;
 mod settings;
+mod symbols;
 mod system;
 mod updater;
 mod util;
@@ -254,6 +255,98 @@ async fn stream_chat(
     // unload rule does not stop an engine the user just finished using.
     schedules.note_user_activity();
     result
+}
+
+// ---------------------------------------------------------------------------
+// Local codebase symbol index
+// ---------------------------------------------------------------------------
+
+/// Index (or incrementally refresh) a workspace's symbols on the blocking
+/// pool and stream `symbols://index-progress` to the composer pill and drawer.
+#[tauri::command(rename_all = "snake_case")]
+async fn symbols_index_workspace(
+    app: AppHandle,
+    store: State<'_, Arc<symbols::SymbolIndexStore>>,
+    workspace_path: String,
+    force: bool,
+) -> AppResult<symbols::SymbolIndexStats> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let progress = |event: symbols::SymbolIndexProgress| {
+            let _ = app.emit(symbols::PROGRESS_EVENT, event);
+        };
+        let stats = store.index_workspace(&workspace_path, force, Some(&progress))?;
+        if let Err(error) = store.watch_workspace(&workspace_path) {
+            eprintln!("Could not watch the workspace for symbol changes: {error}");
+        }
+        Ok::<_, AppError>(stats)
+    })
+    .await
+    .map_err(|err| AppError::message(format!("Symbol indexing stopped: {err}")))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn symbols_search(
+    store: State<'_, Arc<symbols::SymbolIndexStore>>,
+    workspace_path: String,
+    query: String,
+    kind: Option<String>,
+    limit: Option<usize>,
+) -> AppResult<Vec<symbols::SymbolEntry>> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.search_symbols(&workspace_path, &query, kind.as_deref(), limit)
+    })
+    .await
+    .map_err(|err| AppError::message(format!("The symbol search stopped: {err}")))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn symbols_file_outline(
+    store: State<'_, Arc<symbols::SymbolIndexStore>>,
+    workspace_path: String,
+    file_path: String,
+) -> AppResult<Vec<symbols::SymbolEntry>> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.get_file_outline(&workspace_path, &file_path)
+    })
+    .await
+    .map_err(|err| AppError::message(format!("The outline task stopped: {err}")))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn symbols_repo_map(
+    store: State<'_, Arc<symbols::SymbolIndexStore>>,
+    workspace_path: String,
+    max_tokens: Option<usize>,
+) -> AppResult<String> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.get_repo_map(&workspace_path, max_tokens))
+        .await
+        .map_err(|err| AppError::message(format!("The repo map task stopped: {err}")))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn symbols_clear_cache(
+    store: State<'_, Arc<symbols::SymbolIndexStore>>,
+    workspace_path: String,
+) -> AppResult<()> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.clear_cache(&workspace_path))
+        .await
+        .map_err(|err| AppError::message(format!("The symbol cache clear stopped: {err}")))?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn symbols_unwatch_workspace(
+    store: State<'_, Arc<symbols::SymbolIndexStore>>,
+    workspace_path: String,
+) -> AppResult<()> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.unwatch_workspace(&workspace_path))
+        .await
+        .map_err(|err| AppError::message(format!("The symbol watcher stop failed: {err}")))?
 }
 
 // ---------------------------------------------------------------------------
@@ -788,6 +881,18 @@ fn main() {
             // a roaming profile or a synced home never copies an index of the
             // user's documents to another machine.
             let knowledge = Arc::new(KnowledgeStore::load(local_data_dir.join("knowledge")));
+            // The tree-sitter symbol cache lives beside the vault in the local
+            // data directory; reopening a workspace loads it in milliseconds.
+            let symbol_store = Arc::new(
+                symbols::SymbolIndexStore::new(local_data_dir.join("symbol-cache"))
+                    .with_progress_sink({
+                        let app = app.handle().clone();
+                        move |event| {
+                            let _ = app.emit(symbols::PROGRESS_EVENT, event);
+                        }
+                    }),
+            );
+            app.manage(symbol_store.clone());
             // Benchmark suites live beside the chats in the local data dir so
             // a roaming profile never copies hardware measurements between
             // machines with different drives.
@@ -818,9 +923,10 @@ fn main() {
             app.manage(Arc::new(DownloadManager::new()));
             app.manage(Arc::new(whisper::WhisperManager::new()));
             app.manage(Arc::new(native_audio::NativeAudioCapture::new()));
-            let agent_manager = Arc::new(agent::AgentManager::with_checkpoints(
-                data_dir.join("agent-checkpoints"),
-            ));
+            let agent_manager = Arc::new(
+                agent::AgentManager::with_checkpoints(data_dir.join("agent-checkpoints"))
+                    .with_symbols(symbol_store.clone()),
+            );
             let approvals = Arc::new(agent::ApprovalRuleStore::load(
                 data_dir.join("agent-approvals.json"),
             ));
@@ -959,6 +1065,12 @@ fn main() {
             chat_restore_backup,
             chat_store_gc,
             chat_store_stats,
+            symbols_index_workspace,
+            symbols_search,
+            symbols_file_outline,
+            symbols_repo_map,
+            symbols_clear_cache,
+            symbols_unwatch_workspace,
             memory_list,
             save_to_memory_bank,
             memory_update,

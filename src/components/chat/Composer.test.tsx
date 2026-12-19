@@ -6,6 +6,7 @@ import {
   HANDOFF_RESUME_PROMPT,
   handoffBannerState,
 } from "../../lib/handoff";
+import { shortcutLabel } from "../../lib/shortcuts";
 import type { AgentHandoffInfo, AgentRunStatus } from "../../types";
 import { Composer } from "./Composer";
 
@@ -125,5 +126,34 @@ describe("Composer handoff banner", () => {
     expect(html).toContain("detected in");
     expect(html).toContain("Resume from handoff");
     expect(html).not.toContain("Retry from handoff");
+  });
+});
+
+describe("Composer symbols pill", () => {
+  it("shows the indexed symbol count beside the workspace path", () => {
+    const html = renderToStaticMarkup(
+      <Composer
+        {...baseProps}
+        symbolsBadge={{ count: 42, indexing: false }}
+        onOpenSymbols={() => undefined}
+      />,
+    );
+    expect(html).toContain("Symbols");
+    expect(html).toContain("42");
+    expect(html).toContain("Symbols · 42 indexed");
+    expect(html).toContain(shortcutLabel("symbol-search"));
+  });
+
+  it("shows an indexing placeholder while the workspace is parsed", () => {
+    const html = renderToStaticMarkup(
+      <Composer
+        {...baseProps}
+        symbolsBadge={{ count: 42, indexing: true }}
+        onOpenSymbols={() => undefined}
+      />,
+    );
+    expect(html).toContain("Indexing workspace symbols");
+    expect(html).toContain("…");
+    expect(html).not.toContain("Symbols · 42 indexed");
   });
 });

@@ -81,6 +81,8 @@ import type {
   SearchRequest,
   SetupReport,
   StorageBenchmark,
+  SymbolEntry,
+  SymbolIndexStats,
   Telemetry,
   TranscriptionResult,
   WebSearchResponse,
@@ -122,6 +124,7 @@ export const Events = {
   agentError: "agent:error",
   agentNotice: "agent:notice",
   ragIndexProgress: "rag://index-progress",
+  symbolIndexProgress: "symbols://index-progress",
   chatRagSources: "chat://rag-sources",
   appUpdateProgress: "app://update-progress",
   appUpdateAvailable: "app://update-available",
@@ -639,4 +642,41 @@ export const api = {
     invoke<string[]>("agent_forget_approval_rule", { workspace, command }),
   clearApprovalRules: (workspace: string) =>
     invoke<string[]>("agent_clear_approval_rules", { workspace }),
+
+  /** Index or incrementally refresh one workspace's symbols. */
+  symbolsIndexWorkspace: (workspacePath: string, force = false) =>
+    invoke<SymbolIndexStats>("symbols_index_workspace", {
+      workspace_path: workspacePath,
+      force,
+    }),
+  symbolsSearch: (
+    workspacePath: string,
+    query: string,
+    kind?: string,
+    limit?: number,
+  ) =>
+    invoke<SymbolEntry[]>("symbols_search", {
+      workspace_path: workspacePath,
+      query,
+      kind: kind ?? null,
+      limit: limit ?? null,
+    }),
+  symbolsFileOutline: (workspacePath: string, filePath: string) =>
+    invoke<SymbolEntry[]>("symbols_file_outline", {
+      workspace_path: workspacePath,
+      file_path: filePath,
+    }),
+  symbolsRepoMap: (workspacePath: string, maxTokens?: number) =>
+    invoke<string>("symbols_repo_map", {
+      workspace_path: workspacePath,
+      max_tokens: maxTokens ?? null,
+    }),
+  symbolsClearCache: (workspacePath: string) =>
+    invoke<void>("symbols_clear_cache", {
+      workspace_path: workspacePath,
+    }),
+  symbolsUnwatchWorkspace: (workspacePath: string) =>
+    invoke<void>("symbols_unwatch_workspace", {
+      workspace_path: workspacePath,
+    }),
 };

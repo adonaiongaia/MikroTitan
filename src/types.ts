@@ -2131,3 +2131,53 @@ export interface GitBranchList {
   detached: boolean;
   branches: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Tree-sitter symbol index
+// ---------------------------------------------------------------------------
+
+export type SymbolKind =
+  | "function"
+  | "method"
+  | "struct"
+  | "class"
+  | "enum"
+  | "trait"
+  | "interface"
+  | "type_alias"
+  | "constant"
+  | "module";
+
+export interface SymbolEntry {
+  name: string;
+  qualified_name: string;
+  kind: SymbolKind;
+  /** Workspace-relative path with forward slashes. */
+  file_path: string;
+  /** 1-based first line of the definition. */
+  start_line: number;
+  /** 1-based last line of the definition. */
+  end_line: number;
+  /** Single-line declaration header, never the body. */
+  signature: string;
+  doc_comment: string | null;
+}
+
+export interface SymbolIndexStats {
+  workspace_root: string;
+  files_total: number;
+  files_indexed: number;
+  files_unchanged: number;
+  files_removed: number;
+  symbol_count: number;
+  elapsed_ms: number;
+  from_cache: boolean;
+}
+
+export interface SymbolIndexProgress {
+  workspace_root: string;
+  indexed_files: number;
+  total_files: number;
+  symbol_count: number;
+  phase: "scanning" | "indexing" | "writing" | "done" | string;
+}

@@ -44,6 +44,7 @@ use crate::{
     rag::{self, KnowledgeStore},
     sandbox::SandboxMode,
     settings::SettingsStore,
+    symbols::{SymbolEntry, SymbolIndexStore, SymbolKind},
     util::truncate_line,
 };
 
@@ -1254,6 +1255,9 @@ struct AgentState {
 pub struct AgentManager {
     state: Mutex<AgentState>,
     checkpoints: Option<Arc<CheckpointStore>>,
+    /// Shared tree-sitter symbol index used by `search_symbols`, the file
+    /// outline tool and incremental refresh after edits and undo.
+    symbols: Option<Arc<SymbolIndexStore>>,
 }
 
 impl AgentManager {
@@ -1261,7 +1265,17 @@ impl AgentManager {
         Self {
             state: Mutex::new(AgentState::default()),
             checkpoints: Some(Arc::new(CheckpointStore::new(root))),
+            symbols: None,
         }
+    }
+
+    pub fn with_symbols(mut self, symbols: Arc<SymbolIndexStore>) -> Self {
+        self.symbols = Some(symbols);
+        self
+    }
+
+    fn symbol_store(&self) -> Option<Arc<SymbolIndexStore>> {
+        self.symbols.clone()
     }
 
     fn checkpoint_store(&self) -> Option<Arc<CheckpointStore>> {
@@ -1571,6 +1585,7 @@ pub async fn agent_start(
     let prepared = prepare_agent_run(&app, &manager, &supervisor, &store, &approvals, &request).await?;
     let app_for_run = app.clone();
     let manager_for_run = manager.clone();
+    let symbols = manager.symbol_store();
     tauri::async_runtime::spawn(async move {
         let _ = run_agent(
             app_for_run,
@@ -1580,6 +1595,7 @@ pub async fn agent_start(
             prepared.checkpoint_setup,
             prepared.config,
             knowledge,
+            symbols,
             request,
             None,
         )
@@ -1605,6 +1621,7 @@ pub async fn spawn_unattended_run(
 ) -> AppResult<tauri::async_runtime::JoinHandle<AgentRunSummary>> {
     let prepared = prepare_agent_run(app, &manager, &supervisor, &store, &approvals, &request).await?;
     let app = app.clone();
+    let symbols = manager.symbol_store();
     Ok(tauri::async_runtime::spawn(async move {
         run_agent(
             app,
@@ -1614,6 +1631,7 @@ pub async fn spawn_unattended_run(
             prepared.checkpoint_setup,
             prepared.config,
             knowledge,
+            symbols,
             request,
             Some(observer),
         )
@@ -1808,6 +1826,15 @@ async fn undo_scope(
             if outcome.complete {
                 manager.forget_journal(&run_id);
             }
+            if let (Some(workspace), Some(symbols)) = (undo_workspace.as_ref(), manager.symbol_store())
+            {
+                let files: Vec<String> = outcome
+                    .files
+                    .iter()
+                    .map(|file| file.path.clone())
+                    .collect();
+                refresh_symbols_for_undo(&symbols, workspace, files).await;
+            }
             return Ok(outcome);
         }
         if store.has_record(&run_id) {
@@ -1835,6 +1862,11 @@ async fn undo_scope(
             "No undo checkpoint is available for that run.",
         ));
     };
+    let journal_paths: Vec<String> = journal
+        .summaries()
+        .into_iter()
+        .map(|change| change.path)
+        .collect();
     let completion = journal.clone();
     let result = tauri::async_runtime::spawn_blocking(move || match scope {
         UndoScope::All => journal.undo_all(),
@@ -1856,7 +1888,31 @@ async fn undo_scope(
     if completion.pending_count() == 0 {
         manager.forget_journal(&run_id);
     }
+    if let (Some(workspace), Some(symbols)) = (journal_workspace.as_ref(), manager.symbol_store())
+    {
+        refresh_symbols_for_undo(&symbols, workspace, journal_paths).await;
+    }
     Ok(outcome)
+}
+
+/// Refresh each restored or deleted file after an undo without re-walking the
+/// workspace. A missing path removes its old symbols from the index.
+async fn refresh_symbols_for_undo(
+    symbols: &Arc<SymbolIndexStore>,
+    workspace: &Path,
+    files: Vec<String>,
+) {
+    if files.is_empty() {
+        return;
+    }
+    let store = Arc::clone(symbols);
+    let workspace = workspace.to_string_lossy().to_string();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        for file in files {
+            let _ = store.reindex_single_file(&workspace, &file);
+        }
+    })
+    .await;
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2116,6 +2172,8 @@ fn duplicate_epoch(tool: &str, calls: &CallGuard) -> u64 {
         "read_file"
         | "search_files"
         | "list_directory"
+        | "search_symbols"
+        | "get_file_outline"
         | "search_knowledge_base"
         | "explore_codebase"
         | "review_diff" => calls.mutation_epoch,
@@ -2380,6 +2438,9 @@ struct RunContext<'a> {
     /// Present for every run; the `search_knowledge_base` tool is only offered
     /// when the chat actually has collections attached.
     knowledge: Option<&'a Arc<KnowledgeStore>>,
+    /// Shared tree-sitter symbol index. Present for workspace runs; the tools
+    /// index the workspace on demand when no cache exists yet.
+    symbols: Option<&'a Arc<SymbolIndexStore>>,
     knowledge_sources: KnowledgeSources,
     /// Objective, checklist and recent observations pinned across compaction.
     run_state: PinnedRunState,
@@ -2567,6 +2628,7 @@ async fn run_agent(
     checkpoint_setup: CheckpointSetup,
     config: AgentRuntimeConfig,
     knowledge: Arc<KnowledgeStore>,
+    symbols: Option<Arc<SymbolIndexStore>>,
     request: AgentRequest,
     observer: Option<AgentEventObserver>,
 ) -> AgentRunSummary {
@@ -2598,6 +2660,7 @@ async fn run_agent(
         conversation_id: &conversation_id,
         recorder: recorder.clone(),
         knowledge: Some(&knowledge),
+        symbols: symbols.as_ref(),
         knowledge_sources: KnowledgeSources::default(),
         run_state: PinnedRunState::default(),
         guards: AgentGuards::default(),
@@ -2743,6 +2806,30 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
     }
 
     let mut base_system = build_system_prompt(request, workspace.as_deref(), instructions.as_ref());
+    // A pinned, indexed workspace gets a compact repo map. It is optional
+    // context: an unindexed workspace is indexed on demand and a tight context
+    // window drops the map before the operating rules.
+    let repo_map = if let (Some(root), Some(symbols)) = (workspace.as_deref(), context.symbols) {
+        let store = Arc::clone(symbols);
+        let root_path = root.to_path_buf();
+        tauri::async_runtime::spawn_blocking(move || -> Option<String> {
+            let workspace = root_path.to_string_lossy().to_string();
+            if !store.is_indexed(&workspace) {
+                let _ = store.index_workspace(&workspace, false, None);
+            }
+            if let Err(error) = store.watch_workspace(&workspace) {
+                eprintln!("Could not watch the workspace for symbol changes: {error}");
+            }
+            store
+                .repo_map_for_root(&root_path, Some(REPO_MAP_PROMPT_TOKENS))
+                .ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
     let mut messages: Vec<Value> =
         vec![json!({ "role": "system", "content": base_system.clone() })];
     let mut compaction = CompactionState::default();
@@ -2765,6 +2852,21 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
     // already exceed the engine window. The current goal and system prompt stay,
     // and pinned history is never dropped.
     let history_budget = (context.config.context_window as f32 * 0.85) as usize;
+    // The repo map is optional context. If adding it would push the first
+    // request past the budget (counting tool schemas and history), drop the
+    // map before trimming any conversation turns.
+    if let Some(map) = repo_map.as_deref() {
+        let candidate = inject_symbol_repo_map(&base_system, map, context.config.context_window);
+        if candidate != base_system {
+            let original = messages[0]["content"].clone();
+            messages[0]["content"] = json!(candidate);
+            if account_tokens(&messages, &tools) <= history_budget {
+                base_system = candidate;
+            } else {
+                messages[0]["content"] = original;
+            }
+        }
+    }
     while messages.len() > 2 && account_tokens(&messages, &tools) > history_budget {
         if !drop_oldest_unpinned(&mut messages) {
             break;
@@ -4096,7 +4198,29 @@ async fn summarize(
 
 /// The tool descriptions explain how the context-isolated sub-agents work;
 /// the prompt has to explain when to reach for them.
-const SUBAGENT_TOOL_RULES: &str = "\n- After you edit code, verify it with `verify_changes` before claiming it works: omit `command` to run the workspace's detected build/test check, or pass the exact command. A FAIL means the task is not done — fix the cause and verify again. Skip it for documentation-only edits or when the workspace has no check.\n- Before your final answer on a non-trivial code change, call `review_diff` and fix what it flags (unfinished TODOs, debug output, missed requirements), then verify again. Skip it for questions and trivial edits.";
+const SUBAGENT_TOOL_RULES: &str = "\n- Locate code with `search_symbols` and `get_file_outline` before reading whole files: they return definitions with exact `file:start-end` line ranges for `read_file`.\n- After you edit code, verify it with `verify_changes` before claiming it works: omit `command` to run the workspace's detected build/test check, or pass the exact command. A FAIL means the task is not done — fix the cause and verify again. Skip it for documentation-only edits or when the workspace has no check.\n- Before your final answer on a non-trivial code change, call `review_diff` and fix what it flags (unfinished TODOs, debug output, missed requirements), then verify again. Skip it for questions and trivial edits.";
+
+/// Token budget for the repo map injected into the agent's system prompt.
+const REPO_MAP_PROMPT_TOKENS: usize = 800;
+/// Prefix that labels the injected symbol overview.
+const REPO_MAP_HEADING: &str = "Repository symbol map (read-only overview; call search_symbols or get_file_outline for details):";
+
+/// Append the repo map only when the resulting system prompt still fits inside
+/// half the context window. A tight window drops the map first, keeping the
+/// operating rules and workspace instructions intact.
+fn inject_symbol_repo_map(base: &str, map: &str, context_window: usize) -> String {
+    let map = map.trim();
+    if map.is_empty() {
+        return base.to_string();
+    }
+    let candidate = format!("{base}\n\n{REPO_MAP_HEADING}\n{map}");
+    let limit = (context_window / 2).max(400);
+    if estimate_tokens(&candidate) > limit {
+        base.to_string()
+    } else {
+        candidate
+    }
+}
 
 fn build_system_prompt(
     request: &AgentRequest,
@@ -4241,6 +4365,36 @@ fn workspace_tools(has_workspace: bool, web_search: bool, knowledge: bool) -> Ve
                         "path": { "type": "string", "description": "File path relative to the workspace root." },
                         "start_line": { "type": "integer", "description": "First line to return (1-based)." },
                         "end_line": { "type": "integer", "description": "Last line to return, inclusive." }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "search_symbols",
+                "description": "Find code definitions (functions, methods, structs, classes, enums, traits, interfaces, type aliases, constants and modules) by name. Returns one line per match as `file_path:start_line-end_line | kind | signature`. Prefer it before grepping or reading whole files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Symbol name or part of a name, for example `switch_engine` or `EngineSupervisor`." },
+                        "kind": { "type": "string", "description": "Optional kind filter: function, method, struct, class, enum, trait, interface, type_alias, constant or module." },
+                        "limit": { "type": "integer", "description": "Maximum matches to return, 1 to 50. Defaults to 25." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "get_file_outline",
+                "description": "List every indexed definition in one workspace file with its line range and declaration header. Use it to pick exact start_line/end_line values for read_file instead of reading a whole file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "File path relative to the workspace root." }
                     },
                     "required": ["path"]
                 }
@@ -4542,7 +4696,12 @@ fn approval_decision_for(
 fn is_path_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "read_file" | "write_file" | "edit_file" | "list_directory" | "search_files"
+        "read_file"
+            | "write_file"
+            | "edit_file"
+            | "list_directory"
+            | "search_files"
+            | "get_file_outline"
     )
 }
 
@@ -4863,8 +5022,8 @@ fn irreversible_command_text(command: &str) -> Option<&'static str> {
 
 fn classify_risk(tool: &str, mcp: Option<&Arc<Mutex<McpRuntime>>>) -> Risk {
     match tool {
-        "read_file" | "list_directory" | "search_files" | "web_search" | "explore_codebase"
-        | "review_diff" => Risk::ReadOnly,
+        "read_file" | "list_directory" | "search_files" | "search_symbols"
+        | "get_file_outline" | "web_search" | "explore_codebase" | "review_diff" => Risk::ReadOnly,
         "write_file" | "edit_file" => Risk::Mutating,
         // verify_changes runs a shell command, so it inherits run_command's
         // approval tier. Its inner loop can only run that one command.
@@ -5049,6 +5208,14 @@ async fn execute_read_only_tool(
                 .await
                 .map_err(|error| format!("The search task stopped: {error}"))?
         }
+        "search_symbols" => {
+            let root = require_workspace(workspace)?;
+            search_symbols_tool(context, root, arguments).await
+        }
+        "get_file_outline" => {
+            let root = require_workspace(workspace)?;
+            get_file_outline_tool(context, root, arguments).await
+        }
         "search_knowledge_base" => {
             let Some(knowledge) = context.knowledge else {
                 return Err("The knowledge vault is not available in this run.".into());
@@ -5083,9 +5250,132 @@ async fn execute_read_only_tool(
             Ok(text)
         }
         _ => Err(format!(
-            "The read-only tool path cannot call `{tool}`. Only list_directory, search_files, read_file and search_knowledge_base are allowed."
+            "The read-only tool path cannot call `{tool}`. Only list_directory, search_files, search_symbols, get_file_outline, read_file and search_knowledge_base are allowed."
         )),
     }
+}
+
+/// Find definitions by name through the shared symbol index. An unindexed
+/// workspace is indexed on demand, so the tool works on a fresh chat.
+async fn search_symbols_tool(
+    context: &RunContext<'_>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<String, String> {
+    let query = string_arg(arguments, "query")?.to_string();
+    let kind = arguments
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(raw) = kind.as_deref() {
+        if SymbolKind::parse(raw).is_none() {
+            return Err(format!(
+                "Unknown symbol kind \"{raw}\". Use one of: {}.",
+                SymbolKind::all_names()
+            ));
+        }
+    }
+    let limit = arguments
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|value| value.clamp(1, 50) as usize)
+        .unwrap_or(25);
+    let Some(symbols) = context.symbols else {
+        return Err("The symbol index is not available in this run.".into());
+    };
+    let store = Arc::clone(symbols);
+    let workspace = root.to_string_lossy().to_string();
+    let query_for_search = query.clone();
+    let entries = tauri::async_runtime::spawn_blocking(move || {
+        store.search_symbols(&workspace, &query_for_search, kind.as_deref(), Some(limit))
+    })
+    .await
+    .map_err(|error| format!("The symbol search task stopped: {error}"))?
+    .map_err(|error| error.to_string())?;
+    if entries.is_empty() {
+        return Ok(format!("No symbols matched \"{query}\" in this workspace."));
+    }
+    Ok(format_symbol_list(&entries))
+}
+
+fn format_symbol_list(entries: &[SymbolEntry]) -> String {
+    entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}:{}-{} | {} | {}",
+                entry.file_path,
+                entry.start_line,
+                entry.end_line,
+                entry.kind.as_str(),
+                entry.signature
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// List a single file's definitions with exact line ranges for `read_file`.
+async fn get_file_outline_tool(
+    context: &RunContext<'_>,
+    root: &Path,
+    arguments: &Value,
+) -> Result<String, String> {
+    let path = string_arg(arguments, "path")?;
+    let Some(symbols) = context.symbols else {
+        return Err("The symbol index is not available in this run.".into());
+    };
+    let store = Arc::clone(symbols);
+    let workspace = root.to_string_lossy().to_string();
+    let file_path = path.to_string();
+    let entries = tauri::async_runtime::spawn_blocking(move || {
+        store.get_file_outline(&workspace, &file_path)
+    })
+    .await
+    .map_err(|error| format!("The outline task stopped: {error}"))?
+    .map_err(|error| error.to_string())?;
+    if entries.is_empty() {
+        return Ok(format!(
+            "No indexed symbols in {path}. The file may be unsupported, empty or not indexed."
+        ));
+    }
+    let mut output = format!("Outline of {path}:\n");
+    for entry in &entries {
+        output.push_str(&format!(
+            "{}-{} | {} | {}\n",
+            entry.start_line,
+            entry.end_line,
+            entry.kind.as_str(),
+            entry.signature
+        ));
+    }
+    Ok(output.trim_end().to_string())
+}
+
+/// Refresh one edited file's symbols without walking the workspace.
+async fn refresh_symbol_for_edit(
+    context: &RunContext<'_>,
+    root: &Path,
+    arguments: &Value,
+) {
+    let Some(symbols) = context.symbols else {
+        return;
+    };
+    let Some(raw) = arguments.get("path").and_then(Value::as_str) else {
+        return;
+    };
+    if raw.trim().is_empty() {
+        return;
+    }
+    let store = Arc::clone(symbols);
+    let workspace = root.to_string_lossy().to_string();
+    let relative = raw.to_string();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = store.reindex_single_file(&workspace, &relative);
+    })
+    .await;
 }
 
 /// Tools the exploration sub-agent may use. Kept as a slice so the whitelist
@@ -5094,6 +5384,8 @@ const EXPLORE_SUBAGENT_TOOLS: &[&str] = &[
     "read_file",
     "list_directory",
     "search_files",
+    "search_symbols",
+    "get_file_outline",
     "search_knowledge_base",
 ];
 
@@ -5105,7 +5397,7 @@ fn subagent_allowed(allowed: &[&str], tool: &str, knowledge_available: bool) -> 
 }
 
 fn subagent_base_prompt() -> String {
-    "You are a read-only codebase exploration sub-agent working inside a pinned workspace. You cannot edit files, write files, run shell commands, call MCP tools, or start another sub-agent. Use only list_directory, search_files, read_file and, when available, search_knowledge_base.\n\n".to_string()
+    "You are a read-only codebase exploration sub-agent working inside a pinned workspace. You cannot edit files, write files, run shell commands, call MCP tools, or start another sub-agent. Use only search_symbols and get_file_outline to locate definitions and line ranges, list_directory, search_files, read_file and, when available, search_knowledge_base.\n\n".to_string()
         + "Answer the outer agent's question by searching narrowly and reading only the ranges you need. Keep raw file contents and grep dumps out of your answer. Return ONLY a concise report in this shape:\nFindings:\n- <concise fact> — `relative/path:line` (and line range when useful)\nRelevant files:\n- `relative/path:line`\nOpen questions:\n- <anything unresolved, or \"none\">\n"
 }
 
@@ -5485,7 +5777,12 @@ async fn execute_subagent_tool(
     arguments: &Value,
 ) -> Result<String, String> {
     match tool {
-        "read_file" | "list_directory" | "search_files" | "search_knowledge_base" => {
+        "read_file"
+        | "list_directory"
+        | "search_files"
+        | "search_symbols"
+        | "get_file_outline"
+        | "search_knowledge_base" => {
             execute_read_only_tool(context, Some(root), tool, arguments).await
         }
         "run_command" => {
@@ -5845,16 +6142,29 @@ async fn execute_tool(
     remaining_context: usize,
 ) -> Result<String, String> {
     match tool {
-        "read_file" | "list_directory" | "search_files" | "search_knowledge_base" => {
+        "read_file"
+        | "list_directory"
+        | "search_files"
+        | "search_symbols"
+        | "get_file_outline"
+        | "search_knowledge_base" => {
             execute_read_only_tool(context, workspace, tool, arguments).await
         }
         "write_file" => {
             let root = require_workspace(workspace)?;
-            write_file(root, arguments, context.journal).await
+            let result = write_file(root, arguments, context.journal).await;
+            if result.is_ok() {
+                refresh_symbol_for_edit(context, root, arguments).await;
+            }
+            result
         }
         "edit_file" => {
             let root = require_workspace(workspace)?;
-            edit_file(root, arguments, context.journal).await
+            let result = edit_file(root, arguments, context.journal).await;
+            if result.is_ok() {
+                refresh_symbol_for_edit(context, root, arguments).await;
+            }
+            result
         }
         "explore_codebase" => {
             let root = require_workspace(workspace)?;
@@ -7825,7 +8135,7 @@ pub(crate) fn prepare_workspace(raw: &str) -> Result<Option<PathBuf>, String> {
     Ok(Some(canonical))
 }
 
-fn sandbox_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
+pub(crate) fn sandbox_path(root: &Path, raw: &str) -> Result<PathBuf, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("A path is required.".into());
@@ -9984,6 +10294,208 @@ mod tests {
     }
 
     #[test]
+    fn symbol_tools_are_read_only_and_available_to_explore() {
+        let tools = workspace_tools(true, false, false);
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(names.contains(&"search_symbols"));
+        assert!(names.contains(&"get_file_outline"));
+        // Without a workspace neither symbol tool is advertised.
+        let without = workspace_tools(false, false, false);
+        assert!(!without.iter().any(|tool| matches!(
+            tool.pointer("/function/name").and_then(Value::as_str),
+            Some("search_symbols") | Some("get_file_outline")
+        )));
+
+        for tool in ["search_symbols", "get_file_outline"] {
+            assert_eq!(classify_risk(tool, None), Risk::ReadOnly);
+            for policy in [
+                ApprovalPolicy::Destructive,
+                ApprovalPolicy::All,
+                ApprovalPolicy::Auto,
+            ] {
+                let arguments = if tool == "search_symbols" {
+                    json!({ "query": "Engine" })
+                } else {
+                    json!({ "path": "src/lib.rs" })
+                };
+                assert!(
+                    !approval_decision(
+                        Risk::ReadOnly,
+                        tool,
+                        false,
+                        policy,
+                        false,
+                        &[],
+                        &arguments,
+                        None,
+                    )
+                    .requires_approval,
+                    "{tool} is read-only and must auto-run under {policy:?}"
+                );
+            }
+        }
+
+        let explore = explore_codebase_config();
+        assert!(explore.allows("search_symbols", false));
+        assert!(explore.allows("get_file_outline", false));
+        let inner = subagent_tools_for(EXPLORE_SUBAGENT_TOOLS, false);
+        let inner_names: Vec<&str> = inner
+            .iter()
+            .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+            .collect();
+        assert!(inner_names.contains(&"search_symbols"));
+        assert!(inner_names.contains(&"get_file_outline"));
+        assert!(subagent_base_prompt().contains("search_symbols"));
+        assert!(subagent_base_prompt().contains("get_file_outline"));
+    }
+
+    #[test]
+    fn repo_map_is_dropped_when_the_context_is_tight() {
+        let base = "Base operating rules.";
+        assert_eq!(inject_symbol_repo_map(base, "", 8_192), base);
+        let map = (0..120)
+            .map(|index| format!("src/file_{index}.rs\n  function run_{index} L1-3"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let roomy = inject_symbol_repo_map(base, &map, 16_384);
+        assert!(roomy.contains(REPO_MAP_HEADING), "{roomy}");
+        assert!(roomy.contains("src/file_0.rs"));
+        let tight = inject_symbol_repo_map(base, &map, 800);
+        assert_eq!(tight, base, "a tight window drops the repo map first");
+    }
+
+    #[test]
+    fn symbol_tools_index_on_demand_and_refresh_after_edits() {
+        let root = temp_workspace("symbols-agent");
+        std::fs::create_dir_all(root.join("src")).expect("create src");
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub struct Greeter {\n    name: String,\n}\n",
+        )
+        .expect("write source");
+        let cache = temp_workspace("symbols-cache");
+        let store = Arc::new(SymbolIndexStore::new(cache.clone()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let http = reqwest::Client::new();
+        let config = AgentRuntimeConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            api_key: String::new(),
+            model: "fake-model".into(),
+            context_window: 16_384,
+            sandbox: SandboxMode::Off,
+        };
+        let request = agent_request(&root);
+        let events = AgentEvents::capture();
+        let control = RunControl::default();
+        let journal = RunJournal::default();
+
+        runtime.block_on(async {
+            let context = RunContext {
+                events: &events,
+                control: &control,
+                journal: &journal,
+                http: &http,
+                config: &config,
+                request: &request,
+                run_id: &request.run_id,
+                conversation_id: &request.conversation_id,
+                recorder: None,
+                knowledge: None,
+                symbols: Some(&store),
+                knowledge_sources: KnowledgeSources::default(),
+                run_state: PinnedRunState::default(),
+                guards: AgentGuards::default(),
+                subagent_trace: Mutex::new(None),
+            };
+
+            // No index exists yet: the first tool call indexes on demand.
+            let found = execute_tool(
+                &context,
+                Some(&root),
+                None,
+                "search_symbols",
+                &json!({ "query": "Greeter" }),
+                4_000,
+            )
+            .await
+            .expect("on-demand symbol search");
+            assert!(
+                found.contains("src/lib.rs:1-3 | struct | pub struct Greeter"),
+                "{found}"
+            );
+            let outline = execute_tool(
+                &context,
+                Some(&root),
+                None,
+                "get_file_outline",
+                &json!({ "path": "src/lib.rs" }),
+                4_000,
+            )
+            .await
+            .expect("file outline");
+            assert!(outline.contains("Outline of src/lib.rs"), "{outline}");
+            assert!(outline.contains("1-3 | struct"), "{outline}");
+
+            let written = execute_tool(
+                &context,
+                Some(&root),
+                None,
+                "write_file",
+                &json!({
+                    "path": "src/lib.rs",
+                    "content": "pub struct Greeter;\npub fn greet() {}\n"
+                }),
+                4_000,
+            )
+            .await
+            .expect("write_file");
+            assert!(written.contains("Wrote"), "{written}");
+            let workspace = root.to_string_lossy().to_string();
+            let entries = store
+                .search_symbols(&workspace, "greet", None, None)
+                .expect("refreshed after write");
+            assert!(
+                entries.iter().any(|entry| entry.name == "greet"),
+                "{entries:?}"
+            );
+
+            let edited = execute_tool(
+                &context,
+                Some(&root),
+                None,
+                "edit_file",
+                &json!({
+                    "path": "src/lib.rs",
+                    "old_text": "pub fn greet() {}",
+                    "new_text": "pub fn greet_now() {}"
+                }),
+                4_000,
+            )
+            .await
+            .expect("edit_file");
+            assert!(edited.contains("Edited"), "{edited}");
+            let names: Vec<String> = store
+                .get_file_outline(&workspace, "src/lib.rs")
+                .expect("outline after edit")
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect();
+            assert!(names.contains(&"greet_now".to_string()), "{names:?}");
+            assert!(!names.contains(&"greet".to_string()), "{names:?}");
+            assert!(names.contains(&"Greeter".to_string()), "{names:?}");
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
     fn subagent_tools_are_read_only_and_prompt_mode_lists_them() {
         let tools = subagent_tools_for(EXPLORE_SUBAGENT_TOOLS, false);
         let names: Vec<&str> = tools
@@ -10241,6 +10753,7 @@ mod tests {
                 conversation_id: &request.conversation_id,
                 recorder: None,
                 knowledge: None,
+                symbols: None,
                 knowledge_sources: KnowledgeSources::default(),
                 run_state: PinnedRunState::default(),
                 guards: AgentGuards::default(),

@@ -21,6 +21,7 @@ import {
   useEnginePreferences,
 } from "../../hooks/useEnginePreferences";
 import { useKeyboardShortcuts } from "../../hooks/useKeyboardShortcuts";
+import { useWorkspaceSymbols } from "../../hooks/useWorkspaceSymbols";
 import { usePersistentState } from "../../hooks/usePersistentState";
 import { usePersonas } from "../../hooks/usePersonas";
 import { useSettings } from "../../hooks/useSettings";
@@ -85,6 +86,7 @@ import type {
   RagChunk,
   SamplingOverrides,
   StorageBenchmark,
+  SymbolEntry,
   WhisperStatus,
 } from "../../types";
 import { ArtifactPane } from "../artifacts/ArtifactPane";
@@ -102,6 +104,7 @@ import type {
 import { EnginePanel } from "./EnginePanel";
 import { GitDrawer } from "./GitDrawer";
 import { McpLogDrawer } from "./McpLogDrawer";
+import { SymbolsDrawer } from "./SymbolsDrawer";
 import { MessageBoundary } from "../MessageBoundary";
 import { MessageBubble } from "./MessageBubble";
 import { SessionsRail } from "./SessionsRail";
@@ -400,6 +403,7 @@ export function ChatView({
   const [mcpOpen, setMcpOpen] = useState(false);
   const [docsOpen, setDocsOpen] = useState(false);
   const [gitOpen, setGitOpen] = useState(false);
+  const [symbolsOpen, setSymbolsOpen] = useState(false);
   const [collections, setCollections] = useState<KnowledgeCollection[]>([]);
   const [collectionsLoading, setCollectionsLoading] = useState(false);
   const [collectionsError, setCollectionsError] = useState<string | null>(null);
@@ -514,10 +518,16 @@ export function ChatView({
   const gitBadge = gitBranch
     ? { branch: gitBranch, changes: gitChangeCount(git.report) }
     : null;
+  // The symbol pill indexes the pinned folder incrementally. Progress events
+  // update its count while a large workspace is parsed, and the hook stops the
+  // backend watcher when the workspace changes or this view unmounts.
+  const symbols = useWorkspaceSymbols(workspaceRoot);
+
   // The drawer belongs to one chat and one folder. Switching either closes it,
   // so an action cannot land in a repository the drawer no longer shows.
   useEffect(() => {
     setGitOpen(false);
+    setSymbolsOpen(false);
   }, [chat.activeId, workspaceRoot]);
   const handoffChatId = chat.activeSession?.id ?? "";
   const [handoffInfo, setHandoffInfo] = useState<AgentHandoffInfo | null>(null);
@@ -1292,6 +1302,10 @@ export function ChatView({
   // global handler can stop the stream instead.
   useKeyboardShortcuts(
     {
+      "symbol-search": () => {
+        setSymbolsOpen(true);
+        return true;
+      },
       "toggle-sessions": () => setSessionsCollapsed((value) => !value),
       "toggle-engine": () => setEngineCollapsed((value) => !value),
       "toggle-agent": () => agent.update("enabled", !agent.preferences.enabled),
@@ -1300,6 +1314,10 @@ export function ChatView({
         void handleSend();
       },
       dismiss: () => {
+        if (symbolsOpen) {
+          setSymbolsOpen(false);
+          return true;
+        }
         if (docsOpen) {
           setDocsOpen(false);
           return true;
@@ -1331,6 +1349,22 @@ export function ChatView({
         : text;
       inputRef.current = next;
       setInput(next);
+    },
+    [setInput],
+  );
+
+  // Insert an `@file:start-end` symbol reference into this chat's draft, so the
+  // user can ask about the exact lines before sending.
+  const insertSymbolReference = useCallback(
+    (entry: SymbolEntry) => {
+      const reference = `@${entry.file_path}:${entry.start_line}-${entry.end_line}`;
+      const current = inputRef.current;
+      const next = current.trim()
+        ? `${current.replace(/\s+$/, "")} ${reference} `
+        : `${reference} `;
+      inputRef.current = next;
+      setInput(next);
+      setSymbolsOpen(false);
     },
     [setInput],
   );
@@ -2010,6 +2044,12 @@ export function ChatView({
           workspaceLocked={workspaceLocked}
           gitBadge={gitBadge}
           onOpenGit={() => setGitOpen(true)}
+          symbolsBadge={
+            workspaceRoot.trim()
+              ? { count: symbols.count ?? 0, indexing: symbols.indexing }
+              : null
+          }
+          onOpenSymbols={() => setSymbolsOpen(true)}
           onPickProject={() => void pickProject()}
           onClearProject={() => chat.setSessionProject(null)}
           activity={activity}
@@ -2200,9 +2240,22 @@ export function ChatView({
         branches={git.branches}
         loading={git.loading}
         error={git.error}
-        onRefresh={git.refresh}
+        onRefresh={async () => {
+          await git.refresh();
+          // Branch switches, discards and undos can change files outside the
+          // agent; hash-based reindexing skips any file that stayed the same.
+          void symbols.refresh();
+        }}
         onSendDiff={sendGitDiffToChat}
         engineReady={ready}
+      />
+
+      <SymbolsDrawer
+        open={symbolsOpen}
+        onClose={() => setSymbolsOpen(false)}
+        workspaceRoot={workspaceRoot}
+        onInsert={insertSymbolReference}
+        indexVersion={symbols.indexVersion}
       />
 
       <McpLogDrawer
