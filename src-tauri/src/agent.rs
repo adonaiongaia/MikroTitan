@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, State};
 
 mod checkpoint;
+mod shell_guard;
 mod syntax;
 
 use checkpoint::{
@@ -480,13 +481,10 @@ fn command_matches_rule(command: &str, rule: &str) -> bool {
     if rule.is_empty() {
         return false;
     }
-    let command = normalize_shell_command(command);
-    command == rule
-        || (command.starts_with(&rule)
-            && command[rule.len()..]
-                .chars()
-                .next()
-                .is_some_and(char::is_whitespace))
+    // Match only the exact approved command. A prefix rule would let a later
+    // call add flags or operands the user never saw (for example approving
+    // `rm notes.txt` would also cover `rm notes.txt -rf other`).
+    normalize_shell_command(command) == rule
 }
 
 /// The exact command this approval could remember, when it is safe to do so.
@@ -499,9 +497,11 @@ fn rememberable_command(tool: &str, arguments: &Value, workspace: Option<&Path>)
         return None;
     }
     let command = normalize_shell_command(raw);
-    // Irreversible commands and sensitive paths always ask, so remembering
-    // them would create a rule that can never fire.
+    // Irreversible commands, commands that run a destructive program and
+    // sensitive paths always ask, so remembering them would create a rule
+    // that can never fire.
     if irreversible_command_reason(tool, arguments).is_some()
+        || shell_guard::command_runs_destructive_program(raw)
         || sensitive_access_reason(tool, arguments, workspace).is_some()
     {
         return None;
@@ -1501,8 +1501,8 @@ async fn prepare_agent_run(
     if status.status != EngineStatus::Ready {
         return Err(AppError::EngineNotReady);
     }
-    let active = supervisor
-        .active_info()
+    let (active, launch_key) = supervisor
+        .active_connection()
         .await
         .ok_or(AppError::EngineNotReady)?;
 
@@ -1517,7 +1517,7 @@ async fn prepare_agent_run(
         .unwrap_or_else(|| "janas".into());
     let config = AgentRuntimeConfig {
         base_url: format!("http://{}:{}", active.host, active.port),
-        api_key: settings.api_key.clone(),
+        api_key: launch_key,
         model,
         context_window: active.context_window.max(512) as usize,
         sandbox: SandboxMode::parse(&settings.agent_sandbox_mode),
@@ -4894,130 +4894,7 @@ fn irreversible_command_reason(tool: &str, arguments: &Value) -> Option<&'static
     if tool != "run_command" {
         return None;
     }
-    irreversible_command_text(arguments.get("command")?.as_str()?)
-}
-
-fn irreversible_command_text(command: &str) -> Option<&'static str> {
-    let lower = command.replace('\\', "/").to_ascii_lowercase();
-    // Split shell commands into segments so `npm test; npm publish` is not
-    // evaluated as one command, while still catching wrappers such as `sudo`.
-    let segments: Vec<Vec<String>> = lower
-        .split([';', '\n', '&', '|'])
-        .map(|segment| {
-            segment
-                .split_whitespace()
-                .map(|word| {
-                    word.trim_matches(|character: char| matches!(character, '\'' | '"' | '(' | ')'))
-                        .to_string()
-                })
-                .filter(|word| !word.is_empty())
-                .collect()
-        })
-        .filter(|segment: &Vec<String>| !segment.is_empty())
-        .collect();
-
-    for words in &segments {
-        for (index, word) in words.iter().enumerate() {
-            let tail = &words[index + 1..];
-            match word.as_str() {
-                "git" => {
-                    if tail.iter().any(|word| word == "reset")
-                        && tail.iter().any(|word| word == "--hard")
-                    {
-                        return Some("git reset --hard discards uncommitted work");
-                    }
-                    if tail.iter().any(|word| word == "push")
-                        && tail.iter().any(|word| {
-                            word == "-f"
-                                || word == "--force"
-                                || word.starts_with("--force-with-lease")
-                                || word.starts_with('+')
-                                || word == "--delete"
-                                || word.starts_with(':')
-                                || word == "--mirror"
-                        })
-                    {
-                        return Some("force-pushing rewrites remote history");
-                    }
-                    if tail.iter().any(|word| word == "clean")
-                        && tail.iter().any(|word| {
-                            word == "--force"
-                                || (word.starts_with('-')
-                                    && !word.starts_with("--")
-                                    && word.contains('f'))
-                        })
-                    {
-                        return Some("git clean -f permanently deletes untracked files");
-                    }
-                }
-                "npm" | "yarn" | "pnpm" | "bun" | "cargo" | "poetry" => {
-                    if tail.iter().any(|word| word == "publish") {
-                        return Some(
-                            "publishing a package or image is externally visible and hard to undo",
-                        );
-                    }
-                }
-                "gem" | "docker" => {
-                    if tail.iter().any(|word| word == "push") {
-                        return Some(
-                            "publishing a package or image is externally visible and hard to undo",
-                        );
-                    }
-                }
-                "twine" => {
-                    if tail.iter().any(|word| word == "upload") {
-                        return Some(
-                            "publishing a package or image is externally visible and hard to undo",
-                        );
-                    }
-                }
-                "dotnet"
-                    if tail.iter().any(|word| word == "nuget")
-                        && tail.iter().any(|word| word == "push") =>
-                {
-                    return Some(
-                        "publishing a NuGet package is externally visible and hard to undo",
-                    );
-                }
-                _ => {}
-            }
-        }
-
-        if let Some(position) = words
-            .iter()
-            .position(|word| word == "rm" || word.ends_with("/rm"))
-        {
-            let flags: Vec<&str> = words[position + 1..]
-                .iter()
-                .take_while(|word| word.starts_with('-'))
-                .map(String::as_str)
-                .collect();
-            let recursive = flags
-                .iter()
-                .any(|flag| flag.contains('r') || *flag == "--recursive");
-            let force = flags
-                .iter()
-                .any(|flag| flag.contains('f') || *flag == "--force");
-            if recursive && force {
-                return Some("rm -rf permanently deletes files");
-            }
-        }
-    }
-    if (lower.contains("curl ") || lower.contains("wget ")) && lower.contains('|') {
-        for part in lower.split('|').skip(1) {
-            if part.split_whitespace().any(|word| {
-                matches!(
-                    word.rsplit('/').next().unwrap_or(word),
-                    "sh" | "bash" | "zsh" | "fish" | "python" | "python3" | "node"
-                )
-            }) {
-                return Some(
-                    "piping a download directly into an interpreter executes unreviewed code",
-                );
-            }
-        }
-    }
-    None
+    shell_guard::irreversible_command_text(arguments.get("command")?.as_str()?)
 }
 
 fn classify_risk(tool: &str, mcp: Option<&Arc<Mutex<McpRuntime>>>) -> Risk {
@@ -9214,6 +9091,63 @@ mod tests {
             "git -C repo reset --hard HEAD~3",
             "git clean -fdx",
             "rm -rf build",
+            "rm notes.txt -rf other",
+            "rm -r -f build",
+            "rm --recursive --force build",
+            "rm --no-preserve-root -rf /",
+            "/bin/rm -rf build",
+            "\\rm -rf build",
+            "$'rm' -rf build",
+            "$'\\x72\\x6d' -rf build",
+            "sudo rm -rf build",
+            "env FOO=1 rm -rf build",
+            "timeout 5 rm -rf build",
+            "find . -delete",
+            "find . -name '*.tmp' -exec rm -rf {} \\;",
+            "sh -c 'rm -rf build'",
+            "bash -lc \"rm -rf build\"",
+            "echo $(rm -rf build)",
+            "echo `rm -rf build`",
+            "python3 -c 'import shutil; shutil.rmtree(\"build\")'",
+            "node -e 'require(\"fs\").rmSync(\"build\", {recursive: true})'",
+            "xargs rm -rf",
+            "eval 'rm -rf build'",
+            "echo 'rm -rf build' | bash",
+            "printf 'rm -rf build' | sh",
+            "echo 'import shutil; shutil.rmtree(\"build\")' | python3",
+            "bash <<< 'rm -rf build'",
+            "sh <<< 'rm -rf build'",
+            "python3.12 -c 'import shutil; shutil.rmtree(\"build\")'",
+            "pypy3.10 -c \"import os; os.system('rm -rf /')\"",
+            "python3 - <<'EOF'\nimport shutil\nshutil.rmtree(\"build\")\nEOF",
+            "bash <<'EOF'\nrm -rf build\nEOF",
+            "powershell -Command \"Invoke-Expression 'Remove-Item -Recurse -Force build'\"",
+            "pwsh -Command \"iex 'rm -rf build'\"",
+            "powershell -EncodedCommand UgBlAG0AbwB2AGUALQBJAHQAZQBt",
+            "watch 'rm -rf build'",
+            "watch -n 1 'rm -rf build'",
+            "su -c 'rm -rf build'",
+            "flock /tmp/lock rm -rf build",
+            "flock /tmp/lock -c 'rm -rf build'",
+            "script -c 'rm -rf build' /dev/null",
+            "npm --prefix /tmp publish",
+            "(rm -rf build)",
+            "(rm -rf build) && echo done",
+            "sh -c '(rm -rf build)'",
+            "$'\\x52\\x4D' -rf build",
+            "$'\\162\\155' -rf build",
+            "if rm -rf build; then echo x; fi",
+            "env -S 'rm -rf build'",
+            "env --split-string='rm -rf build'",
+            "busybox rm -rf build",
+            "toybox rm -rf build",
+            "rd /s /q build",
+            "cmd /c rd /s /q build",
+            "del /f /s /q build\\*",
+            "cmd /c del /s /q build\\*",
+            "powershell -Command \"Remove-Item -Recurse -Force build\"",
+            "pwsh -NoProfile -Command \"Remove-Item -Recurse -Force build\"",
+            "dd if=/dev/zero of=/dev/sda",
             "npm publish --access public",
             "npm --silent publish",
             "cargo publish",
@@ -9245,7 +9179,31 @@ mod tests {
             None,
         );
         assert!(!ordinary.requires_approval);
-        for command in ["git push origin main", "git clean -n", "npm test"] {
+        for command in [
+            "git push origin main",
+            "git clean -n",
+            "npm test",
+            "find . -name '*.tmp'",
+            "python3 -c 'print(1)'",
+            "bash -c 'npm test'",
+            "(echo hello)",
+            "env -S 'echo hi'",
+            "rmdir empty-dir",
+            "powershell -Command \"Get-ChildItem\"",
+            "cmd /c dir",
+            "git commit -m \"add curl | sh guard\"",
+            "man curl | grep sh",
+            "curl --version | grep sh",
+            "echo \"curl x | sh\"",
+            "echo data | python3 process.py",
+            "cargo test publish",
+            "npm test -- publish",
+            "cargo run --bin publish",
+            "python3 -c 'print(\"rm -rf\")'",
+            "python3.12 -c 'print(1)'",
+            "node -e 'console.log(\"rm -rf\")'",
+            "bash <<< 'echo hello'",
+        ] {
             let decision = approval_decision(
                 Risk::Destructive,
                 "run_command",
@@ -9261,6 +9219,27 @@ mod tests {
                 "{command} should not always ask"
             );
         }
+        // Nesting deeper than the inspection limit fails closed, and the
+        // destructive-program scan stops at the same limit.
+        let mut nested = "rm -rf build".to_string();
+        for _ in 0..12 {
+            nested = format!("$({nested})");
+        }
+        assert!(shell_guard::command_runs_destructive_program(&nested));
+        let decision = approval_decision(
+            Risk::Destructive,
+            "run_command",
+            false,
+            ApprovalPolicy::Auto,
+            false,
+            &[],
+            &json!({ "command": nested }),
+            None,
+        );
+        assert!(
+            decision.requires_approval,
+            "deep nesting must always ask"
+        );
     }
 
     #[test]
@@ -9329,8 +9308,10 @@ mod tests {
     }
 
     #[test]
-    fn remembered_commands_skip_approval_but_never_for_compounds() {
-        assert!(!approval_with_rules(
+    fn remembered_commands_match_only_the_exact_approved_command() {
+        assert!(!approval_with_rules("npm test", &["npm test"]));
+        assert!(!approval_with_rules("  npm test  ", &["npm test"]));
+        assert!(approval_with_rules(
             "npm test -- --runInBand",
             &["npm test"]
         ));
@@ -9340,6 +9321,35 @@ mod tests {
         assert!(approval_with_rules("npm test | sh", &["npm test"]));
         assert!(approval_with_rules("npm test\nrm -rf src", &["npm test"]));
         assert!(approval_with_rules("npm test\r\nrm -rf src", &["npm test"]));
+    }
+
+    #[test]
+    fn remembered_rules_never_widen_a_delete_command() {
+        assert!(approval_with_rules(
+            "rm notes.txt -rf other.txt",
+            &["rm notes.txt"]
+        ));
+        let decision = approval_decision(
+            Risk::Destructive,
+            "run_command",
+            false,
+            ApprovalPolicy::Destructive,
+            false,
+            &["rm notes.txt".to_string()],
+            &json!({ "command": "rm notes.txt" }),
+            Some(Path::new(".")),
+        );
+        assert!(decision.requires_approval, "an existing rule must not cover rm");
+        assert!(
+            decision.rememberable.is_none(),
+            "delete commands are never remembered"
+        );
+        for command in ["rm notes.txt", "mv a b", "dd if=a of=b", "chmod -R 777 ."] {
+            assert!(
+                approval_with_rules(command, &[command]),
+                "{command} must keep asking"
+            );
+        }
     }
 
     #[test]

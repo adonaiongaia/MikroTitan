@@ -74,7 +74,7 @@ impl JanasRunner {
         app: &AppHandle<R>,
         settings: &AppSettings,
         layout: &JanasLayout,
-    ) -> AppSettings {
+    ) -> (AppSettings, Option<String>) {
         let mut effective = settings.clone();
         if let Ok(managed) = managed_binary_path(app, EngineKind::Janas) {
             if managed.is_file() {
@@ -84,8 +84,9 @@ impl JanasRunner {
 
         let Ok(mut extra) = shell_words::split(&settings.extra_args) else {
             // Let EngineManager return its normal, more precise parse error.
-            return effective;
+            return (effective, None);
         };
+        let managed_removed = settings::strip_managed_engine_args(&mut extra);
 
         if layout.ctx_flag == "--ctx-size" && !has_flag(&extra, "--ctx-size") {
             extra.push("--ctx-size".into());
@@ -121,7 +122,11 @@ impl JanasRunner {
         }
 
         effective.extra_args = shell_words::join(&extra);
-        effective
+        let warning = managed_removed.then(|| {
+            "Extra Janas arguments set --host, --port, --api-key or --api-key-file. The launcher owns those values, so they were ignored; change the Server address, port or Local API key in Settings instead."
+                .to_string()
+        });
+        (effective, warning)
     }
 }
 
@@ -149,6 +154,9 @@ struct JanasLayout {
     monitor: bool,
     /// The build advertises `--calibrate` and the `/janas/calibration` routes.
     calibration: bool,
+    /// The build advertises `JANAS_API_KEY` next to `--api-key`, so the
+    /// launcher can pass the key without a command-line argument.
+    api_key_env: bool,
 }
 
 fn janas_layout(output: &ProbeOutput) -> (JanasLayout, Vec<String>) {
@@ -163,6 +171,7 @@ fn janas_layout(output: &ProbeOutput) -> (JanasLayout, Vec<String>) {
     let kv_mode = advertises(help, "--kv");
     let monitor = advertises(help, "--monitor");
     let calibration = advertises(help, "--calibrate");
+    let api_key_env = advertises(help, "JANAS_API_KEY");
 
     if !help.trim().is_empty() && !advertises(help, "--cache") {
         warnings.push(
@@ -179,6 +188,7 @@ fn janas_layout(output: &ProbeOutput) -> (JanasLayout, Vec<String>) {
             kv_mode,
             monitor,
             calibration,
+            api_key_env,
         },
         warnings,
     )
@@ -210,9 +220,26 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
         if let Some(warning) = janas_kv_build_warning(&layout, settings) {
             probe.warning = combine_warnings(probe.warning.take(), vec![warning]);
         }
-        let effective = Self::effective_settings(app, settings, &layout);
+        let (mut effective, extra_warning) = Self::effective_settings(app, settings, &layout);
+        let hosts = effective.engine_hosts(layout.api_key_env);
+        let mut warnings: Vec<String> = extra_warning.into_iter().collect();
+        if let Some(warning) = hosts.warning.clone() {
+            warnings.push(warning);
+        }
+        if !warnings.is_empty() {
+            probe.warning = combine_warnings(probe.warning.take(), warnings);
+        }
+        // EngineManager does not probe the Janas build itself, so hand it the
+        // bind address this probe approved and drop a key the build cannot
+        // read from JANAS_API_KEY.
+        effective.host = hosts.bind.clone();
+        let api_key = if layout.api_key_env {
+            effective.usable_engine_api_key().to_string()
+        } else {
+            effective.api_key.clear();
+            String::new()
+        };
         let context_window = effective.ctx_size.clamp(512, 1_048_576);
-        let api_key = effective.api_key.trim().to_string();
         let engine = self.engine.clone();
         let app_for_start = app.clone();
         let snapshot = tokio::task::spawn_blocking(move || engine.start(&app_for_start, &effective))
@@ -231,7 +258,7 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
         let launch = EngineLaunch {
             kind: EngineKind::Janas,
             pid,
-            host: settings.connect_host().to_string(),
+            host: hosts.connect,
             port: snapshot.port,
             model: settings.model_path.trim().to_string(),
             context_window,
@@ -665,7 +692,7 @@ mod tests {
     #[test]
     fn only_flags_the_build_lists_are_used() {
         let native = ProbeOutput {
-            help_text: "--ctx-size --cache-dir --kv --monitor --calibrate --cache".into(),
+            help_text: "--ctx-size --cache-dir --kv --monitor --calibrate --cache --api-key KEY (also JANAS_API_KEY)".into(),
             ..ProbeOutput::default()
         };
         let (layout, warnings) = janas_layout(&native);
@@ -673,10 +700,11 @@ mod tests {
         assert!(layout.kv_mode);
         assert!(layout.monitor);
         assert!(layout.calibration);
+        assert!(layout.api_key_env);
         assert!(warnings.is_empty());
 
         let legacy = ProbeOutput {
-            help_text: "--ctx --cache".into(),
+            help_text: "--ctx --cache --api-key KEY".into(),
             ..ProbeOutput::default()
         };
         let (layout, _) = janas_layout(&legacy);
@@ -685,6 +713,7 @@ mod tests {
         assert!(!layout.kv_mode);
         assert!(!layout.monitor);
         assert!(!layout.calibration);
+        assert!(!layout.api_key_env);
     }
 
     #[test]

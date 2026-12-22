@@ -369,7 +369,8 @@ impl EngineManager {
         }
 
         let port = settings.port.clamp(1, 65535);
-        if TcpListener::bind((settings.connect_host(), port)).is_err() {
+        let hosts = settings.engine_hosts(true);
+        if TcpListener::bind((hosts.bind.as_str(), port)).is_err() {
             return Err(AppError::message(format!(
                 "Port {port} is already in use. Stop the other process or pick another port in Settings."
             )));
@@ -379,7 +380,7 @@ impl EngineManager {
         command
             .arg(model)
             .arg("--host")
-            .arg(&settings.host)
+            .arg(&hosts.bind)
             .arg("--port")
             .arg(port.to_string())
             .arg("--name")
@@ -390,15 +391,21 @@ impl EngineManager {
                     .unwrap_or_else(|| "janas".into()),
             );
 
-        if !settings.api_key.trim().is_empty() {
-            command.arg("--api-key").arg(settings.api_key.trim());
-        }
+        let api_key = settings.usable_engine_api_key().to_string();
         apply_engine_settings(&mut command, settings);
 
         if !settings.extra_args.trim().is_empty() {
-            let extra = shell_words::split(&settings.extra_args)
+            let mut extra = shell_words::split(&settings.extra_args)
                 .map_err(|err| AppError::message(format!("Invalid extra arguments: {err}")))?;
+            settings::strip_managed_engine_args(&mut extra);
             command.args(extra);
+        }
+        // Clear any inherited key so only the launcher's usable key applies.
+        command.env_remove("JANAS_API_KEY");
+        if !api_key.is_empty() {
+            // Pass the key through the environment so it does not appear in
+            // the process command line.
+            command.env("JANAS_API_KEY", &api_key);
         }
 
         command
@@ -449,7 +456,7 @@ impl EngineManager {
         if let Some(stderr) = stderr {
             spawn_log_reader(app.clone(), self_arc(app), stderr, "stderr");
         }
-        spawn_health_probe(app.clone(), settings.connect_host().to_string(), port);
+        spawn_health_probe(app.clone(), hosts.connect.clone(), port, api_key);
         spawn_exit_watcher(app.clone(), self_arc(app));
 
         Ok(self.snapshot())
@@ -1318,7 +1325,7 @@ fn spawn_log_reader<R: Runtime>(
     });
 }
 
-fn spawn_health_probe<R: Runtime>(app: AppHandle<R>, host: String, port: u16) {
+fn spawn_health_probe<R: Runtime>(app: AppHandle<R>, host: String, port: u16, api_key: String) {
     tauri::async_runtime::spawn(async move {
         let client = match reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
@@ -1334,12 +1341,11 @@ fn spawn_health_probe<R: Runtime>(app: AppHandle<R>, host: String, port: u16) {
             if !engine.is_running() {
                 return;
             }
-            if let Ok(response) = client
-                .get(&url)
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-            {
+            let mut request = client.get(&url).timeout(Duration::from_secs(2));
+            if !api_key.is_empty() {
+                request = request.bearer_auth(&api_key);
+            }
+            if let Ok(response) = request.send().await {
                 if response.status().is_success() && engine.is_running() {
                     // The server listens only once the model is open. `state`
                     // and `preload` say whether it is still filling the expert
@@ -1526,6 +1532,10 @@ fn apply_engine_settings(command: &mut Command, settings: &AppSettings) {
     // A benchmark target can carry `KEY=value` extra flags. They are applied
     // last so an explicit target override wins over the saved settings above.
     for (name, value) in &settings.launch_env {
+        // The launcher owns the API key environment variable.
+        if name.eq_ignore_ascii_case("JANAS_API_KEY") {
+            continue;
+        }
         command.env(name, value);
     }
 }
@@ -2657,6 +2667,38 @@ mod tests {
         let mut auto = Command::new("janas-server");
         apply_engine_settings(&mut auto, &settings);
         assert!(auto.get_envs().next().is_none());
+    }
+
+    #[test]
+    fn janas_launch_env_cannot_override_the_api_key() {
+        let mut settings = AppSettings::default();
+        settings.launch_env = vec![
+            ("JANAS_API_KEY".into(), "injected".into()),
+            ("janas_api_key".into(), "injected-lower".into()),
+            ("JANAS_KV".into(), "8".into()),
+        ];
+        let mut command = Command::new("janas-server");
+        apply_engine_settings(&mut command, &settings);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().to_string(),
+                    value.map(|value| value.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        assert!(
+            !envs
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("JANAS_API_KEY")),
+            "launch_env leaked JANAS_API_KEY"
+        );
+        assert!(
+            envs.iter()
+                .any(|(name, value)| name == "JANAS_KV" && value.as_deref() == Some("8")),
+            "other launch_env entries must still apply"
+        );
     }
 
     #[test]

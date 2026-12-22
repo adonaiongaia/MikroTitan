@@ -28,7 +28,6 @@ use crate::{
     engine::EngineStatus,
     engines::EngineSupervisor,
     error::{AppError, AppResult},
-    settings::SettingsStore,
 };
 
 /// Long enough for a large `git add`, short enough that a hung credential
@@ -1233,7 +1232,6 @@ pub async fn checkout_branch(
 /// events and never touches the chat history.
 pub async fn draft_commit_message(
     supervisor: &EngineSupervisor,
-    settings: &SettingsStore,
     workspace_path: &str,
 ) -> AppResult<String> {
     let root = require_repo(workspace_path).await?;
@@ -1272,19 +1270,18 @@ pub async fn draft_commit_message(
         ));
     }
 
-    let active = supervisor
-        .active_info()
+    let (active, launch_key) = supervisor
+        .active_connection()
         .await
         .ok_or(AppError::EngineNotReady)?;
     if supervisor.snapshot().await.status != EngineStatus::Ready {
         return Err(AppError::EngineNotReady);
     }
 
-    let settings = settings.get();
     request_commit_subject(
         &active.host,
         active.port,
-        &settings.api_key,
+        &launch_key,
         &active.model,
         &diff,
     )
@@ -1616,11 +1613,9 @@ pub async fn git_checkout(
 #[tauri::command(rename_all = "snake_case")]
 pub async fn git_draft_commit_message(
     supervisor: State<'_, Arc<EngineSupervisor>>,
-    store: State<'_, Arc<SettingsStore>>,
     workspace_path: String,
 ) -> AppResult<String> {
-    draft_commit_message(supervisor.inner().as_ref(), store.inner().as_ref(), &workspace_path)
-        .await
+    draft_commit_message(supervisor.inner().as_ref(), &workspace_path).await
 }
 
 #[cfg(test)]

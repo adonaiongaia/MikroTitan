@@ -229,8 +229,8 @@ async fn stream_chat(
     let engine = engine.inner().clone();
     let memory = memory.inner().clone();
     let knowledge = knowledge.inner().clone();
-    let active = supervisor
-        .active_info()
+    let (active, launch_key) = supervisor
+        .active_connection()
         .await
         .ok_or(AppError::EngineNotReady)?;
     let status = supervisor.snapshot().await;
@@ -239,15 +239,9 @@ async fn stream_chat(
     }
 
     // The existing SSE proxy is provider-neutral. Point it at whichever engine
-    // the supervisor has active instead of always using Janas's settings port.
-    let mut config = store.get();
-    config.host = active.host;
-    config.port = active.port;
-    // The proxy also uses this value to decide whether MCP tool schemas fit.
-    // Give it the running child's window, not a stale saved preference.
-    config.ctx_size = active.context_window;
-    config.llama_ctx_size = active.context_window;
-    config.model_path = active.model;
+    // the supervisor has active, and authenticate with that child's launch key
+    // so editing the saved Local API key does not break a running engine.
+    let config = engines::active_chat_config(&store.get(), &active, &launch_key);
     let result = engine
         .stream_chat(&app, &config, &memory, knowledge, request)
         .await;
@@ -770,8 +764,11 @@ async fn update_live_lora_scales(
 ) -> AppResult<engines::llama::LoraApplyResult> {
     use engines::llama::LoraApplyResult;
 
-    let active = supervisor.active_info().await;
-    let Some(active) = active.filter(|info| info.kind == EngineKind::Llama) else {
+    let Some((active, api_key)) = supervisor
+        .active_connection()
+        .await
+        .filter(|(info, _)| info.kind == EngineKind::Llama)
+    else {
         return Err(AppError::message(
             "Live LoRA scales are available only while llama.cpp is the active engine.",
         ));
@@ -780,8 +777,7 @@ async fn update_live_lora_scales(
         return Ok(LoraApplyResult::RestartRequired);
     }
 
-    let current = store.get();
-    let api_key = current.api_key.trim();
+    let api_key = api_key.trim();
     let Some(loaded) =
         capabilities::fetch_live_lora_adapters(&active.host, active.port, api_key).await
     else {

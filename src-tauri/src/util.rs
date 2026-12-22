@@ -4,6 +4,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use sha2::{Digest, Sha256};
+
 /// Write a temporary credential or rule file with owner-only permissions from
 /// the moment it is created. A stale temporary file is replaced so an old,
 /// broader mode cannot leak the new contents.
@@ -40,6 +42,24 @@ pub fn write_private_temp(path: &Path, contents: &[u8]) -> io::Result<()> {
         return Err(err);
     }
     Ok(())
+}
+
+/// Return the lowercase SHA-256 hex digest of a file. The file is streamed in
+/// chunks, so large models and AppImages do not need to fit in memory.
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Milliseconds since the Unix epoch, used for UI timestamps and duration math.
@@ -132,5 +152,34 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600, "replacement must be owner-only");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sha256_file_matches_a_known_digest() {
+        let path = std::env::temp_dir().join(format!(
+            "janas-util-sha-{}-{}.bin",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::write(&path, b"abc").expect("write digest fixture");
+        assert_eq!(
+            sha256_file(&path).expect("hash fixture"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // More than one 64 KiB read, so the streaming loop runs twice.
+        fs::write(&path, vec![b'a'; 70_000]).expect("write large digest fixture");
+        assert_eq!(
+            sha256_file(&path).expect("hash large fixture"),
+            "66915c0872933db504e7578828dd85b7e74a4e0a061f9756793b89c4151bd4b5"
+        );
+
+        let missing = std::env::temp_dir().join(format!(
+            "janas-util-sha-missing-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        assert!(sha256_file(&missing).is_err());
+        let _ = fs::remove_file(path);
     }
 }

@@ -146,13 +146,46 @@ impl GatewayModel {
 }
 
 /// The live child an external request is forwarded to.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GatewayBackend {
     pub host: String,
     pub port: u16,
     pub engine: EngineKind,
     pub model: Option<String>,
     pub context_window: u32,
+    /// Key the running child was launched with. It authenticates the gateway's
+    /// upstream request; external clients use the saved Local API key instead.
+    pub api_key: String,
+}
+
+impl std::fmt::Debug for GatewayBackend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GatewayBackend")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("engine", &self.engine)
+            .field("model", &self.model)
+            .field("context_window", &self.context_window)
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
+}
+
+impl GatewayBackend {
+    /// Build a backend from the active engine's public info and launch key.
+    pub fn from_active(info: &ActiveEngineInfo, api_key: String) -> Self {
+        let mut backend = Self::from(info);
+        backend.api_key = api_key;
+        backend
+    }
 }
 
 impl From<&ActiveEngineInfo> for GatewayBackend {
@@ -166,6 +199,7 @@ impl From<&ActiveEngineInfo> for GatewayBackend {
             // the request matcher needs it in the same shape.
             model: Some(model_display_name(&info.model)).filter(|model| !model.is_empty()),
             context_window: info.context_window,
+            api_key: String::new(),
         }
     }
 }
@@ -174,7 +208,8 @@ impl From<&ActiveEngineInfo> for GatewayBackend {
 /// saved change applies without restarting the server.
 #[derive(Debug, Clone, Default)]
 pub struct GatewayOptions {
-    /// When non-empty, `/v1` requests must present this Bearer token.
+    /// When non-empty, `/v1` requests must present this Bearer token. This is
+    /// the saved Local API key; the running engine uses its launch key.
     pub api_key: String,
     pub auto_switch_models: bool,
     pub inject_memory: bool,
@@ -705,7 +740,7 @@ async fn chat_completions(
     }
 
     let max_tokens = max_tokens_from(&payload);
-    let result = match send_upstream(&state, &backend, &options, &mut payload, max_tokens).await {
+    let result = match send_upstream(&state, &backend, &mut payload, max_tokens).await {
         Ok(result) => result,
         Err(failure) => {
             state.shared.note_error(failure.message.clone());
@@ -972,7 +1007,6 @@ enum Upstream {
 async fn send_upstream(
     state: &GatewayState,
     backend: &GatewayBackend,
-    options: &GatewayOptions,
     payload: &mut Value,
     max_tokens: Option<u32>,
 ) -> Result<Upstream, GatewayFailure> {
@@ -987,8 +1021,8 @@ async fn send_upstream(
             .post(&url)
             .timeout(FORWARD_TIMEOUT)
             .json(&*payload);
-        if !options.api_key.trim().is_empty() {
-            builder = builder.bearer_auth(options.api_key.trim());
+        if !backend.api_key.trim().is_empty() {
+            builder = builder.bearer_auth(backend.api_key.trim());
         }
         let response = builder.send().await.map_err(|err| {
             GatewayFailure::bad_gateway(format!(
@@ -1248,29 +1282,30 @@ impl GatewayHost for AppHost {
 
     async fn backend(&self) -> Option<GatewayBackend> {
         self.supervisor
-            .active_info()
+            .active_connection()
             .await
-            .as_ref()
-            .map(GatewayBackend::from)
+            .map(|(info, api_key)| GatewayBackend::from_active(&info, api_key))
     }
 
     async fn ensure_model(&self, requested: &str) -> Result<GatewayBackend, GatewayFailure> {
         let requested = requested.trim();
         let is_default = requested.is_empty() || requested.eq_ignore_ascii_case("default");
-        let active = self.supervisor.active_info().await;
+        let active = self.supervisor.active_connection().await;
 
         if is_default {
-            return active.map(|info| GatewayBackend::from(&info)).ok_or_else(|| {
-                GatewayFailure::service_unavailable(
-                    "No model is loaded. Send a local model id from GET /v1/models in the \"model\" field, start an engine in MikroTitan, or enable auto-switch.",
-                )
-            });
+            return active
+                .map(|(info, api_key)| GatewayBackend::from_active(&info, api_key))
+                .ok_or_else(|| {
+                    GatewayFailure::service_unavailable(
+                        "No model is loaded. Send a local model id from GET /v1/models in the \"model\" field, start an engine in MikroTitan, or enable auto-switch.",
+                    )
+                });
         }
 
         let target = self.find_model(requested);
-        if let (Some(info), Some(target)) = (active.as_ref(), target.as_ref()) {
+        if let (Some((info, api_key)), Some(target)) = (active.as_ref(), target.as_ref()) {
             if active_is_target(info, target) {
-                return Ok(GatewayBackend::from(info));
+                return Ok(GatewayBackend::from_active(info, api_key.clone()));
             }
         }
 
@@ -1278,8 +1313,8 @@ impl GatewayHost for AppHost {
             // An IDE often sends a provider label rather than a local file
             // name. With an engine already running, forward to it instead of
             // failing the request.
-            if let Some(info) = active.as_ref() {
-                return Ok(GatewayBackend::from(info));
+            if let Some((info, api_key)) = active.as_ref() {
+                return Ok(GatewayBackend::from_active(info, api_key.clone()));
             }
             return Err(GatewayFailure::service_unavailable(format!(
                 "No engine is running and \"{requested}\" does not match a local .gguf or .jns model. Call GET /v1/models for the local ids, or start a model in MikroTitan."
@@ -1287,8 +1322,8 @@ impl GatewayHost for AppHost {
         };
 
         if !self.options_from().auto_switch_models {
-            if let Some(info) = active.as_ref() {
-                return Ok(GatewayBackend::from(info));
+            if let Some((info, api_key)) = active.as_ref() {
+                return Ok(GatewayBackend::from_active(info, api_key.clone()));
             }
             return Err(GatewayFailure::service_unavailable(format!(
                 "Auto-switch models on request is disabled and no engine is running. Enable it under Settings → Local API Gateway, start \"{requested}\" in MikroTitan, or choose a loaded model."
@@ -1299,10 +1334,10 @@ impl GatewayHost for AppHost {
 
         // Another request may have completed the same switch while this one
         // waited for the lock.
-        let active = self.supervisor.active_info().await;
-        if let Some(info) = active.as_ref() {
+        let active = self.supervisor.active_connection().await;
+        if let Some((info, api_key)) = active.as_ref() {
             if active_is_target(info, &target) {
-                return Ok(GatewayBackend::from(info));
+                return Ok(GatewayBackend::from_active(info, api_key.clone()));
             }
         }
 
@@ -1361,10 +1396,9 @@ impl GatewayHost for AppHost {
             })?;
         self.wait_ready().await?;
         self.supervisor
-            .active_info()
+            .active_connection()
             .await
-            .as_ref()
-            .map(GatewayBackend::from)
+            .map(|(info, api_key)| GatewayBackend::from_active(&info, api_key))
             .ok_or_else(|| {
                 GatewayFailure::bad_gateway(
                     "The engine reported ready but is no longer running. Check the engine log.",
@@ -1534,6 +1568,7 @@ mod tests {
             engine: EngineKind::Llama,
             model: Some("mock-model".into()),
             context_window,
+            api_key: String::new(),
         }
     }
 
@@ -1656,6 +1691,73 @@ mod tests {
         spawn_router(router).await
     }
 
+    async fn mock_keyed_chat(
+        State(expected): State<String>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let provided = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if provided != format!("Bearer {expected}") {
+            return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+        }
+        mock_chat(Json(body)).await
+    }
+
+    async fn start_keyed_mock_backend(expected: &str) -> (SocketAddr, oneshot::Sender<()>) {
+        let router = Router::new()
+            .route("/v1/chat/completions", axum_post(mock_keyed_chat))
+            .with_state(expected.to_string());
+        spawn_router(router).await
+    }
+
+    #[tokio::test]
+    async fn gateway_keeps_the_launch_key_across_a_saved_key_change() {
+        let (backend, _backend_stop) = start_keyed_mock_backend("launch-key").await;
+        let (gateway, _gateway_stop) = start_gateway_with_launch_key(
+            backend,
+            GatewayOptions {
+                api_key: "rotated-key".into(),
+                auto_switch_models: true,
+                ..GatewayOptions::default()
+            },
+            "launch-key",
+        )
+        .await;
+
+        let old_key = chat_request(gateway, Some("launch-key"), false).await;
+        assert_eq!(old_key.status(), StatusCode::UNAUTHORIZED);
+        let anonymous = chat_request(gateway, None, false).await;
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        let accepted = chat_request(gateway, Some("rotated-key"), false).await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+        let body: Value = accepted.json().await.expect("completion JSON");
+        assert_eq!(body["choices"][0]["message"]["content"], "hello");
+    }
+
+    #[test]
+    fn gateway_backend_debug_redacts_the_launch_key() {
+        let backend = GatewayBackend {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            engine: EngineKind::Llama,
+            model: Some("mock-model".into()),
+            context_window: 4096,
+            api_key: "launch-secret".into(),
+        };
+        let debug = format!("{backend:?}");
+        assert!(!debug.contains("launch-secret"));
+        assert!(debug.contains("<redacted>"));
+        let empty = GatewayBackend {
+            api_key: String::new(),
+            ..backend
+        };
+        assert!(format!("{empty:?}").contains("\"\""));
+    }
+
     const JANAS_CONTEXT_ERROR: &str =
         "the conversation (111 tokens) and a reply do not fit in the context (1024 tokens)";
 
@@ -1676,6 +1778,14 @@ mod tests {
         backend: SocketAddr,
         options: GatewayOptions,
     ) -> (SocketAddr, oneshot::Sender<()>) {
+        start_gateway_with_launch_key(backend, options, "").await
+    }
+
+    async fn start_gateway_with_launch_key(
+        backend: SocketAddr,
+        options: GatewayOptions,
+        launch_key: &str,
+    ) -> (SocketAddr, oneshot::Sender<()>) {
         let host = Arc::new(TestHost {
             backend: GatewayBackend {
                 host: "127.0.0.1".into(),
@@ -1683,6 +1793,7 @@ mod tests {
                 engine: EngineKind::Llama,
                 model: Some("mock-model".into()),
                 context_window: 16_384,
+                api_key: launch_key.to_string(),
             },
             models: vec![GatewayModel {
                 id: "mock-model".into(),
@@ -1709,6 +1820,7 @@ mod tests {
                     engine: EngineKind::Llama,
                     model: None,
                     context_window: 2_048,
+                    api_key: String::new(),
                 },
                 models: Vec::new(),
                 options: GatewayOptions::default(),
@@ -1954,6 +2066,7 @@ mod tests {
                 engine: EngineKind::Llama,
                 model: Some("mock-model".into()),
                 context_window: 16_384,
+                api_key: String::new(),
             },
             models: Vec::new(),
             options: GatewayOptions {

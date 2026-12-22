@@ -8,7 +8,7 @@
 
 use std::{
     fs,
-    net::TcpListener,
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -205,6 +205,639 @@ async fn mock_runtime_switches_engine_and_streams_logs_and_telemetry() {
         .expect("final stop");
     cleanup.pid.store(0, Ordering::SeqCst);
     assert!(!engines::pid_alive(second_pid));
+}
+
+/// Manual test against the real managed llama-server and janas-server binaries
+/// and models. Run with:
+/// `cargo test --manifest-path src-tauri/Cargo.toml real_engines_fall_back \
+///     -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs real llama-server and janas-server against local models"]
+async fn real_engines_fall_back_to_loopback_and_keep_their_launch_key() {
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
+    let data_dir = std::env::var_os("MIKROTITAN_REAL_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share/dev.mikrotitan.studio"));
+    let source_bin = std::env::var_os("MIKROTITAN_REAL_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("bin"));
+    assert!(
+        source_bin.join("llama-server").is_file(),
+        "missing llama-server in {}",
+        source_bin.display()
+    );
+    assert!(
+        source_bin.join("janas-server").is_file(),
+        "missing janas-server in {}",
+        source_bin.display()
+    );
+
+    let env_file = |key: &str| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+    };
+    let gguf = env_file("MIKROTITAN_REAL_GGUF")
+        .or_else(|| {
+            let path = data_dir
+                .join("models/unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf");
+            path.is_file().then_some(path)
+        })
+        .expect("no .gguf model: set MIKROTITAN_REAL_GGUF");
+    let jns = env_file("MIKROTITAN_REAL_JNS")
+        .or_else(|| {
+            let path = data_dir.join("models/Qwen3.8-4B-Heretic-Q4_K_M.jns");
+            path.is_file().then_some(path)
+        })
+        .expect("no .jns model: set MIKROTITAN_REAL_JNS");
+    let lan_ip = real_lan_ipv4().expect("no LAN IPv4 address; set MIKROTITAN_REAL_LAN_IP");
+
+    let root = std::env::temp_dir().join(format!(
+        "mikrotitan-real-auth-{}",
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&root).expect("create real auth test root");
+    let cleanup = Cleanup {
+        root: root.clone(),
+        pid: Arc::new(AtomicU32::new(0)),
+    };
+    let staged_bin = stage_real_bin_dir(&source_bin, &root);
+    set_test_bin_dir(staged_bin);
+
+    let app = mock_app();
+    let handle = app.handle().clone();
+    let logs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let logs_for_listener = logs.clone();
+    let _log_listener = app.listen("engine://log", move |event| {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+            let stream = value
+                .get("stream")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown");
+            let line = value
+                .get("line")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            logs_for_listener
+                .lock()
+                .expect("log capture lock")
+                .push((stream.to_string(), line.to_string()));
+        }
+    });
+
+    let manager = Arc::new(EngineManager::new(free_port()));
+    app.manage(manager.clone());
+    let supervisor = Arc::new(EngineSupervisor::<MockRuntime>::new_mock(manager));
+    app.manage(supervisor.clone());
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(120))
+        .no_proxy()
+        .build()
+        .expect("build real-engine test HTTP client");
+
+    let baseline = real_engine_base_settings(&gguf, &jns);
+    let mut keys: Vec<String> = Vec::new();
+
+    for kind in [EngineKind::Llama, EngineKind::Janas] {
+        // 1. A LAN host with no Local API key must bind loopback and ignore
+        // managed extra arguments that try to override host, port or keys.
+        let no_key_janas_port = free_port();
+        let mut no_key_llama_port = free_port();
+        while no_key_llama_port == no_key_janas_port {
+            no_key_llama_port = free_port();
+        }
+        let managed_port = {
+            let mut port = free_port();
+            while port == no_key_janas_port || port == no_key_llama_port {
+                port = free_port();
+            }
+            port
+        };
+        let mut no_key = baseline.clone();
+        no_key.host = "0.0.0.0".into();
+        no_key.api_key.clear();
+        no_key.port = no_key_janas_port;
+        no_key.llama_port = no_key_llama_port;
+        match kind {
+            EngineKind::Llama => {
+                no_key.llama_extra_args = format!(
+                    "--host 0.0.0.0 --port={managed_port} --api-key injected-key --api-key-file /tmp/mikrotitan-injected.keys --threads 8"
+                );
+            }
+            EngineKind::Janas => {
+                no_key.extra_args = format!(
+                    "--host 0.0.0.0 --port {managed_port} --api-key injected-key --api-key-file /tmp/mikrotitan-injected.keys --no-gpu"
+                );
+            }
+        }
+        let no_key_port = engine_port(kind, &no_key);
+        let snapshot = match supervisor
+            .switch(&handle, &no_key, Some(kind))
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(err) => panic!(
+                "{kind:?} failed to start without a key: {err}; logs: {:?}",
+                log_tail(&logs)
+            ),
+        };
+        let pid = snapshot.pid.expect("no-key engine pid");
+        cleanup.pid.store(pid, Ordering::SeqCst);
+        let ready = wait_until_ready_real(&supervisor, kind, &logs).await;
+        assert_eq!(ready.pid, Some(pid), "{kind:?} ready pid");
+
+        let info = supervisor.active_info().await.expect("no-key active info");
+        assert_eq!(info.kind, kind);
+        assert_eq!(info.host, "127.0.0.1", "{kind:?} connect host");
+        assert_eq!(info.port, no_key_port);
+        let warning = info.warning.clone().unwrap_or_default();
+        assert!(
+            warning.contains("Local API key"),
+            "{kind:?} missing host fallback warning: {warning}"
+        );
+        assert!(
+            warning.contains("ignored"),
+            "{kind:?} missing managed-argument warning: {warning}"
+        );
+
+        if let Some(args) = process_args(pid) {
+            assert!(
+                follows(&args, "--host", "127.0.0.1"),
+                "{kind:?} did not launch with loopback host"
+            );
+            assert!(
+                follows(&args, "--port", &no_key_port.to_string()),
+                "{kind:?} did not launch with the configured port"
+            );
+            assert!(
+                !args.iter().any(|arg| {
+                    arg == "--api-key"
+                        || arg.starts_with("--api-key=")
+                        || arg == "--api-key-file"
+                        || arg.starts_with("--api-key-file=")
+                        || arg == "injected-key"
+                        || arg.contains("mikrotitan-injected.keys")
+                }),
+                "{kind:?} kept a managed extra argument"
+            );
+            assert!(
+                !args.iter().any(|arg| arg == "0.0.0.0"),
+                "{kind:?} extra arguments overrode the loopback host"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let env_name = match kind {
+                EngineKind::Llama => "LLAMA_API_KEY",
+                EngineKind::Janas => "JANAS_API_KEY",
+            };
+            assert!(
+                process_env(pid, env_name).is_none(),
+                "{kind:?} kept a key environment variable without a saved key"
+            );
+        }
+
+        let loopback_base = format!("http://127.0.0.1:{no_key_port}");
+        assert_eq!(
+            get_status(&client, &format!("{loopback_base}/v1/models"), None).await,
+            200,
+            "{kind:?} loopback without a key should serve requests"
+        );
+        assert!(
+            TcpStream::connect_timeout(
+                &SocketAddr::from((lan_ip, no_key_port)),
+                Duration::from_millis(700)
+            )
+            .is_err(),
+            "{kind:?} accepted a LAN connection without a Local API key"
+        );
+
+        supervisor
+            .switch(&handle, &no_key, None)
+            .await
+            .expect("stop no-key engine");
+        cleanup.pid.store(0, Ordering::SeqCst);
+
+        // 2. A LAN host with a usable key must bind the LAN, require the key,
+        // and keep accepting requests with that launch key after the saved key
+        // is renamed.
+        let keyed_janas_port = free_port();
+        let mut keyed_llama_port = free_port();
+        while keyed_llama_port == keyed_janas_port {
+            keyed_llama_port = free_port();
+        }
+        let launch_key = format!(
+            "mk-{}-{}",
+            kind.storage_name(),
+            uuid::Uuid::new_v4()
+        );
+        let renamed_key = format!("mk-renamed-{}", uuid::Uuid::new_v4());
+        keys.push(launch_key.clone());
+        keys.push(renamed_key.clone());
+
+        let mut keyed = baseline.clone();
+        keyed.host = "0.0.0.0".into();
+        keyed.api_key = launch_key.clone();
+        keyed.port = keyed_janas_port;
+        keyed.llama_port = keyed_llama_port;
+        match kind {
+            EngineKind::Llama => keyed.llama_extra_args = "--threads 8".into(),
+            EngineKind::Janas => keyed.extra_args = "--no-gpu".into(),
+        }
+        let keyed_port = engine_port(kind, &keyed);
+        let snapshot = match supervisor
+            .switch(&handle, &keyed, Some(kind))
+            .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(err) => panic!(
+                "{kind:?} failed to start with a key: {err}; logs: {:?}",
+                log_tail(&logs)
+            ),
+        };
+        let pid = snapshot.pid.expect("keyed engine pid");
+        cleanup.pid.store(pid, Ordering::SeqCst);
+        let ready = wait_until_ready_real(&supervisor, kind, &logs).await;
+        assert_eq!(ready.pid, Some(pid), "{kind:?} keyed ready pid");
+
+        let info = supervisor.active_info().await.expect("keyed active info");
+        assert_eq!(info.kind, kind);
+        assert_eq!(info.host, "127.0.0.1", "{kind:?} wildcard connect host");
+        assert_eq!(info.port, keyed_port);
+        let warning = info.warning.clone().unwrap_or_default();
+        assert!(
+            !warning.contains("Local API key") && !warning.contains("instead"),
+            "{kind:?} unexpectedly fell back with a key: {warning}"
+        );
+
+        if let Some(args) = process_args(pid) {
+            assert!(
+                follows(&args, "--host", "0.0.0.0"),
+                "{kind:?} did not bind the LAN host"
+            );
+            assert!(
+                follows(&args, "--port", &keyed_port.to_string()),
+                "{kind:?} did not launch with the keyed port"
+            );
+            assert!(
+                !args.iter().any(|arg| {
+                    arg == "--api-key"
+                        || arg.starts_with("--api-key=")
+                        || arg == "--api-key-file"
+                        || arg.starts_with("--api-key-file=")
+                }),
+                "{kind:?} passed a key flag on the command line"
+            );
+            assert!(
+                !args.iter().any(|arg| arg.contains(&launch_key)),
+                "{kind:?} exposed the launch key in its command line"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let env_name = match kind {
+                EngineKind::Llama => "LLAMA_API_KEY",
+                EngineKind::Janas => "JANAS_API_KEY",
+            };
+            let value = process_env(pid, env_name).expect("launch key environment variable");
+            assert!(
+                value == launch_key,
+                "{kind:?} launch key environment mismatch"
+            );
+        }
+
+        let loopback_base = format!("http://127.0.0.1:{keyed_port}");
+        let lan_base = format!("http://{lan_ip}:{keyed_port}");
+        let wrong_key = "not-the-launch-key";
+        assert_eq!(
+            get_status(&client, &format!("{lan_base}/v1/models"), None).await,
+            401,
+            "{kind:?} served the LAN without a key"
+        );
+        assert_eq!(
+            get_status(
+                &client,
+                &format!("{lan_base}/v1/models"),
+                Some(wrong_key)
+            )
+            .await,
+            401,
+            "{kind:?} accepted a wrong key on the LAN"
+        );
+        assert_eq!(
+            get_status(
+                &client,
+                &format!("{lan_base}/v1/models"),
+                Some(&launch_key)
+            )
+            .await,
+            200,
+            "{kind:?} rejected the launch key on the LAN"
+        );
+        assert_eq!(
+            get_status(&client, &format!("{loopback_base}/v1/models"), None).await,
+            401,
+            "{kind:?} served loopback without a key while keyed"
+        );
+        assert_eq!(
+            get_status(
+                &client,
+                &format!("{loopback_base}/v1/models"),
+                Some(&launch_key)
+            )
+            .await,
+            200,
+            "{kind:?} rejected the launch key on loopback"
+        );
+
+        let mut renamed = keyed.clone();
+        renamed.api_key = renamed_key.clone();
+        let reused = supervisor
+            .switch(&handle, &renamed, Some(kind))
+            .await
+            .expect("reuse running engine after saved key rename");
+        assert_eq!(
+            reused.pid,
+            Some(pid),
+            "{kind:?} restarted when the saved key was renamed"
+        );
+        let (active, launch) = supervisor
+            .active_connection()
+            .await
+            .expect("active connection after rename");
+        assert_eq!(launch, launch_key, "{kind:?} launch key changed in place");
+        assert_eq!(active.pid, pid);
+
+        let config = engines::active_chat_config(&renamed, &active, &launch);
+        assert_eq!(config.api_key, launch_key, "{kind:?} chat config key");
+        assert_eq!(config.host, "127.0.0.1");
+        assert_eq!(config.port, keyed_port);
+        let model_name = config.model_display_name().expect("chat model name");
+        let config_key = config.api_key.trim();
+        let config_base = format!("http://{}:{}", config.connect_host(), config.port);
+        let (status, body) = chat_status(
+            &client,
+            &config_base,
+            (!config_key.is_empty()).then_some(config_key),
+            &model_name,
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "{kind:?} chat with launch key failed after saved key rename: {body}"
+        );
+        let (status, _) = chat_status(
+            &client,
+            &loopback_base,
+            Some(&renamed_key),
+            &model_name,
+        )
+        .await;
+        assert_eq!(
+            status, 401,
+            "{kind:?} engine accepted the renamed saved key instead of its launch key"
+        );
+
+        let backend = crate::gateway::GatewayBackend::from_active(&active, launch.clone());
+        assert_eq!(backend.api_key, launch_key, "{kind:?} gateway backend key");
+        assert_eq!(backend.host, active.host);
+        assert_eq!(backend.port, active.port);
+        let backend_model = backend.model.clone().expect("gateway backend model");
+        let backend_base = format!("http://{}:{}", backend.host, backend.port);
+        let backend_key = backend.api_key.trim();
+        let (status, body) = chat_status(
+            &client,
+            &backend_base,
+            (!backend_key.is_empty()).then_some(backend_key),
+            &backend_model,
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "{kind:?} gateway upstream request failed after saved key rename: {body}"
+        );
+        let (status, _) = chat_status(
+            &client,
+            &backend_base,
+            Some(&renamed_key),
+            &backend_model,
+        )
+        .await;
+        assert_eq!(
+            status, 401,
+            "{kind:?} gateway backend upstream accepted the renamed saved key"
+        );
+
+        supervisor
+            .switch(&handle, &renamed, None)
+            .await
+            .expect("stop keyed engine");
+        cleanup.pid.store(0, Ordering::SeqCst);
+    }
+
+    let captured = logs.lock().expect("log capture lock");
+    for key in &keys {
+        assert!(
+            !captured.iter().any(|(_, line)| line.contains(key)),
+            "engine logs exposed a Local API key"
+        );
+    }
+    drop(captured);
+    drop(cleanup);
+}
+
+fn real_lan_ipv4() -> Option<Ipv4Addr> {
+    if let Some(ip) = std::env::var_os("MIKROTITAN_REAL_LAN_IP")
+        .and_then(|value| value.to_string_lossy().parse::<Ipv4Addr>().ok())
+    {
+        return Some(ip);
+    }
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
+fn stage_real_bin_dir(source: &Path, root: &Path) -> PathBuf {
+    let staged = root.join("bin");
+    fs::create_dir_all(&staged).expect("create staged bin dir");
+    for entry in fs::read_dir(source).expect("read real engine bin dir") {
+        let entry = entry.expect("staged bin entry");
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        if matches!(name_text.as_ref(), ".runtime" | ".staging" | ".rollback") {
+            continue;
+        }
+        let target = entry.path();
+        let link = staged.join(&name);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, &link).expect("link staged engine tool");
+        }
+        #[cfg(not(unix))]
+        {
+            if target.is_file() {
+                fs::copy(&target, &link).expect("copy staged engine tool");
+            }
+        }
+    }
+    staged
+}
+
+fn real_engine_base_settings(gguf: &Path, jns: &Path) -> AppSettings {
+    let mut settings = AppSettings::default();
+    settings.model_path = jns.to_string_lossy().to_string();
+    settings.llama_model_path = gguf.to_string_lossy().to_string();
+    settings.host = "127.0.0.1".into();
+    settings.ctx_size = 2048;
+    settings.llama_ctx_size = 2048;
+    settings.mtp_mode = "off".into();
+    settings.mtp_path.clear();
+    settings.draft_path.clear();
+    settings.llama_mtp_mode = "off".into();
+    settings.llama_mtp_path.clear();
+    settings.llama_draft_path.clear();
+    settings.llama_mmproj_path.clear();
+    settings.llama_loras.clear();
+    settings.llama_gpu_layers = 0;
+    settings.llama_flash_attn = "auto".into();
+    settings.llama_kv_cache_k = "f16".into();
+    settings.llama_kv_cache_v = "f16".into();
+    settings.llama_direct_cpu_moe = false;
+    settings.launch_env.clear();
+    settings
+}
+
+fn engine_port(kind: EngineKind, settings: &AppSettings) -> u16 {
+    match kind {
+        EngineKind::Llama => settings.llama_port,
+        EngineKind::Janas => settings.port,
+    }
+}
+
+fn log_tail(logs: &Arc<Mutex<Vec<(String, String)>>>) -> Vec<String> {
+    logs.lock()
+        .map(|guard| {
+            guard
+                .iter()
+                .rev()
+                .take(20)
+                .map(|(_, line)| line.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+async fn wait_until_ready_real(
+    supervisor: &EngineSupervisor<MockRuntime>,
+    kind: EngineKind,
+    logs: &Arc<Mutex<Vec<(String, String)>>>,
+) -> EngineSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let snapshot = supervisor.snapshot().await;
+        if snapshot.status == EngineStatus::Ready {
+            return snapshot;
+        }
+        if snapshot.status == EngineStatus::Disconnected {
+            panic!(
+                "{kind:?} failed before ready: {}; logs: {:?}",
+                snapshot.detail,
+                log_tail(logs)
+            );
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "{kind:?} timed out before ready: {snapshot:?}; logs: {:?}",
+                log_tail(logs)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn process_args(pid: u32) -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        Some(
+            raw.split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).to_string())
+                .collect(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn process_env(pid: u32, name: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
+        raw.split(|byte| *byte == 0).find_map(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            let (key, value) = entry.split_once('=')?;
+            (key == name).then(|| value.to_string())
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, name);
+        None
+    }
+}
+
+fn follows(args: &[String], flag: &str, value: &str) -> bool {
+    args.windows(2)
+        .any(|pair| pair[0] == flag && pair[1] == value)
+}
+
+async fn get_status(client: &reqwest::Client, url: &str, bearer: Option<&str>) -> u16 {
+    let mut request = client.get(url);
+    if let Some(key) = bearer {
+        request = request.bearer_auth(key);
+    }
+    request
+        .send()
+        .await
+        .expect("real engine GET request")
+        .status()
+        .as_u16()
+}
+
+async fn chat_status(
+    client: &reqwest::Client,
+    base: &str,
+    bearer: Option<&str>,
+    model: &str,
+) -> (u16, String) {
+    let mut request = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "Reply with OK."}],
+            "max_tokens": 8,
+            "temperature": 0,
+            "stream": false
+        }));
+    if let Some(key) = bearer {
+        request = request.bearer_auth(key);
+    }
+    let response = request
+        .send()
+        .await
+        .expect("real engine completion request");
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    (status, body)
 }
 
 fn set_executable(path: &Path) {

@@ -537,8 +537,8 @@ function ApprovalCard({
             />
             Always allow this command here
             <span className="text-slate-600">
-              · also covers the same command with extra arguments; irreversible
-              and sensitive commands still ask
+              · covers only this exact command; irreversible and sensitive
+              commands still ask
             </span>
           </label>
         ) : null}

@@ -3056,8 +3056,9 @@ function AgentConfiguration({
                   <p className="text-[9px] leading-4 text-slate-600">
                     Nothing remembered yet. Approving a shell command with
                     “Always allow this command here” adds it to this workspace.
-                    Rules match the same command with extra arguments; compound
-                    commands and commands containing likely secrets never match.
+                    Rules match only the exact command that was approved; extra
+                    arguments, compound commands and commands containing likely
+                    secrets never match.
                   </p>
                 )}
               </>

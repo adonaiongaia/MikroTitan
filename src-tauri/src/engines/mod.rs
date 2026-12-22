@@ -119,9 +119,11 @@ pub struct EngineLaunch {
     /// True when the build advertises Janas's calibration surface. The app
     /// still starts calibration only when the user asks for it.
     pub calibration_supported: bool,
-    /// The key this launch passed to the engine, kept only for the private
-    /// `/metrics` scrape and local Janas requests. It is never serialized,
-    /// logged or published.
+    /// The key this launch passed to the engine through its environment
+    /// variable. Chat, agent runs, the gateway's upstream requests and private
+    /// engine probes authenticate with this launch key, not the saved setting:
+    /// changing the saved Local API key applies to the next launch and must
+    /// not break a running engine. It is never serialized, logged or published.
     pub api_key: String,
     /// Fallback rungs still available for this process. The supervisor walks
     /// them only when the child exits before `/health` answers, so a binary
@@ -170,6 +172,24 @@ impl From<&EngineLaunch> for ActiveEngineInfo {
             calibration_supported: launch.calibration_supported,
         }
     }
+}
+
+/// Build the chat proxy settings for the active child. The proxy authenticates
+/// with the key the child was launched with: editing the saved Local API key
+/// applies on the next launch and must not break a running engine's chat.
+pub fn active_chat_config(
+    saved: &AppSettings,
+    active: &ActiveEngineInfo,
+    launch_key: &str,
+) -> AppSettings {
+    let mut config = saved.clone();
+    config.host = active.host.clone();
+    config.port = active.port;
+    config.ctx_size = active.context_window;
+    config.llama_ctx_size = active.context_window;
+    config.model_path = active.model.clone();
+    config.api_key = launch_key.to_string();
+    config
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -355,6 +375,15 @@ impl<R: Runtime> EngineSupervisor<R> {
             .await
             .as_ref()
             .map(|active| active.info.clone())
+    }
+
+    /// Active engine metadata together with the API key its process was
+    /// launched with, read under one lock so a switch cannot mix the two.
+    pub async fn active_connection(&self) -> Option<(ActiveEngineInfo, String)> {
+        let active = self.active.lock().await;
+        active
+            .as_ref()
+            .map(|active| (active.info.clone(), active.launch.api_key.clone()))
     }
 
     /// The command layer uses this to refuse replacing a binary that is still
@@ -545,7 +574,13 @@ impl<R: Runtime> EngineSupervisor<R> {
         // Only after the launch is published: a fast health response must not
         // be overwritten by the LoadingModel snapshot and strand the UI.
         if kind == EngineKind::Llama {
-            llama::spawn_health_probe(app.clone(), launch.pid, launch.host.clone(), launch.port);
+            llama::spawn_health_probe(
+                app.clone(),
+                launch.pid,
+                launch.host.clone(),
+                launch.port,
+                launch.api_key.clone(),
+            );
         }
 
         let runner_for_monitor = runner.clone();
@@ -1516,5 +1551,47 @@ mod hardening_tests {
             serde_json::to_string(&WarningKind::Adapter).unwrap(),
             "\"adapter\""
         );
+    }
+
+    #[tokio::test]
+    async fn active_connection_and_chat_config_use_the_launch_key() {
+        let supervisor = EngineSupervisor::new_mock(Arc::new(EngineManager::new(8080)));
+        let launch = EngineLaunch {
+            kind: EngineKind::Llama,
+            pid: 42,
+            host: "127.0.0.1".into(),
+            port: 8081,
+            model: "/models/test.gguf".into(),
+            context_window: 4096,
+            mmproj_path: None,
+            started_at_ms: 0,
+            probe: EngineProbe::default(),
+            metrics_enabled: false,
+            calibration_supported: false,
+            api_key: "launch-key".into(),
+            fallbacks: Vec::new(),
+            exit_rx: None,
+        };
+        let info = ActiveEngineInfo::from(&launch);
+        *supervisor.active.lock().await = Some(ActiveEngine {
+            info: info.clone(),
+            launch,
+            ready: Arc::new(AtomicBool::new(true)),
+            settings: AppSettings::default(),
+        });
+
+        let (active, key) = supervisor.active_connection().await.expect("active engine");
+        assert_eq!(active.pid, 42);
+        assert_eq!(key, "launch-key");
+
+        let mut saved = AppSettings::default();
+        saved.api_key = "new-saved-key".into();
+        let config = active_chat_config(&saved, &active, &key);
+        assert_eq!(config.api_key, "launch-key");
+        assert_eq!(config.host, "127.0.0.1");
+        assert_eq!(config.port, 8081);
+        assert_eq!(config.ctx_size, 4096);
+        assert_eq!(config.llama_ctx_size, 4096);
+        assert_eq!(config.model_path, "/models/test.gguf");
     }
 }

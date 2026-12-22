@@ -21,7 +21,7 @@ use crate::{
     engines::{ActiveEngineInfo, EngineSupervisor},
     error::{AppError, AppResult},
     settings::{expand_home, AppSettings, SettingsStore},
-    util::now_ms,
+    util::{now_ms, sha256_file},
 };
 
 // ---------------------------------------------------------------------------
@@ -2319,9 +2319,13 @@ pub async fn verify_local_model(
         .as_ref()
         .and_then(|(record, file)| record.checksums.get(file).cloned());
     let hash_path = target.clone();
-    let actual = tauri::async_runtime::spawn_blocking(move || sha256_file(&hash_path))
-        .await
-        .map_err(|err| AppError::message(format!("Could not hash that model: {err}")))??;
+    let actual = tauri::async_runtime::spawn_blocking(move || {
+        sha256_file(&hash_path).map_err(|err| {
+            AppError::message(format!("Could not hash {}: {err}", hash_path.display()))
+        })
+    })
+    .await
+    .map_err(|err| AppError::message(format!("Could not hash that model: {err}")))??;
     let (ok, message) = match expected.as_deref() {
         Some(expected) if !expected.eq_ignore_ascii_case(&actual) => (
             false,
@@ -2512,22 +2516,6 @@ fn validate_model_file(settings: &AppSettings, path: &str) -> AppResult<PathBuf>
         return Err(AppError::message("That model path is not a file."));
     }
     Ok(target)
-}
-
-fn sha256_file(path: &Path) -> AppResult<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read as _;
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[cfg(unix)]

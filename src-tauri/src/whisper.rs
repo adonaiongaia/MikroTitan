@@ -32,7 +32,6 @@
 
 use std::{
     fs,
-    io::Read,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -44,7 +43,6 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::{io::AsyncWriteExt, sync::Mutex};
 use uuid::Uuid;
@@ -56,7 +54,7 @@ use crate::{
         managed_bin_dir,
     },
     settings::{AppSettings, SettingsStore},
-    util::{truncate_line, write_private_temp},
+    util::{sha256_file, truncate_line, write_private_temp},
 };
 
 pub const PROGRESS_EVENT: &str = "whisper://progress";
@@ -974,7 +972,7 @@ async fn download_model_inner(
             .map_err(|err| crate::engines::io_error("Could not inspect the Whisper model", final_path, err))?;
         if metadata.len() == spec.size_bytes {
             let path = final_path.to_path_buf();
-            let probe = tokio::task::spawn_blocking(move || sha256_file(&path))
+            let probe = tokio::task::spawn_blocking(move || hash_whisper_model(&path))
                 .await
                 .map_err(|err| AppError::message(format!("The checksum task failed: {err}")))??;
             if probe.eq_ignore_ascii_case(spec.sha256) {
@@ -1035,7 +1033,7 @@ async fn download_model_inner(
         "Verifying the model with SHA-256…".into(),
     );
     let part_for_hash = part.clone();
-    let digest = tokio::task::spawn_blocking(move || sha256_file(&part_for_hash))
+    let digest = tokio::task::spawn_blocking(move || hash_whisper_model(&part_for_hash))
         .await
         .map_err(|err| AppError::message(format!("The checksum task failed: {err}")))??;
     if !digest.eq_ignore_ascii_case(spec.sha256) {
@@ -1215,21 +1213,9 @@ async fn download_with_progress(
     Ok(())
 }
 
-fn sha256_file(path: &Path) -> AppResult<String> {
-    let mut file = fs::File::open(path)
-        .map_err(|err| crate::engines::io_error("Could not open the downloaded file", path, err))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|err| crate::engines::io_error("Could not read the downloaded file", path, err))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+fn hash_whisper_model(path: &Path) -> AppResult<String> {
+    sha256_file(path)
+        .map_err(|err| crate::engines::io_error("Could not hash the Whisper model", path, err))
 }
 
 fn emit_progress(

@@ -67,6 +67,9 @@ pub struct HelpCapabilities {
     pub kv_cache: bool,
     pub metrics: bool,
     pub jinja: bool,
+    /// `--api-key` plus its documented `LLAMA_API_KEY` environment variable:
+    /// the server can require the key without putting it on the command line.
+    pub api_key: bool,
     pub top_k: bool,
     pub alias: bool,
     pub mmproj_flag: Option<&'static str>,
@@ -137,6 +140,15 @@ fn option_block(help: &str, flag: &str) -> Option<String> {
 fn advertises_option(help: &str, flag: &str) -> bool {
     option_block(help, flag)
         .map(|block| !block.to_ascii_lowercase().contains("has been removed"))
+        .unwrap_or(false)
+}
+
+/// True when the help text's `--api-key` option documents `LLAMA_API_KEY`.
+/// A build without it can only take the key on the command line, so the
+/// launcher treats the key as unusable and stays on loopback.
+fn api_key_env_supported(help: &str) -> bool {
+    option_block(help, "--api-key")
+        .map(|block| advertises(&block, "LLAMA_API_KEY"))
         .unwrap_or(false)
 }
 
@@ -274,6 +286,7 @@ pub fn help_capabilities(help: &str, build: Option<u64>) -> HelpCapabilities {
         kv_cache: advertises(help, "--cache-type-k") && advertises(help, "--cache-type-v"),
         metrics: advertises(help, "--metrics"),
         jinja: advertises(help, "--jinja"),
+        api_key: advertises_option(help, "--api-key") && api_key_env_supported(help),
         top_k: advertises(help, "--top-k"),
         alias: advertises(help, "--alias"),
         mmproj_flag: first_flag(help, &["--mmproj", "-mm"]),
@@ -320,6 +333,9 @@ pub struct LlamaLayout {
     pub kv_cache: bool,
     pub metrics: bool,
     pub jinja: bool,
+    /// This build accepts the Local API key through `LLAMA_API_KEY`, so a LAN
+    /// bind can require it without a command-line argument.
+    pub api_key: bool,
     pub top_k: bool,
     pub alias: bool,
     /// The flag this build uses for a multimodal projector, if it advertises
@@ -417,8 +433,8 @@ impl LlamaRunner {
         Ok((output, layout, probe))
     }
 
-    fn validate_port(settings: &AppSettings) -> AppResult<()> {
-        let host = bind_host(settings);
+    fn validate_port(settings: &AppSettings, layout: &LlamaLayout) -> AppResult<()> {
+        let host = settings.engine_hosts(layout.api_key).bind;
         let port = settings.llama_port;
         if port == 0 {
             return Err(AppError::message(
@@ -442,10 +458,10 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
         app: &AppHandle<R>,
         settings: &AppSettings,
     ) -> AppResult<EngineLaunch> {
-        Self::validate_port(settings)?;
         let path = Self::binary_path(app)?;
         let bin = managed_bin_dir(app)?;
         let (output, layout, mut probe) = self.probe_full(app, settings).await?;
+        Self::validate_port(settings, &layout)?;
         // Auto offload is resolved against this launch's own probe, so a
         // CPU-only build, a missing GPU device and an extra-argument override
         // each keep their meaning. The clone never reaches the settings store:
@@ -497,8 +513,8 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             16_384
         };
         probe.warning = combine_warnings(probe.warning.take(), build_warnings);
-        let bind_host = bind_host(settings);
-        let connect_host = settings.connect_host().to_string();
+        let hosts = effective.engine_hosts(layout.api_key);
+        let api_key = effective_api_key(&effective, &layout).to_string();
 
         let mut command = Command::new(&path);
         command
@@ -509,8 +525,20 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             .stderr(Stdio::piped())
             .kill_on_drop(false);
         apply_library_path(&mut command, Some(&bin));
+        // Inherited environment variables and saved launch overrides must not
+        // add another key or override the bind address; the launcher owns these.
+        for name in MANAGED_ENGINE_ENV {
+            command.env_remove(name);
+        }
         for (name, value) in &settings.launch_env {
-            command.env(name, value);
+            if !managed_engine_env(name) {
+                command.env(name, value);
+            }
+        }
+        if !api_key.is_empty() {
+            // Pass the key through the environment so it does not appear in
+            // the process command line.
+            command.env("LLAMA_API_KEY", &api_key);
         }
         #[cfg(unix)]
         command.process_group(0);
@@ -528,7 +556,7 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
         let launch = EngineLaunch {
             kind: EngineKind::Llama,
             pid,
-            host: connect_host.clone(),
+            host: hosts.connect,
             port: settings.llama_port,
             model: settings::expand_home(settings.llama_model_path.trim())
                 .to_string_lossy()
@@ -545,7 +573,7 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             probe,
             metrics_enabled: layout.metrics,
             calibration_supported: false,
-            api_key: settings.api_key.trim().to_string(),
+            api_key,
             fallbacks,
             exit_rx: Some(exit_rx),
         };
@@ -572,7 +600,6 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             }
         });
 
-        let _ = bind_host;
         Ok(launch)
     }
 
@@ -623,7 +650,7 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             }
             let now = Instant::now();
             let (completion, prompt, kv) = if launch.metrics_enabled {
-                fetch_metrics(&client, &metrics_url).await
+                fetch_metrics(&client, &metrics_url, &launch.api_key).await
             } else {
                 (0, 0, 0.0)
             };
@@ -1160,15 +1187,6 @@ fn force_cpu_launch(args: &mut Vec<String>, layout: &LlamaLayout) {
     }
 }
 
-fn bind_host(settings: &AppSettings) -> String {
-    let host = settings.host.trim();
-    if host.is_empty() {
-        "127.0.0.1".into()
-    } else {
-        host.to_string()
-    }
-}
-
 fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec<String>) {
     let help = output.help_text.as_str();
     let help_missing = help.trim().is_empty();
@@ -1219,6 +1237,7 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
                 kv_cache: false,
                 metrics: false,
                 jinja: false,
+                api_key: caps.api_key,
                 top_k: false,
                 alias: false,
                 mmproj_flag,
@@ -1398,6 +1417,7 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
             kv_cache,
             metrics,
             jinja,
+            api_key: caps.api_key,
             top_k,
             alias,
             mmproj_flag,
@@ -1457,6 +1477,34 @@ fn lora_scaled_entry(path: &Path, scale: f32) -> AppResult<String> {
         )));
     }
     Ok(format!("{path}:{scale:.2}"))
+}
+
+/// Environment variables llama.cpp reads for flags the launcher owns.
+const MANAGED_ENGINE_ENV: [&str; 6] = [
+    "LLAMA_API_KEY",
+    "LLAMA_ARG_API_KEY",
+    "LLAMA_API_KEY_FILE",
+    "LLAMA_ARG_API_KEY_FILE",
+    "LLAMA_ARG_HOST",
+    "LLAMA_ARG_PORT",
+];
+
+fn managed_engine_env(name: &str) -> bool {
+    MANAGED_ENGINE_ENV
+        .iter()
+        .any(|managed| name.eq_ignore_ascii_case(managed))
+}
+
+/// Return the key actually passed to llama-server through `LLAMA_API_KEY`. A
+/// build without environment key support, or a saved key with a comma that
+/// llama.cpp would read as several keys, gets none so the launch record stays
+/// accurate.
+fn effective_api_key<'a>(settings: &'a AppSettings, layout: &LlamaLayout) -> &'a str {
+    if layout.api_key {
+        settings.usable_engine_api_key()
+    } else {
+        ""
+    }
 }
 
 fn build_args(
@@ -1528,17 +1576,19 @@ fn build_args(
     };
 
     let mut warnings = Vec::new();
+    let hosts = settings.engine_hosts(layout.api_key);
+    if let Some(warning) = hosts.warning.clone() {
+        warnings.push(warning);
+    }
     let model_text = model.to_string_lossy().to_string();
-    let host = bind_host(settings);
     let mut args = vec![
         layout.model_flag.to_string(),
         model_text.clone(),
         "--host".into(),
-        host,
+        hosts.bind,
         "--port".into(),
         settings.llama_port.to_string(),
     ];
-
     if let Some(path) = mmproj.as_ref() {
         if let Some(flag) = layout.mmproj_flag {
             args.push(flag.into());
@@ -1546,7 +1596,7 @@ fn build_args(
         }
     }
 
-    let extra_args = if settings.llama_extra_args.trim().is_empty() {
+    let mut extra_args = if settings.llama_extra_args.trim().is_empty() {
         Vec::new()
     } else {
         shell_words::split(&settings.llama_extra_args).map_err(|err| {
@@ -1555,6 +1605,12 @@ fn build_args(
             ))
         })?
     };
+    if crate::settings::strip_managed_engine_args(&mut extra_args) {
+        warnings.push(
+            "Extra llama arguments set --host, --port, --api-key or --api-key-file. The launcher owns those values, so they were ignored; change the Server address, port or Local API key in Settings instead."
+                .into(),
+        );
+    }
     let extra_has = |flag: &str| {
         extra_args
             .iter()
@@ -1982,6 +2038,7 @@ pub(super) fn spawn_health_probe<R: Runtime>(
     pid: u32,
     host: String,
     port: u16,
+    api_key: String,
 ) {
     tauri::async_runtime::spawn(async move {
         let client = reqwest::Client::builder()
@@ -1995,12 +2052,11 @@ pub(super) fn spawn_health_probe<R: Runtime>(
             if !pid_alive(pid) {
                 return;
             }
-            if let Ok(response) = client
-                .get(&url)
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-            {
+            let mut request = client.get(&url).timeout(Duration::from_secs(2));
+            if !api_key.is_empty() {
+                request = request.bearer_auth(&api_key);
+            }
+            if let Ok(response) = request.send().await {
                 if response.status().is_success() {
                     if let Some(supervisor) = supervisor_handle(&app) {
                         // The supervisor publishes the launch before this probe
@@ -2041,8 +2097,16 @@ fn supervisor_handle<R: Runtime>(
         .map(|state| state.inner().clone())
 }
 
-async fn fetch_metrics(client: &reqwest::Client, url: &str) -> (u64, u64, f64) {
-    let Ok(response) = client.get(url).timeout(Duration::from_secs(2)).send().await else {
+async fn fetch_metrics(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+) -> (u64, u64, f64) {
+    let mut request = client.get(url).timeout(Duration::from_secs(2));
+    if !api_key.is_empty() {
+        request = request.bearer_auth(api_key);
+    }
+    let Ok(response) = request.send().await else {
         return (0, 0, 0.0);
     };
     if !response.status().is_success() {
@@ -2482,6 +2546,7 @@ mod tests {
             kv_cache: true,
             metrics: true,
             jinja: true,
+            api_key: true,
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
@@ -2936,6 +3001,7 @@ mod tests {
             kv_cache: true,
             metrics: true,
             jinja: true,
+            api_key: true,
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
@@ -2983,6 +3049,7 @@ mod tests {
             kv_cache: true,
             metrics: true,
             jinja: true,
+            api_key: true,
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
@@ -3036,6 +3103,7 @@ mod tests {
             kv_cache: true,
             metrics: true,
             jinja: true,
+            api_key: true,
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
@@ -3159,6 +3227,7 @@ mod tests {
             kv_cache: true,
             metrics: true,
             jinja: true,
+            api_key: true,
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
@@ -3367,6 +3436,7 @@ mod tests {
             kv_cache: true,
             metrics: true,
             jinja: true,
+            api_key: true,
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
@@ -3417,6 +3487,7 @@ mod tests {
             kv_cache: true,
             metrics: true,
             jinja: true,
+            api_key: true,
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
@@ -3467,6 +3538,7 @@ mod tests {
             kv_cache: true,
             metrics: true,
             jinja: true,
+            api_key: true,
             top_k: true,
             alias: true,
             mmproj_flag: Some("--mmproj"),
@@ -3991,5 +4063,121 @@ mod tests {
             ),
             Err(LoraApplyResult::RestartRequired)
         );
+    }
+
+    #[test]
+    fn llama_gets_the_local_api_key_without_exposing_a_lan_without_one() {
+        let root = std::env::temp_dir().join(format!(
+            "janas-llama-auth-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).expect("create auth test dir");
+        let model = root.join("model.gguf");
+        write_gguf(&model, None);
+        let flag_value = |args: &[String], flag: &str| {
+            args.iter()
+                .position(|argument| argument == flag)
+                .and_then(|index| args.get(index + 1))
+                .cloned()
+        };
+
+        let mut settings = AppSettings::default();
+        settings.llama_model_path = model.to_string_lossy().to_string();
+        settings.host = "0.0.0.0".into();
+        settings.api_key = "local-secret".into();
+        let layout = test_layout(true);
+        let (args, warnings) = build_args(&settings, &layout).expect("build args");
+        assert_eq!(flag_value(&args, "--host").as_deref(), Some("0.0.0.0"));
+        assert_eq!(flag_value(&args, "--api-key"), None);
+        assert!(!args
+            .iter()
+            .any(|argument| argument.contains("local-secret")));
+        assert_eq!(effective_api_key(&settings, &layout), "local-secret");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Without a Local API key, a LAN address is reduced to loopback.
+        settings.api_key.clear();
+        let (args, warnings) = build_args(&settings, &layout).expect("build args");
+        assert_eq!(flag_value(&args, "--host").as_deref(), Some("127.0.0.1"));
+        assert_eq!(flag_value(&args, "--api-key"), None);
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("Local API key")));
+
+        // A build without LLAMA_API_KEY support cannot expose the LAN even with a key.
+        settings.api_key = "local-secret".into();
+        let mut no_key_support = test_layout(true);
+        no_key_support.api_key = false;
+        let (args, warnings) = build_args(&settings, &no_key_support).expect("build args");
+        assert_eq!(flag_value(&args, "--host").as_deref(), Some("127.0.0.1"));
+        assert_eq!(flag_value(&args, "--api-key"), None);
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("--api-key")));
+        assert_eq!(effective_api_key(&settings, &no_key_support), "");
+
+        // A comma would make llama.cpp read several keys, so it is unusable.
+        settings.api_key = "one,two".into();
+        let (args, warnings) = build_args(&settings, &layout).expect("build args");
+        assert_eq!(flag_value(&args, "--host").as_deref(), Some("127.0.0.1"));
+        assert_eq!(flag_value(&args, "--api-key"), None);
+        assert!(warnings.iter().any(|warning| warning.contains("comma")));
+        assert_eq!(effective_api_key(&settings, &layout), "");
+        settings.api_key = "local-secret".into();
+        assert_eq!(effective_api_key(&settings, &layout), "local-secret");
+
+        // Extra args cannot override the managed host, port or key.
+        settings.host = "127.0.0.1".into();
+        settings.llama_extra_args = "--host 0.0.0.0 --port=9999 --api-key injected --api-key-file file.keys --api-key-file=other.keys --threads 4".into();
+        let (args, warnings) = build_args(&settings, &layout).expect("build args");
+        assert_eq!(flag_value(&args, "--host").as_deref(), Some("127.0.0.1"));
+        assert_eq!(flag_value(&args, "--port").as_deref(), Some("8081"));
+        assert_eq!(flag_value(&args, "--api-key"), None);
+        assert_eq!(flag_value(&args, "--threads").as_deref(), Some("4"));
+        assert!(!args.iter().any(|argument| {
+            argument.contains("local-secret")
+                || argument == "9999"
+                || argument == "injected"
+                || argument == "file.keys"
+                || argument == "other.keys"
+        }));
+        assert_eq!(effective_api_key(&settings, &layout), "local-secret");
+        assert!(warnings.iter().any(|warning| warning.contains("ignored")));
+
+        // Environment variables cannot add another key or override the bind.
+        assert!(managed_engine_env("LLAMA_API_KEY"));
+        assert!(managed_engine_env("llama_arg_api_key_file"));
+        assert!(managed_engine_env("LLAMA_ARG_HOST"));
+        assert!(managed_engine_env("LLAMA_ARG_PORT"));
+        assert!(!managed_engine_env("JANAS_ATTN"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probes_api_key_support_from_help() {
+        let router = "usage: llama-server [options]\n  -m, --model FILE\n  --api-key KEY   API key (default: none)\n                  (env: LLAMA_API_KEY)\n";
+        assert!(help_capabilities(router, Some(12_000)).api_key);
+        // The flag alone cannot protect the LAN without the environment variable.
+        let flag_only = "usage: llama-server [options]\n  --api-key KEY\n";
+        assert!(!help_capabilities(flag_only, Some(12_000)).api_key);
+        assert!(!help_capabilities("usage: llama-server [options]\n  --port PORT\n", Some(12_000)).api_key);
+        assert!(!help_capabilities("", Some(12_000)).api_key);
+        // A key file does not prove that `--api-key` itself is supported.
+        let key_file_only = "usage: llama-server [options]\n  --api-key-file FNAME\n";
+        assert!(!help_capabilities(key_file_only, Some(12_000)).api_key);
+        let output = ProbeOutput {
+            help_text: router.into(),
+            build: Some(12_000),
+            ..ProbeOutput::default()
+        };
+        let (layout, _) = layout_for(&output, &AppSettings::default());
+        assert!(layout.api_key);
+        let legacy = ProbeOutput {
+            help_text: router.into(),
+            build: Some(1_800),
+            ..ProbeOutput::default()
+        };
+        assert!(layout_for(&legacy, &AppSettings::default()).0.api_key);
     }
 }

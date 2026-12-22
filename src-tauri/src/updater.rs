@@ -44,6 +44,7 @@ use crate::{
     engines::{binary, EngineSupervisor},
     error::{AppError, AppResult},
     gateway::GatewayManager,
+    util::sha256_file,
 };
 
 const RELEASES_API: &str =
@@ -154,6 +155,9 @@ pub(crate) fn current_version() -> AppResult<AppVersion> {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    /// GitHub's SHA-256 digest for the asset (`sha256:<hex>`), when present.
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -186,6 +190,29 @@ struct UpdateCandidate {
 pub(crate) fn is_x86_64_appimage(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".appimage") && (lower.contains("amd64") || lower.contains("x86_64"))
+}
+
+/// GitHub release asset digests use the form `sha256:<64 hex digits>`. Return
+/// the lowercase hex when valid; any other algorithm, length or character is
+/// rejected.
+fn parse_sha256_digest(raw: &str) -> Option<String> {
+    let (algorithm, hex) = raw.trim().split_once(':')?;
+    if !algorithm.eq_ignore_ascii_case("sha256") {
+        return None;
+    }
+    normalize_sha256_hex(hex)
+}
+
+fn normalize_sha256_hex(raw: &str) -> Option<String> {
+    let hex = raw.trim();
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
+}
+
+fn asset_sha256(asset: &GhAsset) -> Option<String> {
+    asset.digest.as_deref().and_then(parse_sha256_digest)
 }
 
 /// Pick the x86-64 AppImage whose filename version matches the release. Both
@@ -547,7 +574,11 @@ pub async fn check_for_update() -> AppResult<UpdateInfo> {
 
     let available = candidate.version > current;
     let has_asset = candidate.asset.is_some();
-    let can_install = available && has_asset && has_appimage;
+    let has_digest = candidate
+        .asset
+        .as_ref()
+        .is_some_and(|asset| asset_sha256(asset).is_some());
+    let can_install = available && has_asset && has_digest && has_appimage;
     let message = if !available {
         if candidate.version < current {
             format!(
@@ -560,6 +591,11 @@ pub async fn check_for_update() -> AppResult<UpdateInfo> {
     } else if !has_asset {
         format!(
             "MikroTitan {} is available, but that release has no matching x86-64 AppImage yet. Open the release page to check.",
+            candidate.version
+        )
+    } else if !has_digest {
+        format!(
+            "MikroTitan {} is available, but its release asset has no valid SHA-256 digest, so in-place install is disabled. Open the release page to download it.",
             candidate.version
         )
     } else if !has_appimage {
@@ -616,6 +652,12 @@ pub async fn install_app_update(
             candidate.version
         ))
     })?;
+    let expected_sha256 = asset_sha256(&asset).ok_or_else(|| {
+        AppError::message(format!(
+            "MikroTitan {} has no valid SHA-256 digest on its GitHub release asset, so the update cannot be verified. Open the release page to download it.",
+            candidate.version
+        ))
+    })?;
     let url = validate_https_url(&asset.browser_download_url)?;
     let installed_name = install_file_name(&asset.name).ok_or_else(|| {
         AppError::message("The release asset name is not a safe AppImage filename.")
@@ -654,6 +696,7 @@ pub async fn install_app_update(
         &installed,
         &backup,
         candidate.version,
+        &expected_sha256,
     )
     .await
     {
@@ -824,6 +867,7 @@ async fn install_inner(
     installed: &Path,
     backup: &Path,
     version: AppVersion,
+    expected_sha256: &str,
 ) -> AppResult<InstalledUpdate> {
     emit_progress(
         app,
@@ -843,7 +887,10 @@ async fn install_inner(
         "Verifying the downloaded AppImage…".into(),
     );
     let staged_for_verify = staged.to_path_buf();
-    tokio::task::spawn_blocking(move || verify_appimage(&staged_for_verify))
+    let expected_for_verify = expected_sha256.to_string();
+    tokio::task::spawn_blocking(move || {
+        verify_downloaded_appimage(&staged_for_verify, &expected_for_verify)
+    })
         .await
         .map_err(|err| {
             AppError::message(format!("The update verification task failed: {err}"))
@@ -1051,6 +1098,30 @@ pub(crate) fn verify_appimage(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+/// Verify a freshly downloaded update: the ELF check first, then the SHA-256
+/// digest GitHub reports for the release asset. A renamed, substituted or
+/// tampered file fails here before the running AppImage is touched.
+pub(crate) fn verify_downloaded_appimage(path: &Path, expected_sha256: &str) -> AppResult<()> {
+    let expected = normalize_sha256_hex(expected_sha256).ok_or_else(|| {
+        AppError::message(
+            "The release asset SHA-256 digest is not valid, so the update was not installed.",
+        )
+    })?;
+    verify_appimage(path)?;
+    let actual = sha256_file(path).map_err(|err| {
+        AppError::message(format!(
+            "Could not hash {} to verify its SHA-256 digest: {err}",
+            path.display()
+        ))
+    })?;
+    if actual != expected {
+        return Err(AppError::message(format!(
+            "The downloaded AppImage failed SHA-256 verification (expected {expected}, got {actual}). The update was not installed; retry the download."
+        )));
+    }
+    Ok(())
+}
+
 /// Copy an AppImage without ever removing the source. A hard link is cheap and
 /// preserves the exact inode; filesystems that do not support hard links fall
 /// back to a copy and make sure the backup stays executable.
@@ -1184,6 +1255,14 @@ mod tests {
         GhAsset {
             name: name.into(),
             browser_download_url: url.into(),
+            digest: None,
+        }
+    }
+
+    fn asset_with_digest(name: &str, url: &str, digest: &str) -> GhAsset {
+        GhAsset {
+            digest: Some(digest.into()),
+            ..asset(name, url)
         }
     }
 
@@ -1389,17 +1468,118 @@ mod tests {
 
         let elf = root.join("MikroTitan_0.3.0_amd64.AppImage");
         fs::write(&elf, b"\x7fELF\x02\x01\x01\x00").expect("write ELF header");
-        assert!(verify_appimage(&elf).is_ok(), "accept ELF");
+        let elf_digest = sha256_file(&elf).expect("hash ELF");
+        assert!(verify_downloaded_appimage(&elf, &elf_digest).is_ok(), "accept ELF");
 
         let html = root.join("download.html");
         fs::write(&html, b"<!doctype html><title>404</title>").expect("write HTML");
-        assert!(verify_appimage(&html).is_err());
+        let html_digest = sha256_file(&html).expect("hash HTML");
+        assert!(verify_downloaded_appimage(&html, &html_digest).is_err());
 
         let empty = root.join("empty.AppImage");
         fs::write(&empty, b"").expect("write empty file");
-        assert!(verify_appimage(&empty).is_err());
+        let empty_digest = sha256_file(&empty).expect("hash empty file");
+        assert!(verify_downloaded_appimage(&empty, &empty_digest).is_err());
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parses_github_sha256_digests() {
+        let valid = format!("sha256:{}", "0123456789abcdef".repeat(4));
+        assert_eq!(
+            parse_sha256_digest(&valid),
+            Some("0123456789abcdef".repeat(4))
+        );
+        assert_eq!(
+            parse_sha256_digest(&format!("SHA256:{}", "AB".repeat(32))),
+            Some("ab".repeat(32))
+        );
+        assert_eq!(parse_sha256_digest("sha512:abcd"), None);
+        assert_eq!(
+            parse_sha256_digest(&format!("sha256:{}", "a".repeat(63))),
+            None
+        );
+        assert_eq!(
+            parse_sha256_digest(&format!("sha256:{}", "g".repeat(64))),
+            None
+        );
+        assert_eq!(parse_sha256_digest(""), None);
+        assert_eq!(parse_sha256_digest("abc"), None);
+    }
+
+    #[test]
+    fn verifies_downloads_against_the_release_digest() {
+        let root = env::temp_dir().join(format!(
+            "mikrotitan-update-digest-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).expect("create digest test directory");
+        let elf = root.join("MikroTitan_0.3.0_amd64.AppImage");
+        fs::write(&elf, b"\x7fELF\x02\x01\x01\x00").expect("write ELF");
+        let digest = sha256_file(&elf).expect("hash ELF");
+
+        assert!(verify_downloaded_appimage(&elf, &digest).is_ok());
+        assert!(
+            verify_downloaded_appimage(&elf, &digest.to_ascii_uppercase()).is_ok(),
+            "hex case must not matter"
+        );
+        let wrong = if digest.starts_with('0') {
+            format!("1{}", &digest[1..])
+        } else {
+            format!("0{}", &digest[1..])
+        };
+        let error =
+            verify_downloaded_appimage(&elf, &wrong).expect_err("a digest mismatch must fail");
+        assert!(error.to_string().contains("SHA-256"), "{error}");
+        assert!(
+            verify_downloaded_appimage(&elf, "not-a-digest").is_err(),
+            "a malformed digest must fail"
+        );
+        assert!(
+            verify_downloaded_appimage(&elf, &format!("sha256:{digest}")).is_err(),
+            "the raw digest must not include the algorithm prefix"
+        );
+
+        fs::write(&elf, b"\x7fELF\x02\x01\x01\x00tampered").expect("tamper with file");
+        assert!(
+            verify_downloaded_appimage(&elf, &digest).is_err(),
+            "a changed download must fail"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn release_assets_need_a_valid_sha256_digest_to_install() {
+        let url = "https://github.com/adonaiongaia/MikroTitan/releases/download/v0.3.0/MikroTitan_0.3.0_amd64.AppImage";
+        let missing = asset("MikroTitan_0.3.0_amd64.AppImage", url);
+        assert_eq!(asset_sha256(&missing), None);
+        let bad = asset_with_digest("MikroTitan_0.3.0_amd64.AppImage", url, "sha512:abcd");
+        assert_eq!(asset_sha256(&bad), None);
+        let good = asset_with_digest(
+            "MikroTitan_0.3.0_amd64.AppImage",
+            url,
+            &format!("sha256:{}", "a".repeat(64)),
+        );
+        assert_eq!(asset_sha256(&good), Some("a".repeat(64)));
+
+        let release: GhRelease = serde_json::from_str(&format!(
+            r#"{{
+                "tag_name": "v0.3.0",
+                "assets": [{{
+                    "name": "MikroTitan_0.3.0_amd64.AppImage",
+                    "browser_download_url": "{url}",
+                    "digest": "sha256:{}"
+                }}]
+            }}"#,
+            "b".repeat(64)
+        ))
+        .expect("release JSON");
+        let candidate = update_candidate(&release).expect("candidate");
+        assert_eq!(
+            asset_sha256(candidate.asset.as_ref().expect("asset")),
+            Some("b".repeat(64))
+        );
     }
 
     fn sample_info(latest: &str, available: bool) -> UpdateInfo {

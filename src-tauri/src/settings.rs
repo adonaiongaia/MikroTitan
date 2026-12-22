@@ -485,7 +485,8 @@ pub struct AppSettings {
     pub model_path: String,
     /// Additional janas-server arguments, parsed with shell-word rules.
     pub extra_args: String,
-    /// Optional `--api-key` for the local server. Never leaves this machine.
+    /// Optional Local API key for the local server. The launcher passes it
+    /// through the engine's environment variable, never its command line.
     pub api_key: String,
     /// Optional Hugging Face access token for gated or private repositories.
     /// It is only sent to huggingface.co, never logged, and stored locally.
@@ -725,16 +726,130 @@ impl Default for AppSettings {
     }
 }
 
-impl AppSettings {
-    pub fn connect_host(&self) -> &str {
-        match self.host.trim() {
-            "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
-            other => other,
+/// True when binding to `host` accepts connections from this machine only.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|address| address.is_loopback())
+            .unwrap_or(false)
+}
+
+/// Remove launcher-owned flags from extra engine arguments. A user-supplied
+/// `--host`, `--port`, `--api-key` or `--api-key-file` must not bypass the
+/// Local API key rule, add another key, or move the server away from the
+/// supervised port.
+pub fn strip_managed_engine_args(args: &mut Vec<String>) -> bool {
+    const MANAGED: [&str; 4] = ["--host", "--port", "--api-key", "--api-key-file"];
+    let mut kept = Vec::with_capacity(args.len());
+    let mut removed = false;
+    let mut index = 0usize;
+    while index < args.len() {
+        let word = args[index].as_str();
+        let managed = MANAGED.iter().any(|flag| {
+            word == *flag || word.strip_prefix(flag).is_some_and(|rest| rest.starts_with('='))
+        });
+        if !managed {
+            kept.push(args[index].clone());
+            index += 1;
+            continue;
         }
+        removed = true;
+        index += if word.contains('=') { 1 } else { 2 };
+    }
+    *args = kept;
+    removed
+}
+
+/// Bind and connect addresses for one engine launch. `warning` explains why a
+/// requested LAN address was reduced to loopback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineHosts {
+    pub bind: String,
+    pub connect: String,
+    pub warning: Option<String>,
+}
+
+/// Host the app connects to for URL construction. Wildcard binds map to
+/// loopback, and IPv6 literals gain the brackets a URL needs.
+fn engine_connect_host(host: &str) -> String {
+    let host = host.trim();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    match bare {
+        "" | "0.0.0.0" | "::" => "127.0.0.1".into(),
+        other if other.parse::<std::net::Ipv6Addr>().is_ok() => format!("[{other}]"),
+        other => other.to_string(),
+    }
+}
+
+impl AppSettings {
+    pub fn connect_host(&self) -> String {
+        engine_connect_host(&self.host)
     }
 
     pub fn base_url(&self) -> String {
         format!("http://{}:{}", self.connect_host(), self.port)
+    }
+
+    /// The Local API key in a form the launcher can pass to an engine: trimmed,
+    /// and empty when it contains a comma (llama.cpp splits `--api-key` on
+    /// commas, so such a value cannot protect the engine as one key).
+    pub fn usable_engine_api_key(&self) -> &str {
+        let key = self.api_key.trim();
+        if key.contains(',') {
+            ""
+        } else {
+            key
+        }
+    }
+
+    /// Return the bind and connect hosts for an engine launch.
+    ///
+    /// A LAN bind address is kept only when `key_supported` is true (the build
+    /// can read the key from its environment) and a usable Local API key is
+    /// saved. Otherwise the engine binds to loopback, so a LAN host setting
+    /// cannot expose an engine without a password. The connect host follows
+    /// the bind host so the app can still reach the engine.
+    pub fn engine_hosts(&self, key_supported: bool) -> EngineHosts {
+        let requested = match self.host.trim() {
+            "" => "127.0.0.1",
+            host => host,
+        };
+        let api_key = self.api_key.trim();
+        let usable_key = self.usable_engine_api_key();
+        if is_loopback_host(requested) || (key_supported && !usable_key.is_empty()) {
+            return EngineHosts {
+                bind: requested.to_string(),
+                connect: self.connect_host(),
+                warning: None,
+            };
+        }
+        let warning = if api_key.is_empty() {
+            format!(
+                "The server address {requested} needs a Local API key, so the engine binds to 127.0.0.1 instead of the LAN. Add a Local API key in Settings to use {requested}."
+            )
+        } else if usable_key.is_empty() {
+            format!(
+                "The Local API key contains a comma, so the launcher cannot pass it as one key; the engine binds to 127.0.0.1 instead of {requested}. Remove the comma from the Local API key to use {requested}."
+            )
+        } else {
+            format!(
+                "This engine build does not advertise an environment variable for `--api-key`, so the Local API key cannot protect {requested} without appearing in the process list; the engine binds to 127.0.0.1 instead. Update the engine to expose it on the LAN."
+            )
+        };
+        EngineHosts {
+            bind: "127.0.0.1".into(),
+            connect: "127.0.0.1".into(),
+            warning: Some(warning),
+        }
     }
 
     pub fn model_display_name(&self) -> Option<String> {
@@ -2502,6 +2617,110 @@ mod tests {
         settings.janas_kv_cache = "K8V4".into();
         settings.normalize();
         assert_eq!(settings.janas_kv_cache, "k8v4");
+    }
+
+    #[test]
+    fn engine_hosts_never_bind_the_lan_without_a_key() {
+        let mut settings = AppSettings::default();
+        settings.host = "0.0.0.0".into();
+        let hosts = settings.engine_hosts(true);
+        assert_eq!(hosts.bind, "127.0.0.1");
+        assert_eq!(hosts.connect, "127.0.0.1");
+        assert!(hosts
+            .warning
+            .expect("warning")
+            .contains("Local API key"));
+
+        settings.host = "192.168.1.20".into();
+        settings.api_key = "local-secret".into();
+        let hosts = settings.engine_hosts(true);
+        assert_eq!(hosts.bind, "192.168.1.20");
+        assert_eq!(hosts.connect, "192.168.1.20");
+        assert!(hosts.warning.is_none());
+
+        // IPv6 hosts stay usable in URLs; bare literals gain brackets.
+        settings.host = "fe80::1".into();
+        let hosts = settings.engine_hosts(true);
+        assert_eq!(hosts.bind, "fe80::1");
+        assert_eq!(hosts.connect, "[fe80::1]");
+        assert!(hosts.warning.is_none());
+
+        // A wildcard bind with a key stays reachable on loopback.
+        settings.host = "0.0.0.0".into();
+        let hosts = settings.engine_hosts(true);
+        assert_eq!(hosts.bind, "0.0.0.0");
+        assert_eq!(hosts.connect, "127.0.0.1");
+
+        // llama.cpp splits --api-key on commas, so such a key is unusable.
+        settings.api_key = "one,two".into();
+        assert_eq!(settings.usable_engine_api_key(), "");
+        let hosts = settings.engine_hosts(true);
+        assert_eq!(hosts.bind, "127.0.0.1");
+        assert_eq!(hosts.connect, "127.0.0.1");
+        assert!(hosts.warning.expect("warning").contains("comma"));
+
+        // A build that cannot enforce the key cannot bind the LAN either.
+        settings.api_key = "local-secret".into();
+        assert_eq!(settings.usable_engine_api_key(), "local-secret");
+        let hosts = settings.engine_hosts(false);
+        assert_eq!(hosts.bind, "127.0.0.1");
+        assert!(hosts.warning.expect("warning").contains("--api-key"));
+
+        // Loopback hosts work without a key, including a build without --api-key.
+        settings.host = "localhost".into();
+        settings.api_key.clear();
+        let hosts = settings.engine_hosts(false);
+        assert_eq!(hosts.bind, "localhost");
+        assert_eq!(hosts.connect, "localhost");
+        assert!(hosts.warning.is_none());
+
+        // IPv6 loopback works with and without brackets in the setting.
+        settings.host = "::1".into();
+        let hosts = settings.engine_hosts(false);
+        assert_eq!(hosts.bind, "::1");
+        assert_eq!(hosts.connect, "[::1]");
+        assert!(hosts.warning.is_none());
+        settings.host = "[::1]".into();
+        let hosts = settings.engine_hosts(false);
+        assert_eq!(hosts.bind, "[::1]");
+        assert_eq!(hosts.connect, "[::1]");
+        assert_eq!(settings.base_url(), "http://[::1]:8080");
+    }
+
+    #[test]
+    fn extra_engine_arguments_cannot_override_host_port_or_key() {
+        let mut args: Vec<String> = [
+            "--threads",
+            "4",
+            "--host",
+            "0.0.0.0",
+            "--host=0.0.0.0",
+            "--port=9999",
+            "--api-key",
+            "injected",
+            "--api-key=also-injected",
+            "--api-key-file",
+            "file.keys",
+            "--api-key-file=other.keys",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert!(strip_managed_engine_args(&mut args));
+        assert_eq!(
+            args.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["--threads", "4"]
+        );
+
+        let mut clean: Vec<String> = ["--threads", "4"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(!strip_managed_engine_args(&mut clean));
+        assert_eq!(
+            clean.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["--threads", "4"]
+        );
     }
 
     fn profile_root(tag: &str) -> PathBuf {

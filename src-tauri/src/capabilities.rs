@@ -172,11 +172,14 @@ pub async fn get_backend_capabilities(
     store: State<'_, Arc<SettingsStore>>,
 ) -> AppResult<BTreeMap<String, bool>> {
     let settings = store.get();
-    let active = supervisor.active_info().await;
+    let (active, launch_key) = match supervisor.active_connection().await {
+        Some((active, key)) => (Some(active), key),
+        None => (None, String::new()),
+    };
     let host = active
         .as_ref()
         .map(|info| info.host.clone())
-        .unwrap_or_else(|| settings.connect_host().to_string());
+        .unwrap_or_else(|| settings.connect_host());
     let port = active.as_ref().map(|info| info.port).unwrap_or(settings.port);
 
     // Only llama.cpp has the endpoint, only a ready child can answer it, and
@@ -188,11 +191,12 @@ pub async fn get_backend_capabilities(
         && supervisor.snapshot().await.status == EngineStatus::Ready
         && (!settings.llama_loras.is_empty()
             || settings.llama_extra_args.contains("--lora"));
-    let mut capabilities = detect_capabilities(&host, port, settings.api_key.trim())
+    let api_key = launch_key.trim();
+    let mut capabilities = detect_capabilities(&host, port, api_key)
         .await
         .unwrap_or_else(fallback_capabilities);
     if llama_ready {
-        let adapters = fetch_live_lora_adapters(&host, port, settings.api_key.trim()).await;
+        let adapters = fetch_live_lora_adapters(&host, port, api_key).await;
         let supported = has_live_lora_support(adapters.as_deref());
         capabilities.insert("supports_live_lora".into(), supported);
     } else {
