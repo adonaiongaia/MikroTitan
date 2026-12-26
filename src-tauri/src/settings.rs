@@ -467,6 +467,26 @@ impl ModelProfile {
     }
 }
 
+fn default_max_new_files_per_run() -> u32 {
+    25
+}
+
+fn default_max_mutations_per_run() -> u32 {
+    60
+}
+
+fn default_shell_new_file_spike_limit() -> u32 {
+    30
+}
+
+fn default_strict_read_before_edit() -> bool {
+    true
+}
+
+fn default_post_edit_syntax_check() -> bool {
+    true
+}
+
 /// Everything the studio needs to find and launch the Janas tools. Stored as
 /// JSON in the platform config directory and editable from the Settings view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -582,6 +602,26 @@ pub struct AppSettings {
     /// "workspace" or "strict". The path-based file tools are always scoped to
     /// the workspace; this setting isolates the shell subprocess as well.
     pub agent_sandbox_mode: String,
+    /// Agent loop: maximum new files `write_file` may create per run. `0`
+    /// disables the cap.
+    #[serde(default = "default_max_new_files_per_run")]
+    pub max_new_files_per_run: u32,
+    /// Agent loop: maximum total `write_file` + `edit_file` calls per run.
+    /// `0` disables the cap.
+    #[serde(default = "default_max_mutations_per_run")]
+    pub max_mutations_per_run: u32,
+    /// Agent loop: abort a run when one `run_command` call creates more net
+    /// new files than this. `0` disables the watchdog.
+    #[serde(default = "default_shell_new_file_spike_limit")]
+    pub shell_new_file_spike_limit: u32,
+    /// Agent loop: require `read_file` before editing or overwriting an
+    /// existing file.
+    #[serde(default = "default_strict_read_before_edit")]
+    pub strict_read_before_edit: bool,
+    /// Agent loop: warn after a write or edit when tree-sitter still reports a
+    /// syntax error in the file.
+    #[serde(default = "default_post_edit_syntax_check")]
+    pub post_edit_syntax_check: bool,
     /// Not persisted: the GPU rung the supervisor selected for this launch.
     /// "auto" is the requested full-GPU launch, "host-kv" retries with
     /// `-nkvo`, "cpu" retries with `--device none`.
@@ -699,6 +739,11 @@ impl Default for AppSettings {
             llama_extra_args: String::new(),
             llama_update_channel: "baseline".into(),
             agent_sandbox_mode: "off".into(),
+            max_new_files_per_run: default_max_new_files_per_run(),
+            max_mutations_per_run: default_max_mutations_per_run(),
+            shell_new_file_spike_limit: default_shell_new_file_spike_limit(),
+            strict_read_before_edit: default_strict_read_before_edit(),
+            post_edit_syntax_check: default_post_edit_syntax_check(),
             llama_launch_step: "auto".into(),
             janas_cache_dir: String::new(),
             top_k: 40,
@@ -965,6 +1010,9 @@ impl AppSettings {
         self.agent_sandbox_mode = crate::sandbox::SandboxMode::parse(&self.agent_sandbox_mode)
             .as_str()
             .to_string();
+        self.max_new_files_per_run = self.max_new_files_per_run.min(500);
+        self.max_mutations_per_run = self.max_mutations_per_run.min(500);
+        self.shell_new_file_spike_limit = self.shell_new_file_spike_limit.min(500);
         self.llama_launch_step = normalize_llama_launch_step(&self.llama_launch_step);
         self.janas_cache_dir = self.janas_cache_dir.trim().to_string();
         self.hf_token = self.hf_token.trim().to_string();
@@ -2594,6 +2642,36 @@ mod tests {
         current.migrate();
         assert_eq!(current.llama_gpu_layers, 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_settings_get_guardrail_defaults_and_clamp_to_500() {
+        let old: AppSettings = serde_json::from_value(serde_json::json!({})).expect("old settings");
+        assert_eq!(old.max_new_files_per_run, 25);
+        assert_eq!(old.max_mutations_per_run, 60);
+        assert_eq!(old.shell_new_file_spike_limit, 30);
+        assert!(old.strict_read_before_edit);
+        assert!(old.post_edit_syntax_check);
+
+        let mut custom: AppSettings = serde_json::from_value(serde_json::json!({
+            "max_new_files_per_run": 999,
+            "max_mutations_per_run": 501,
+            "shell_new_file_spike_limit": 600
+        }))
+        .expect("custom guardrails");
+        custom.normalize();
+        assert_eq!(custom.max_new_files_per_run, 500);
+        assert_eq!(custom.max_mutations_per_run, 500);
+        assert_eq!(custom.shell_new_file_spike_limit, 500);
+
+        let mut disabled = AppSettings::default();
+        disabled.max_new_files_per_run = 0;
+        disabled.max_mutations_per_run = 0;
+        disabled.shell_new_file_spike_limit = 0;
+        disabled.normalize();
+        assert_eq!(disabled.max_new_files_per_run, 0);
+        assert_eq!(disabled.max_mutations_per_run, 0);
+        assert_eq!(disabled.shell_new_file_spike_limit, 0);
     }
 
     #[test]

@@ -1265,6 +1265,8 @@ export function EnginePanel({
         <AgentConfiguration
           preferences={agentPreferences}
           onUpdate={onAgentUpdate}
+          settings={settings}
+          onApplyEngineSettings={onApplyEngineSettings}
           onPickWorkspace={onPickWorkspace}
           onClearWorkspace={onClearWorkspace}
           workspaceLocked={workspaceLocked}
@@ -2782,9 +2784,11 @@ function budgetValue(input: string, max: number): number {
   return Math.max(0, Math.min(max, Math.round(Number(input) || 0)));
 }
 
-function AgentConfiguration({
+export function AgentConfiguration({
   preferences,
   onUpdate,
+  settings,
+  onApplyEngineSettings,
   onPickWorkspace,
   onClearWorkspace,
   workspaceLocked,
@@ -2796,6 +2800,8 @@ function AgentConfiguration({
     key: K,
     value: AgentPreferences[K],
   ) => void;
+  settings: AppSettings | null;
+  onApplyEngineSettings: (patch: Partial<AppSettings>) => Promise<void>;
   onPickWorkspace: () => Promise<void>;
   onClearWorkspace: () => void;
   workspaceLocked: boolean;
@@ -2809,6 +2815,7 @@ function AgentConfiguration({
     preferences.maxIterations > 0 ? preferences.maxIterations : 25,
   );
   const unlimitedIterations = preferences.maxIterations === 0;
+  const guardrailsDisabled = !settings;
 
   useEffect(() => {
     let cancelled = false;
@@ -2963,6 +2970,121 @@ function AgentConfiguration({
             Also stops automatically after 3 consecutive tool failures or 8
             calls without new progress.
           </p>
+
+          <div className="space-y-2.5 rounded-lg border border-white/5 bg-white/[0.02] p-2.5">
+            <div className="flex items-center gap-1.5">
+              <ShieldCheck className="h-3 w-3 shrink-0 text-slate-600" />
+              <span className="text-[10px] font-medium uppercase tracking-[0.14em] text-slate-500">
+                Loop &amp; File Guardrails
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <label className="block space-y-1">
+                <span className="block text-[10px] text-slate-500">
+                  Max new files / run
+                </span>
+                <input
+                  type="number"
+                  aria-label="Max new files per run"
+                  min={0}
+                  max={500}
+                  step={1}
+                  disabled={guardrailsDisabled}
+                  value={settings?.max_new_files_per_run ?? 25}
+                  onChange={(event) => {
+                    if (!settings) return;
+                    void onApplyEngineSettings({
+                      max_new_files_per_run: budgetValue(
+                        event.target.value,
+                        500,
+                      ),
+                    });
+                  }}
+                  className="field !py-1.5 font-mono text-[11px]"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="block text-[10px] text-slate-500">
+                  Max file mutations / run
+                </span>
+                <input
+                  type="number"
+                  aria-label="Max file mutations per run"
+                  min={0}
+                  max={500}
+                  step={1}
+                  disabled={guardrailsDisabled}
+                  value={settings?.max_mutations_per_run ?? 60}
+                  onChange={(event) => {
+                    if (!settings) return;
+                    void onApplyEngineSettings({
+                      max_mutations_per_run: budgetValue(
+                        event.target.value,
+                        500,
+                      ),
+                    });
+                  }}
+                  className="field !py-1.5 font-mono text-[11px]"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="block text-[10px] text-slate-500">
+                  Shell file-spike limit
+                </span>
+                <input
+                  type="number"
+                  aria-label="Shell file-spike limit"
+                  min={0}
+                  max={500}
+                  step={1}
+                  disabled={guardrailsDisabled}
+                  value={settings?.shell_new_file_spike_limit ?? 30}
+                  onChange={(event) => {
+                    if (!settings) return;
+                    void onApplyEngineSettings({
+                      shell_new_file_spike_limit: budgetValue(
+                        event.target.value,
+                        500,
+                      ),
+                    });
+                  }}
+                  className="field !py-1.5 font-mono text-[11px]"
+                />
+              </label>
+            </div>
+            <Toggle
+              checked={settings?.strict_read_before_edit ?? true}
+              disabled={guardrailsDisabled}
+              onChange={(checked) => {
+                if (settings) {
+                  void onApplyEngineSettings({
+                    strict_read_before_edit: checked,
+                  });
+                }
+              }}
+              label="Require read before edit"
+              description="Reject edits and overwrites of existing files until read_file has opened them this run."
+            />
+            <Toggle
+              checked={settings?.post_edit_syntax_check ?? true}
+              disabled={guardrailsDisabled}
+              onChange={(checked) => {
+                if (settings) {
+                  void onApplyEngineSettings({
+                    post_edit_syntax_check: checked,
+                  });
+                }
+              }}
+              label="Tree-sitter syntax warnings"
+              description="Warn immediately after a write or edit that leaves a syntax error."
+            />
+            <p className="text-[9px] leading-4 text-slate-600">
+              0 disables a numeric cap. Loop guards still stop repeated calls
+              and file-hash thrashing. Existing checkpoint Undo remains active
+              if a limit triggers. Values are saved in local settings and apply
+              to interactive runs.
+            </p>
+          </div>
 
           <label className="block space-y-1">
             <span className="block text-[10px] text-slate-500">Approval policy</span>

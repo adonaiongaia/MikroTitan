@@ -506,6 +506,16 @@ export interface AppSettings {
   llama_update_channel: LlamaUpdateChannel;
   /** Optional OS-level isolation for the agent's shell tool. */
   agent_sandbox_mode: AgentSandboxMode;
+  /** Agent: max new files created with write_file per run; 0 disables. */
+  max_new_files_per_run: number;
+  /** Agent: max write_file + edit_file mutations per run; 0 disables. */
+  max_mutations_per_run: number;
+  /** Agent: abort after one run_command creates more net new files; 0 disables. */
+  shell_new_file_spike_limit: number;
+  /** Agent: require read_file before editing or overwriting an existing file. */
+  strict_read_before_edit: boolean;
+  /** Agent: warn when an edit leaves a tree-sitter syntax error. */
+  post_edit_syntax_check: boolean;
   /** Janas: --cache-dir (or JANAS_CACHE_DIR); empty keeps its own default. */
   janas_cache_dir: string;
   top_k: number;
@@ -1699,6 +1709,10 @@ export interface ScheduledTask {
   unloadAfterRun: boolean;
   maxAgentSteps: number;
   executionTimeoutSeconds: number;
+  /** Optional cap override; null uses the tighter scheduled default (5). */
+  maxNewFilesPerRun?: number | null;
+  /** Optional shell spike limit override; null uses 10 for scheduled runs. */
+  shellNewFileSpikeLimit?: number | null;
   lastRunAt: number | null;
   lastStatus: ScheduleLastStatus;
   lastError?: string | null;
@@ -1933,6 +1947,11 @@ export interface AgentRunRequest {
   rag_collections: string[];
   rag_top_k: number;
   rag_max_tokens: number;
+  max_new_files_per_run?: number;
+  max_mutations_per_run?: number;
+  shell_new_file_spike_limit?: number;
+  strict_read_before_edit?: boolean;
+  post_edit_syntax_check?: boolean;
 }
 
 export interface AgentApprovalReply {

@@ -221,6 +221,11 @@ fn request_with(workspace: &Path, policy: ApprovalPolicy) -> AgentRequest {
         rag_top_k: None,
         rag_max_tokens: None,
         unattended: false,
+        max_new_files_per_run: None,
+        max_mutations_per_run: None,
+        shell_new_file_spike_limit: None,
+        strict_read_before_edit: None,
+        post_edit_syntax_check: None,
     }
 }
 
@@ -263,6 +268,11 @@ fn execute_headless_with_recorder(
         model: "fake-model".into(),
         context_window,
         sandbox: SandboxMode::Off,
+        max_new_files_per_run: 25,
+        max_mutations_per_run: 60,
+        shell_new_file_spike_limit: 30,
+        strict_read_before_edit: true,
+        post_edit_syntax_check: true,
     };
     runtime.block_on(async {
         let context = RunContext {
@@ -1834,5 +1844,544 @@ fn unattended_run_skips_tools_that_need_approval() {
             .contains("Skipped by unattended safety policy"),
         "the second request must carry the blocked observation"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn file_creation_cap_rejects_the_26th_file_and_halts_when_ignored() {
+    let root = workspace("file-cap");
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| {
+        let turn = engine_turns.fetch_add(1, Ordering::SeqCst);
+        if turn < 27 {
+            let arguments = json!({
+                "path": format!("generated/file_{turn}.txt"),
+                "content": format!("content {turn}\n"),
+            })
+            .to_string();
+            sse_tool("write_file", &arguments, &format!("call_{turn}"))
+        } else {
+            sse_text("stopped")
+        }
+    });
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 40;
+    request.max_new_files_per_run = Some(25);
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "no_progress");
+    let reason = finish.stop_reason.expect("a stop reason");
+    assert!(
+        reason.contains("Stopped: runaway file creation cap reached"),
+        "{reason}"
+    );
+    assert!(reason.contains("25 new files"), "{reason}");
+    assert!(
+        !finish.final_content.contains("Stopped automatically: Stopped:"),
+        "the guard stop reason must not be prefixed twice: {}",
+        finish.final_content
+    );
+    for index in 0..25 {
+        assert!(
+            root.join(format!("generated/file_{index}.txt")).exists(),
+            "file {index} is inside the cap and must exist"
+        );
+    }
+    assert!(!root.join("generated/file_25.txt").exists(), "the 26th file is rejected");
+    assert!(!root.join("generated/file_26.txt").exists(), "the ignored retry is rejected");
+    assert_eq!(engine.requests().len(), 27, "25 writes, two rejected calls, then halt");
+
+    let captured = events.captured();
+    assert!(captured.iter().any(|event| {
+        event.name == "agent:error"
+            && event.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("file creation cap")
+    }));
+    let blocked: Vec<_> = captured
+        .iter()
+        .filter(|event| event.name == "agent:tool_result" && event.payload["blocked"] == true)
+        .collect();
+    assert_eq!(blocked.len(), 2, "both over-cap calls are blocked trace steps");
+    for result in blocked {
+        let output = result.payload["output"].as_str().unwrap_or_default();
+        assert!(output.starts_with("POLICY:"), "{output}");
+        assert!(output.contains("Consolidate"), "{output}");
+        assert!(output.contains("ask the user"), "{output}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shell_file_spike_aborts_and_attributes_created_files_to_checkpoint() {
+    let root = workspace("shell-spike");
+    let checkpoint_root = root.with_extension("checkpoints");
+    let _ = std::fs::remove_dir_all(&checkpoint_root);
+    let store = Arc::new(CheckpointStore::new(checkpoint_root.clone()));
+    let run_id = "e2e-shell-spike";
+    let checkpoint = store.begin(run_id, &root).expect("begin checkpoint");
+    let recorder = checkpoint.recorder();
+    let command = json!({
+        "command": "for i in $(seq 1 35); do echo x > \"bulk_$i.txt\"; done",
+        "timeout_seconds": 60,
+    })
+    .to_string();
+    let engine = FakeEngine::start(move |_request| {
+        sse_tool("run_command", &command, "call_spike")
+    });
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 4;
+
+    let finish = execute_headless_with_recorder(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+        Some(recorder),
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "no_progress");
+    let reason = finish.stop_reason.expect("a stop reason");
+    assert_eq!(reason, "Stopped: runaway file creation (+35 files)");
+    assert!(finish.final_content.contains(&reason), "{}", finish.final_content);
+    assert!(root.join("bulk_1.txt").exists());
+    assert!(root.join("bulk_35.txt").exists());
+
+    let captured = events.captured();
+    assert!(captured.iter().any(|event| {
+        event.name == "agent:error"
+            && event.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("runaway file creation (+35 files)")
+    }));
+    assert!(captured.iter().any(|event| {
+        event.name == "agent:notice"
+            && event.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("runaway file creation (+35 files)")
+    }));
+    let result = captured
+        .iter()
+        .find(|event| event.name == "agent:tool_result")
+        .expect("shell spike tool result");
+    assert_eq!(result.payload["blocked"], true);
+    assert!(result.payload["output"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Stopped: runaway file creation (+35 files)"));
+
+    let changed = checkpoint.finish().expect("finish checkpoint");
+    assert_eq!(changed, 35, "the spike's created files are undoable");
+    let state = store.state(run_id).expect("checkpoint state");
+    let paths: Vec<String> = state.files.iter().map(|file| file.path.clone()).collect();
+    assert_eq!(paths.len(), 35, "{paths:?}");
+    assert!(paths.contains(&"bulk_1.txt".to_string()), "{paths:?}");
+    assert!(paths.contains(&"bulk_35.txt".to_string()), "{paths:?}");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&checkpoint_root);
+}
+
+#[test]
+fn alternating_reads_trigger_loop_guard_and_stop_as_oscillation() {
+    let root = workspace("oscillation");
+    std::fs::write(root.join("a.txt"), "alpha\n").expect("write a");
+    std::fs::write(root.join("b.txt"), "beta\n").expect("write b");
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| {
+        let turn = engine_turns.fetch_add(1, Ordering::SeqCst);
+        let path = if turn % 2 == 0 { "a.txt" } else { "b.txt" };
+        let arguments = json!({"path": path}).to_string();
+        sse_tool("read_file", &arguments, &format!("call_{turn}"))
+    });
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 12;
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "no_progress");
+    let reason = finish.stop_reason.expect("a stop reason");
+    assert!(
+        reason.starts_with("Stopped: oscillation loop detected"),
+        "{reason}"
+    );
+    assert_eq!(engine.requests().len(), 6, "A, B, A, B, third A, third B");
+    let captured = events.captured();
+    assert!(captured.iter().any(|event| {
+        event.name == "agent:error"
+            && event.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("oscillation loop detected")
+    }));
+    let loop_guard_blocks: Vec<_> = captured
+        .iter()
+        .filter(|event| {
+            event.name == "agent:tool_result"
+                && event.payload["blocked"] == true
+                && event.payload["output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("LOOP GUARD:")
+        })
+        .collect();
+    assert_eq!(loop_guard_blocks.len(), 2, "both oscillation triggers are visible");
+    assert!(loop_guard_blocks.iter().any(|event| event.payload["output"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Do not repeat it; synthesize your findings or change strategy.")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tool_batch_is_capped_at_eight_calls_per_turn() {
+    let root = workspace("tool-cap");
+    for index in 0..10 {
+        std::fs::write(
+            root.join(format!("note{index}.txt")),
+            format!("note {index}\n"),
+        )
+        .expect("write note");
+    }
+    let calls: Vec<Value> = (0..10)
+        .map(|index| {
+            json!({
+                "index": index,
+                "id": format!("call_{index}"),
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "arguments": json!({"path": format!("note{index}.txt")}).to_string(),
+                }
+            })
+        })
+        .collect();
+    let batch = sse(&[
+        json!({"choices":[{"delta":{"tool_calls": calls}}]}),
+        json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+    ]);
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| {
+        if engine_turns.fetch_add(1, Ordering::SeqCst) == 0 {
+            batch.clone()
+        } else {
+            sse_text("Finished.")
+        }
+    });
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 4;
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    let captured = events.captured();
+    let results = captured
+        .iter()
+        .filter(|event| event.name == "agent:tool_result")
+        .count();
+    assert_eq!(results, 8, "only the first 8 calls execute");
+    assert!(captured.iter().any(|event| {
+        event.name == "agent:notice"
+            && event.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Only the first 8 were kept")
+    }));
+    let requests = engine.requests();
+    assert_eq!(requests.len(), 2);
+    let second = requests[1].to_string();
+    assert!(
+        second.contains("[Guardrail] This turn requested 10 tool calls"),
+        "{second}"
+    );
+    assert!(second.contains("note7.txt"), "the 8th call ran");
+    assert!(second.contains("2 excess call(s) were discarded"), "{second}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn legacy_broken_file_edit_appends_syntax_warning() {
+    let root = workspace("syntax-warning");
+    std::fs::write(root.join("legacy.rs"), "fn main() {\n    let value = ;\n}\n")
+        .expect("write legacy source");
+    let fixed_ish = json!({
+        "path": "legacy.rs",
+        "content": "fn main() {\n    let value = ;\n    let added = 1;\n}\n",
+    })
+    .to_string();
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| match engine_turns.fetch_add(1, Ordering::SeqCst) {
+        0 => sse_tool("read_file", r#"{"path":"legacy.rs"}"#, "call_read"),
+        1 => sse_tool("write_file", &fixed_ish, "call_write"),
+        _ => sse_text("Done."),
+    });
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 5;
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    let captured = events.captured();
+    let warning = captured
+        .iter()
+        .filter_map(|event| event.payload["output"].as_str())
+        .find(|output| output.contains("SYNTAX WARNING"))
+        .expect("the edit output carries a syntax warning");
+    assert!(
+        warning.contains("Your edit introduced a syntax error at line "),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("Fix this immediately before moving on."),
+        "{warning}"
+    );
+    assert!(
+        std::fs::read_to_string(root.join("legacy.rs"))
+            .expect("read legacy")
+            .contains("let added = 1;"),
+        "the legacy edit was written despite the tolerated syntax error"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn syntax_gate_rejection_also_carries_the_syntax_warning_location() {
+    let root = workspace("syntax-gate-warning");
+    std::fs::write(root.join("main.rs"), "fn main() {\n    let value = 1;\n}\n")
+        .expect("write valid source");
+    let broken = json!({
+        "path": "main.rs",
+        "content": "fn main() {\n    let value = ;\n}\n"
+    })
+    .to_string();
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| match engine_turns.fetch_add(1, Ordering::SeqCst) {
+        0 => sse_tool("read_file", r#"{"path":"main.rs"}"#, "call_read"),
+        1 => sse_tool("write_file", &broken, "call_write"),
+        _ => sse_text("Done."),
+    });
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 5;
+    request.post_edit_syntax_check = Some(true);
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    let captured = events.captured();
+    let output = captured
+        .iter()
+        .filter_map(|event| event.payload["output"].as_str())
+        .find(|output| output.contains("Syntax gate rejected"))
+        .expect("the gate rejection is reported");
+    assert!(output.contains("SYNTAX WARNING"), "{output}");
+    assert!(output.contains("Fix this immediately before moving on."), "{output}");
+    assert!(
+        std::fs::read_to_string(root.join("main.rs"))
+            .expect("read source")
+            .contains("let value = 1;"),
+        "the rejected write must leave the file untouched"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn repeated_edit_error_context_is_redacted_before_trace_and_model() {
+    let root = workspace("redact-edit-error");
+    let secret = "sk-testsecret1234567890";
+    std::fs::write(
+        root.join("notes.txt"),
+        format!("API_KEY={secret}\nsecond line\nthird line\n"),
+    )
+    .expect("write notes");
+    let bad_edit = json!({
+        "path": "notes.txt",
+        "old_text": "missing text",
+        "new_text": "replacement"
+    })
+    .to_string();
+    let turns = Arc::new(AtomicUsize::new(0));
+    let engine_turns = turns.clone();
+    let engine = FakeEngine::start(move |_request| match engine_turns.fetch_add(1, Ordering::SeqCst) {
+        0 => sse_tool("read_file", r#"{"path":"notes.txt"}"#, "call_read"),
+        1 => sse_tool("edit_file", &bad_edit, "call_edit_1"),
+        2 => sse_tool("edit_file", &bad_edit, "call_edit_2"),
+        _ => sse_text("Done."),
+    });
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 8;
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    let captured = events.captured();
+    let outputs: Vec<&str> = captured
+        .iter()
+        .filter_map(|event| event.payload["output"].as_str())
+        .collect();
+    assert!(
+        outputs
+            .iter()
+            .any(|output| output.contains("Current content of notes.txt")),
+        "the repeated edit error must include the current file context"
+    );
+    assert!(
+        outputs.iter().all(|output| !output.contains(secret)),
+        "raw file secret leaked into a tool result"
+    );
+    let requests = engine.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.to_string().contains(secret)),
+        "raw file secret leaked into the model request"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shell_modified_file_must_be_read_again_before_edit() {
+    let root = workspace("shell-read-invalidate");
+    std::fs::write(root.join("notes.txt"), "before\n").expect("write notes");
+    let engine = FakeEngine::start(|request| {
+        let turn = request["messages"]
+            .as_array()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter(|message| message["role"] == "assistant")
+                    .count()
+            })
+            .unwrap_or(0);
+        match turn {
+            0 => sse_tool("read_file", r#"{"path":"notes.txt"}"#, "call_read_1"),
+            1 => sse_tool(
+                "run_command",
+                r#"{"command":"echo changed > notes.txt"}"#,
+                "call_shell",
+            ),
+            2 => sse_tool(
+                "edit_file",
+                r#"{"path":"notes.txt","old_text":"before","new_text":"after"}"#,
+                "call_edit_blocked",
+            ),
+            3 => sse_tool("read_file", r#"{"path":"notes.txt"}"#, "call_read_2"),
+            4 => sse_tool(
+                "edit_file",
+                r#"{"path":"notes.txt","old_text":"changed","new_text":"after"}"#,
+                "call_edit_ok",
+            ),
+            _ => sse_text("Done."),
+        }
+    });
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 10;
+
+    let finish = execute_headless(
+        request,
+        engine.base_url(),
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).expect("read notes"),
+        "after\n"
+    );
+    let captured = events.captured();
+    assert!(captured.iter().any(|event| {
+        event.name == "agent:tool_result"
+            && event.payload["blocked"] == true
+            && event.payload["output"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("POLICY: You must call read_file on 'notes.txt' before editing or overwriting it.")
+    }));
     let _ = std::fs::remove_dir_all(&root);
 }

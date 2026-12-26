@@ -1267,6 +1267,43 @@ fn language_for_path(path: &Path) -> Option<Lang> {
     }
 }
 
+/// Parse `content` with the bundled tree-sitter grammar for `path` and return
+/// the first `ERROR` or `MISSING` node as `"line X, col Y"` (1-based).
+/// Unsupported extensions and valid content return `None`.
+pub fn check_syntax_errors(path: &Path, content: &str) -> Option<String> {
+    fn first_issue(node: Node<'_>) -> Option<(usize, usize)> {
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if let Some(found) = first_issue(child) {
+                return Some(found);
+            }
+        }
+        if node.is_error() || node.is_missing() {
+            let start = node.start_position();
+            let end = node.end_position();
+            // A broad, multi-line ERROR usually starts at line 1; its end points
+            // at the malformed tail, which is more actionable.
+            let position = if node.is_error() && start.row != end.row {
+                end
+            } else {
+                start
+            };
+            return Some((position.row + 1, position.column + 1));
+        }
+        None
+    }
+
+    let language = language_for_path(path)?.language();
+    let mut parser = Parser::new();
+    parser.set_language(&language).ok()?;
+    let tree = parser.parse(content, None)?;
+    if !tree.root_node().has_error() {
+        return None;
+    }
+    let (line, column) = first_issue(tree.root_node())?;
+    Some(format!("line {line}, col {column}"))
+}
+
 fn is_secret_file(path: &Path) -> bool {
     let Some(name) = path
         .file_name()
@@ -2788,5 +2825,46 @@ void Service::reset() {
         store
             .unwatch_workspace(&root)
             .expect("unwatch deleted workspace again");
+    }
+
+    #[test]
+    fn check_syntax_errors_reports_first_error_for_supported_extensions() {
+        let broken = [
+            ("bad.rs", "fn main( {\n"),
+            ("bad.ts", "function run( {\n"),
+            ("bad.tsx", "const view = <div>;\n"),
+            ("bad.js", "function run( {\n"),
+            ("bad.jsx", "function run( {\n"),
+            ("bad.py", "def run(:\n    pass\n"),
+            ("bad.go", "package main\nfunc run( {\n"),
+            ("bad.c", "int main( {\n"),
+            ("bad.cpp", "int main( {\n"),
+        ];
+        for (name, source) in broken {
+            let location = check_syntax_errors(Path::new(name), source)
+                .unwrap_or_else(|| panic!("{name} should report a syntax error"));
+            assert!(
+                location.starts_with("line ") && location.contains(", col "),
+                "{name}: {location}"
+            );
+        }
+        let valid = [
+            ("ok.rs", "fn main() {}\n"),
+            ("ok.ts", "function run(): number { return 1; }\n"),
+            ("ok.tsx", "const view = <div>ok</div>;\n"),
+            ("ok.js", "function run() { return 1; }\n"),
+            ("ok.jsx", "const view = <div>ok</div>;\n"),
+            ("ok.py", "def run():\n    return 1\n"),
+            ("ok.go", "package main\nfunc run() {}\n"),
+            ("ok.c", "int main(void) { return 0; }\n"),
+            ("ok.cpp", "int main() { return 0; }\n"),
+        ];
+        for (name, source) in valid {
+            assert!(
+                check_syntax_errors(Path::new(name), source).is_none(),
+                "{name} should be valid"
+            );
+        }
+        assert!(check_syntax_errors(Path::new("notes.txt"), "anything ((( ").is_none());
     }
 }

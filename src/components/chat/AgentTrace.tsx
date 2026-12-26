@@ -248,8 +248,63 @@ function formatDuration(ms: number | null): string {
   return `${(ms / 1_000).toFixed(ms < 10_000 ? 1 : 0)} s`;
 }
 
+type GuardBadge = {
+  label: string;
+  className: string;
+  title: string;
+};
+
+function guardOutputLines(output: string): string[] {
+  const lines = output.split(/\r?\n/);
+  if (output.trimStart().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(output) as { error?: unknown };
+      if (typeof parsed.error === "string") {
+        lines.push(...parsed.error.split(/\r?\n/));
+      }
+    } catch {
+      // Not a JSON error payload; keep the plain lines only.
+    }
+  }
+  return lines;
+}
+
+function hasGuardMarker(lines: string[], marker: string): boolean {
+  return lines.some(
+    (line) => line.startsWith(marker) || line.startsWith(`⚠️ ${marker}`),
+  );
+}
+
+function guardBadges(step: AgentStep): GuardBadge[] {
+  const lines = guardOutputLines(step.output ?? "");
+  const badges: GuardBadge[] = [];
+  if (hasGuardMarker(lines, "LOOP GUARD")) {
+    badges.push({
+      label: "LOOP GUARD",
+      className: "border-orange-400/30 bg-orange-400/10 text-orange-200",
+      title: "The loop guard intercepted a repeated call or oscillating file edit.",
+    });
+  }
+  if (hasGuardMarker(lines, "POLICY:")) {
+    badges.push({
+      label: "POLICY",
+      className: "border-rose-400/30 bg-rose-400/10 text-rose-200",
+      title: "A policy guardrail rejected this call before it touched the workspace.",
+    });
+  }
+  if (hasGuardMarker(lines, "SYNTAX WARNING")) {
+    badges.push({
+      label: "SYNTAX WARNING",
+      className: "border-yellow-300/30 bg-yellow-300/10 text-yellow-100",
+      title: "Tree-sitter found a syntax error after this edit.",
+    });
+  }
+  return badges;
+}
+
 function StepRow({ step }: { step: AgentStep }) {
   const subagent = step.subagent ? subagentBadge(step.subagent) : null;
+  const guards = guardBadges(step);
   return (
     <li className="px-3 py-2">
       <details className="group">
@@ -271,6 +326,18 @@ function StepRow({ step }: { step: AgentStep }) {
               {RISK_LABEL[step.risk]}
             </span>
           ) : null}
+          {guards.map((badge) => (
+            <span
+              key={badge.label}
+              title={badge.title}
+              className={cn(
+                "shrink-0 rounded border px-1 py-px text-[8px] font-semibold uppercase tracking-wider",
+                badge.className,
+              )}
+            >
+              {badge.label}
+            </span>
+          ))}
           {step.truncated ? (
             <span
               className="rounded border border-white/10 bg-white/5 px-1 py-px text-[8px] uppercase tracking-wider text-slate-500"

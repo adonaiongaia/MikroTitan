@@ -1589,7 +1589,7 @@ fn classify_log_line(line: &str) -> Option<EngineStatus> {
 }
 
 const MAX_SSE_BUFFER: usize = 8 * 1024 * 1024;
-const MAX_TOOL_CALLS: usize = 8;
+pub(crate) const MAX_TOOL_CALLS: usize = 8;
 const MAX_TOOL_ROUNDS: usize = 6;
 
 #[derive(Debug, Clone, Default)]
@@ -1605,6 +1605,9 @@ pub(crate) struct ToolCallDraft {
 pub(crate) struct StreamRound {
     pub(crate) content: String,
     pub(crate) tool_calls: Vec<ToolCallDraft>,
+    /// Parallel tool calls beyond `MAX_TOOL_CALLS` that were discarded, so the
+    /// agent loop can warn the model about the excess batch.
+    pub(crate) discarded_tool_calls: usize,
     finish_reason: String,
     usage: Option<serde_json::Value>,
     malformed: usize,
@@ -1851,6 +1854,7 @@ fn collect_tool_calls(delta: &serde_json::Value, round: &mut StreamRound) {
         .get("tool_calls")
         .and_then(serde_json::Value::as_array)
     {
+        round.discarded_tool_calls += calls.len().saturating_sub(MAX_TOOL_CALLS);
         for (position, call) in calls.iter().enumerate().take(MAX_TOOL_CALLS) {
             let index = call
                 .get("index")
@@ -1878,6 +1882,9 @@ fn collect_tool_calls(delta: &serde_json::Value, round: &mut StreamRound) {
 fn merge_tool_call(round: &mut StreamRound, index: usize, call: &serde_json::Value) {
     if index >= MAX_TOOL_CALLS {
         round.malformed += 1;
+        round.discarded_tool_calls = round
+            .discarded_tool_calls
+            .max(index + 1 - MAX_TOOL_CALLS);
         round.last_problem = Some("A stream tried to open more than 8 tool calls.".into());
         return;
     }
@@ -3044,6 +3051,35 @@ mod tests {
             tools_schema(&[])[0]["function"]["name"],
             "save_to_memory_bank"
         );
+    }
+
+    #[test]
+    fn discards_tool_calls_beyond_the_per_turn_limit() {
+        let mut round = StreamRound::default();
+        let calls: Vec<serde_json::Value> = (0..10)
+            .map(|index| {
+                serde_json::json!({
+                    "index": index,
+                    "id": format!("call_{index}"),
+                    "function": { "name": format!("tool_{index}"), "arguments": "{}" }
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "choices": [{ "delta": { "tool_calls": calls } }]
+        })
+        .to_string();
+        let _ = consume_payload(&payload, &mut round);
+        assert_eq!(round.tool_calls.len(), MAX_TOOL_CALLS);
+        assert_eq!(round.discarded_tool_calls, 2);
+        assert_eq!(round.tool_calls[7].name, "tool_7");
+
+        let mut overflow = StreamRound::default();
+        let late = r#"{"choices":[{"delta":{"tool_calls":[{"index":9,"id":"call_9","function":{"name":"late","arguments":"{}"}}]}}]}"#;
+        let _ = consume_payload(late, &mut overflow);
+        assert!(overflow.tool_calls.is_empty());
+        assert_eq!(overflow.discarded_tool_calls, 2);
+        assert!(overflow.last_problem.is_some());
     }
 
     #[test]

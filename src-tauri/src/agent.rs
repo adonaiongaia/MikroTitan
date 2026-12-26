@@ -24,6 +24,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, State};
 
 mod checkpoint;
@@ -76,6 +77,20 @@ const MAX_CONSECUTIVE_TOOL_FAILURES: u32 = 3;
 /// the count, so exploration and edit/test cycles keep running.
 const MAX_NO_PROGRESS_CALLS: u32 = 8;
 const MAX_VERIFY_ATTEMPTS: usize = 2;
+/// Hard cap on parallel tool calls executed from one model turn. Excess calls
+/// are discarded with a warning so a local model cannot fan out a sweep.
+const MAX_TOOL_CALLS_PER_TURN: usize = crate::engine::MAX_TOOL_CALLS;
+const CALL_WINDOW_SIZE: usize = 16;
+const CALL_WINDOW_LOOKBACK: usize = 10;
+const LOOP_GUARD_REPEAT_THRESHOLD: usize = 3;
+const MAX_LOOP_GUARD_TRIGGERS: u32 = 2;
+const RECENT_UNFOLDED_TOOL_RESULTS: usize = 3;
+const MAX_FOLDED_OUTPUT_CHARS: usize = 600;
+const MAX_SCRATCHPAD_CHARS: usize = 1_500;
+/// Entry ceiling for the fast workspace file-count snapshot.
+const WORKSPACE_FILE_CEILING: usize = 20_000;
+/// Lines of context attached around a target line after repeated edit errors.
+const ERROR_CONTEXT_LINES: usize = 40;
 const VERIFY_TIMEOUT_SECS: u64 = 120;
 /// How long the engine may take to answer with response headers. Prompt
 /// processing happens before the first byte, so this stays generous.
@@ -261,6 +276,18 @@ pub struct AgentRequest {
     /// card are skipped with an observation instead of waiting for a user.
     #[serde(default)]
     pub unattended: bool,
+    /// Optional per-run guardrail overrides. `None` uses the saved AppSettings
+    /// values; scheduled tasks pass their tighter defaults here.
+    #[serde(default)]
+    pub max_new_files_per_run: Option<u32>,
+    #[serde(default)]
+    pub max_mutations_per_run: Option<u32>,
+    #[serde(default)]
+    pub shell_new_file_spike_limit: Option<u32>,
+    #[serde(default)]
+    pub strict_read_before_edit: Option<bool>,
+    #[serde(default)]
+    pub post_edit_syntax_check: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -540,6 +567,11 @@ struct AgentRuntimeConfig {
     model: String,
     context_window: usize,
     sandbox: SandboxMode,
+    max_new_files_per_run: usize,
+    max_mutations_per_run: usize,
+    shell_new_file_spike_limit: usize,
+    strict_read_before_edit: bool,
+    post_edit_syntax_check: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1521,6 +1553,24 @@ async fn prepare_agent_run(
         model,
         context_window: active.context_window.max(512) as usize,
         sandbox: SandboxMode::parse(&settings.agent_sandbox_mode),
+        max_new_files_per_run: request
+            .max_new_files_per_run
+            .unwrap_or(settings.max_new_files_per_run)
+            .min(500) as usize,
+        max_mutations_per_run: request
+            .max_mutations_per_run
+            .unwrap_or(settings.max_mutations_per_run)
+            .min(500) as usize,
+        shell_new_file_spike_limit: request
+            .shell_new_file_spike_limit
+            .unwrap_or(settings.shell_new_file_spike_limit)
+            .min(500) as usize,
+        strict_read_before_edit: request
+            .strict_read_before_edit
+            .unwrap_or(settings.strict_read_before_edit),
+        post_edit_syntax_check: request
+            .post_edit_syntax_check
+            .unwrap_or(settings.post_edit_syntax_check),
     };
 
     let (control, journal) = manager.begin(&request.run_id, workspace.as_deref())?;
@@ -2018,10 +2068,43 @@ struct HandoffCheck {
     output: String,
 }
 
+/// Pinned working memory the model maintains with `update_scratchpad`. It is
+/// capped when rendered so it cannot grow the system prompt without bound.
+#[derive(Default)]
+struct Scratchpad {
+    confirmed_facts: String,
+    current_hypothesis: String,
+    next_step: String,
+}
+
+impl Scratchpad {
+    fn render(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.confirmed_facts.trim().is_empty() {
+            parts.push(format!("Confirmed facts:\n{}", self.confirmed_facts.trim()));
+        }
+        if !self.current_hypothesis.trim().is_empty() {
+            parts.push(format!(
+                "Current hypothesis:\n{}",
+                self.current_hypothesis.trim()
+            ));
+        }
+        if !self.next_step.trim().is_empty() {
+            parts.push(format!("Next step:\n{}", self.next_step.trim()));
+        }
+        let text = parts.join("\n\n");
+        if text.trim().is_empty() {
+            return String::new();
+        }
+        truncate_head_tail(text.trim(), MAX_SCRATCHPAD_CHARS)
+    }
+}
+
 #[derive(Default)]
 struct PinnedRunState {
     plan: Mutex<Vec<String>>,
     recent_tools: Mutex<Vec<RecentToolCall>>,
+    scratchpad: Mutex<Scratchpad>,
     /// Latest verification and review reports, kept out of the tiny pinned
     /// block so a handoff can still name the exact failure location.
     verification: Mutex<Option<HandoffCheck>>,
@@ -2115,6 +2198,23 @@ impl PinnedRunState {
             .map(|guard| guard.clone())
             .unwrap_or_default()
     }
+
+    fn set_scratchpad(&self, confirmed_facts: &str, current_hypothesis: &str, next_step: &str) {
+        if let Ok(mut guard) = self.scratchpad.lock() {
+            *guard = Scratchpad {
+                confirmed_facts: clip_chars(confirmed_facts.trim(), 2_000),
+                current_hypothesis: clip_chars(current_hypothesis.trim(), 2_000),
+                next_step: clip_chars(next_step.trim(), 2_000),
+            };
+        }
+    }
+
+    fn scratchpad_text(&self) -> String {
+        self.scratchpad
+            .lock()
+            .map(|guard| guard.render())
+            .unwrap_or_default()
+    }
 }
 
 /// State installed in the leading system prompt after compaction. Keeping the
@@ -2132,6 +2232,43 @@ struct CompactionState {
 struct AgentGuards {
     calls: Mutex<CallGuard>,
     read_paths: Mutex<HashSet<PathBuf>>,
+    /// Sliding window of the last 16 `(tool, canonical args hash)` pairs.
+    call_window: Mutex<VecDeque<WindowCall>>,
+    /// How many times LOOP GUARD fired during this run.
+    loop_guard_triggers: Mutex<u32>,
+    /// SHA-256 history for every file touched during the run.
+    file_hashes: Mutex<HashMap<PathBuf, Vec<[u8; 32]>>>,
+    /// File creation and mutation counters plus cap-rejection attempts.
+    limits: Mutex<FileLimitState>,
+    /// Last tool error signature and its consecutive repeat count.
+    error_streak: Mutex<ErrorStreak>,
+}
+
+#[derive(Debug, Clone)]
+struct WindowCall {
+    tool: String,
+    arguments: u64,
+}
+
+#[derive(Default)]
+struct FileLimitState {
+    files_created: usize,
+    total_mutations: usize,
+    cap_rejections: u32,
+}
+
+#[derive(Default)]
+struct ErrorStreak {
+    tool: String,
+    hash: u64,
+    count: u32,
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
 }
 
 #[derive(Default)]
@@ -2231,6 +2368,174 @@ impl AgentGuards {
             .lock()
             .map(|paths| paths.contains(path))
             .unwrap_or(false)
+    }
+
+    /// Drop a remembered read only when its file changed since `before` was
+    /// captured. Used after `run_command` so untouched files keep their read
+    /// grant while shell-modified files must be read again before editing.
+    fn read_path_hashes(&self) -> Vec<(PathBuf, Option<[u8; 32]>)> {
+        let Ok(paths) = self.read_paths.lock() else {
+            return Vec::new();
+        };
+        paths
+            .iter()
+            .map(|path| {
+                let hash = std::fs::read(path).ok().map(|bytes| sha256_bytes(&bytes));
+                (path.clone(), hash)
+            })
+            .collect()
+    }
+
+    fn invalidate_changed_reads(&self, before: &[(PathBuf, Option<[u8; 32]>)]) {
+        let Ok(mut paths) = self.read_paths.lock() else {
+            return;
+        };
+        for (path, hash) in before {
+            let now = std::fs::read(path).ok().map(|bytes| sha256_bytes(&bytes));
+            if &now != hash {
+                paths.remove(path);
+            }
+        }
+    }
+
+    /// Record a call in the sliding window and return true when this is the
+    /// third occurrence of the exact same `(tool, normalized arguments)` pair
+    /// within the last 10 calls. The third call is intercepted before it runs.
+    fn check_loop_guard(&self, tool: &str, canonical: &str) -> bool {
+        let Ok(mut window) = self.call_window.lock() else {
+            return false;
+        };
+        let arguments = normalized_arguments_hash(canonical);
+        let recent = window
+            .iter()
+            .rev()
+            .take(CALL_WINDOW_LOOKBACK)
+            .filter(|entry| entry.tool == tool && entry.arguments == arguments)
+            .count();
+        let triggered = recent + 1 >= LOOP_GUARD_REPEAT_THRESHOLD;
+        window.push_back(WindowCall {
+            tool: tool.to_string(),
+            arguments,
+        });
+        while window.len() > CALL_WINDOW_SIZE {
+            window.pop_front();
+        }
+        if triggered {
+            self.bump_loop_guard_trigger();
+        }
+        triggered
+    }
+
+    fn bump_loop_guard_trigger(&self) -> u32 {
+        let Ok(mut triggers) = self.loop_guard_triggers.lock() else {
+            return MAX_LOOP_GUARD_TRIGGERS;
+        };
+        *triggers = triggers.saturating_add(1);
+        *triggers
+    }
+
+    fn loop_guard_triggers(&self) -> u32 {
+        self.loop_guard_triggers
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or(0)
+    }
+
+    fn note_loop_guard_trigger(&self) -> u32 {
+        self.bump_loop_guard_trigger()
+    }
+
+    fn record_file_creation(&self) {
+        if let Ok(mut limits) = self.limits.lock() {
+            limits.files_created = limits.files_created.saturating_add(1);
+        }
+    }
+
+    fn record_file_mutation(&self) {
+        if let Ok(mut limits) = self.limits.lock() {
+            limits.total_mutations = limits.total_mutations.saturating_add(1);
+        }
+    }
+
+    fn files_created(&self) -> usize {
+        self.limits
+            .lock()
+            .map(|guard| guard.files_created)
+            .unwrap_or(0)
+    }
+
+    fn total_mutations(&self) -> usize {
+        self.limits
+            .lock()
+            .map(|guard| guard.total_mutations)
+            .unwrap_or(0)
+    }
+
+    fn note_cap_rejection(&self) -> u32 {
+        let Ok(mut limits) = self.limits.lock() else {
+            return MAX_LOOP_GUARD_TRIGGERS;
+        };
+        limits.cap_rejections = limits.cap_rejections.saturating_add(1);
+        limits.cap_rejections
+    }
+
+    /// Seed the file's history with its current content hash (when it exists)
+    /// and return true when `proposed` returns to a state this run already had.
+    fn file_hash_thrash(&self, path: &Path, current: Option<&[u8]>, proposed: &[u8]) -> bool {
+        let Ok(mut history) = self.file_hashes.lock() else {
+            return false;
+        };
+        let entry = history.entry(path.to_path_buf()).or_default();
+        if let Some(current) = current {
+            let digest = sha256_bytes(current);
+            if !entry.contains(&digest) {
+                entry.push(digest);
+            }
+        }
+        entry.contains(&sha256_bytes(proposed))
+    }
+
+    fn record_file_hash(&self, path: &Path, content: &[u8]) {
+        if let Ok(mut history) = self.file_hashes.lock() {
+            let digest = sha256_bytes(content);
+            let entry = history.entry(path.to_path_buf()).or_default();
+            if !entry.contains(&digest) {
+                entry.push(digest);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn file_hash_history(&self, path: &Path) -> Vec<[u8; 32]> {
+        self.file_hashes
+            .lock()
+            .ok()
+            .and_then(|history| history.get(path).cloned())
+            .unwrap_or_default()
+    }
+
+    fn observe_success(&self) {
+        if let Ok(mut streak) = self.error_streak.lock() {
+            streak.count = 0;
+        }
+    }
+
+    /// Return true when the exact same error signature repeats on edit_file.
+    fn observe_error(&self, tool: &str, message: &str) -> bool {
+        let mut hasher = DefaultHasher::new();
+        message.hash(&mut hasher);
+        let hash = hasher.finish();
+        let Ok(mut streak) = self.error_streak.lock() else {
+            return false;
+        };
+        if streak.count > 0 && streak.hash == hash && streak.tool == tool {
+            streak.count = streak.count.saturating_add(1);
+        } else {
+            streak.tool = tool.to_string();
+            streak.hash = hash;
+            streak.count = 1;
+        }
+        tool == "edit_file" && streak.count >= 2
     }
 }
 
@@ -2420,8 +2725,383 @@ fn read_before_write_error(
     }
     let label = path.strip_prefix(root).unwrap_or(&path).display();
     Some(format!(
-        "Read-before-write guardrail rejected this tool call before approval.\nTool: `{tool}`\nPath: `{label}`\nReason: this run has not read this existing file.\nRequired: call read_file on that path first, then retry the edit.\nNote: new files created with write_file do not need a prior read."
+        "POLICY: You must call read_file on '{label}' before editing or overwriting it.\nRead-before-write guardrail rejected this tool call before approval.\nTool: `{tool}`\nReason: this run has not read this existing file. New files created with write_file do not need a prior read."
     ))
+}
+
+struct CapHit {
+    message: String,
+    stop_reason: String,
+    notice: String,
+    halt: bool,
+}
+
+/// Check the per-run new-file and mutation caps for a file write/edit tool.
+/// `creates_new` is true only when `write_file` targets a path that does not
+/// exist yet. A second rejected call after a cap is reached halts the run.
+fn file_cap_hit(
+    guards: &AgentGuards,
+    config: &AgentRuntimeConfig,
+    tool: &str,
+    creates_new: bool,
+) -> Option<CapHit> {
+    if tool == "write_file" && creates_new && config.max_new_files_per_run > 0 {
+        let count = guards.files_created();
+        if count >= config.max_new_files_per_run {
+            let cap = config.max_new_files_per_run;
+            let halt = guards.note_cap_rejection() >= 2;
+            let files = if count == 1 { "file" } else { "files" };
+            let stop_reason = format!(
+                "Stopped: runaway file creation cap reached ({count} new {files}, cap {cap})"
+            );
+            return Some(CapHit {
+                message: format!(
+                    "POLICY: This run already created {count} new {files} (hard cap {cap}). Do not create more files. Consolidate your changes into existing files, or ask the user to raise Max new files per run before continuing."
+                ),
+                notice: format!(
+                    "New-file cap reached ({count}/{cap} new {files}): rejected `write_file`. Existing checkpoint undo remains available."
+                ),
+                stop_reason,
+                halt,
+            });
+        }
+    }
+    if matches!(tool, "write_file" | "edit_file") && config.max_mutations_per_run > 0 {
+        let count = guards.total_mutations();
+        if count >= config.max_mutations_per_run {
+            let cap = config.max_mutations_per_run;
+            let halt = guards.note_cap_rejection() >= 2;
+            let mutations = if count == 1 { "mutation" } else { "mutations" };
+            let stop_reason = format!(
+                "Stopped: file mutation cap reached ({count} {mutations}, cap {cap})"
+            );
+            return Some(CapHit {
+                message: format!(
+                    "POLICY: This run already made {count} file edits/writes (hard cap {cap}). Do not edit or write more files. Consolidate your work or ask the user to raise Max file mutations per run before continuing."
+                ),
+                notice: format!(
+                    "File-mutation cap reached ({count}/{cap}): rejected `{tool}`. Existing checkpoint undo remains available."
+                ),
+                stop_reason,
+                halt,
+            });
+        }
+    }
+    None
+}
+
+/// Compute the content a `write_file` or `edit_file` call would leave on disk
+/// without touching disk, plus the current bytes (when the file exists).
+/// Returns `None` for no-op writes, failed edits, or non-file tools.
+async fn prospective_file_content(
+    root: &Path,
+    tool: &str,
+    arguments: &Value,
+) -> Option<(PathBuf, Option<Vec<u8>>, Vec<u8>)> {
+    let path = guard_path(root, arguments)?;
+    match tool {
+        "write_file" => {
+            let content = arguments.get("content").and_then(Value::as_str)?;
+            let proposed = content.as_bytes().to_vec();
+            let current = tokio::fs::read(&path).await.ok();
+            if current.as_deref() == Some(proposed.as_slice()) {
+                return None;
+            }
+            Some((path, current, proposed))
+        }
+        "edit_file" => {
+            let current = tokio::fs::read(&path).await.ok()?;
+            let content = String::from_utf8(current.clone()).ok()?;
+            let old_text = arguments.get("old_text").and_then(Value::as_str)?;
+            let new_text = arguments.get("new_text").and_then(Value::as_str)?;
+            let replace_all = arguments
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let next = apply_edit(&path, &content, old_text, new_text, replace_all).ok()?;
+            let proposed = next.into_bytes();
+            if proposed == current {
+                return None;
+            }
+            Some((path, Some(current), proposed))
+        }
+        _ => None,
+    }
+}
+
+fn syntax_warning_text(location: &str) -> String {
+    format!(
+        "⚠️ SYNTAX WARNING: Your edit introduced a syntax error at {location}. Fix this immediately before moving on."
+    )
+}
+
+/// The pre-write syntax gate already rejects a new error with a line/column.
+/// Reuse that location so a rejected edit also shows the same prominent
+/// warning marker in the trace when the post-edit check is enabled.
+fn syntax_gate_warning(error: &str) -> Option<String> {
+    if !error.starts_with("Syntax gate rejected") {
+        return None;
+    }
+    let marker = "New syntax error at line ";
+    let rest = &error[error.find(marker)? + marker.len()..];
+    let line: String = rest
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    let rest = rest.strip_prefix(&line)?.strip_prefix(", column ")?;
+    let column: String = rest
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    if line.is_empty() || column.is_empty() {
+        return None;
+    }
+    Some(syntax_warning_text(&format!("line {line}, col {column}")))
+}
+
+fn append_syntax_gate_warning(error: String, enabled: bool) -> String {
+    if !enabled {
+        return error;
+    }
+    match syntax_gate_warning(&error) {
+        Some(warning) => format!("{error}\n\n{warning}"),
+        None => error,
+    }
+}
+
+/// After a successful file tool, parse the written file with the bundled
+/// tree-sitter grammar and return a prominent warning when it has errors.
+async fn post_edit_syntax_warning(root: &Path, arguments: &Value) -> Option<String> {
+    let path = guard_path(root, arguments)?;
+    let content = tokio::fs::read_to_string(&path).await.ok()?;
+    let location = crate::symbols::check_syntax_errors(&path, &content)?;
+    Some(syntax_warning_text(&location))
+}
+
+fn target_line_from_error(error: &str) -> Option<usize> {
+    let lower = error.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(index) = rest.find("line") {
+        let after = &rest[index + 4..];
+        let digits: String = after
+            .chars()
+            .skip_while(|character| character.is_whitespace() || *character == ':')
+            .take_while(|character| character.is_ascii_digit())
+            .collect();
+        if let Ok(value) = digits.parse::<usize>() {
+            if value > 0 {
+                return Some(value);
+            }
+        }
+        rest = after;
+    }
+    None
+}
+
+/// Current file content around the edit target (±40 lines) attached when the
+/// same `edit_file` error repeats so the model stops guessing blind.
+fn edit_error_context_block(root: &Path, arguments: &Value, error: &str) -> Option<String> {
+    let path = guard_path(root, arguments)?;
+    let content = std::fs::read_to_string(&path).ok()?;
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let old_text = arguments
+        .get("old_text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let mut target = if !old_text.is_empty() {
+        content
+            .find(old_text)
+            .map(|index| content[..index].lines().count() + 1)
+    } else {
+        None
+    };
+    if target.is_none() {
+        let needle = old_text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && content.contains(line));
+        target = needle.and_then(|line| {
+            content
+                .find(line)
+                .map(|index| content[..index].lines().count() + 1)
+        });
+    }
+    let target = target.or_else(|| target_line_from_error(error)).unwrap_or(1);
+    let target = target.clamp(1, lines.len());
+    let start = target.saturating_sub(ERROR_CONTEXT_LINES).max(1);
+    let end = (target + ERROR_CONTEXT_LINES).min(lines.len());
+    let label = path.strip_prefix(root).unwrap_or(&path).display();
+    let mut block = format!(
+        "Current content of {label} around line {target} (lines {start}-{end}):"
+    );
+    for number in start..=end {
+        block.push_str(&format!("\n{:>5}: {}", number, lines[number - 1]));
+    }
+    Some(block)
+}
+
+/// Fast file-set snapshot of the workspace used by the shell file-count
+/// watchdog. Prunes dependency/build/VCS directories and stops at a ceiling.
+fn workspace_file_snapshot(root: &Path) -> HashSet<PathBuf> {
+    let mut files = HashSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        if files.len() >= WORKSPACE_FILE_CEILING {
+            break;
+        }
+        let Ok(reader) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in reader.flatten() {
+            if files.len() >= WORKSPACE_FILE_CEILING {
+                break;
+            }
+            let name = entry.file_name();
+            let name_text = name.to_string_lossy();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if matches!(name_text.as_ref(), ".git" | "node_modules" | "target") {
+                    continue;
+                }
+                stack.push(entry.path());
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(relative) = entry_path.strip_prefix(root) else {
+                continue;
+            };
+            files.insert(relative.to_path_buf());
+        }
+    }
+    files
+}
+
+/// Shell commands that legitimately mass-create files (dependency installs,
+/// project scaffolds, archive extraction). They still run, but the file-count
+/// watchdog does not abort them when the user approved the command. The match
+/// is deliberately narrow: every simple segment must be an install/scaffold
+/// command or a harmless directory/shell prefix, so a shell loop that happens
+/// to contain a word like `create` or `new` is not exempt.
+fn package_install_or_scaffold(command: &str) -> bool {
+    fn is_manager_install(first: &str, second: &str, tokens: &[&str]) -> bool {
+        match first {
+            "npm" | "pnpm" | "yarn" => matches!(
+                second,
+                "install" | "i" | "ci" | "add" | "init" | "create" | "dlx"
+            ),
+            "bun" => matches!(second, "install" | "i" | "add" | "init" | "create" | "x"),
+            "npx" => true,
+            "pip" | "pip3" | "pipx" | "uv" | "poetry" | "conda" | "mamba" => matches!(
+                second,
+                "install" | "add" | "sync" | "venv" | "pip" | "create" | "init"
+            ),
+            "cargo" => matches!(
+                second,
+                "new" | "init" | "add" | "install" | "generate" | "vendor"
+            ),
+            "rustup" | "cookiecutter" => true,
+            "go" => matches!(second, "get" | "install" | "mod"),
+            "gem" | "bundle" => matches!(second, "install" | "add"),
+            "composer" => matches!(second, "install" | "create-project" | "require"),
+            "apt" | "apt-get" | "brew" | "choco" | "dnf" | "yum" | "pacman" | "apk" => {
+                matches!(second, "install" | "add" | "update" | "upgrade")
+            }
+            "dotnet" => matches!(second, "new" | "restore" | "add"),
+            "mvn" | "mvnw" | "gradle" | "gradlew" => {
+                matches!(second, "archetype:generate" | "init" | "wrapper")
+            }
+            "mix" | "rails" => second == "new",
+            "django-admin" => second == "startproject",
+            "git" => second == "clone",
+            "tar" | "unzip" | "gunzip" | "bunzip2" | "unxz" | "7z" | "corepack" => true,
+            "python" | "python3" => tokens
+                .windows(3)
+                .any(|window| window[1] == "-m" && window[2] == "venv"),
+            _ => false,
+        }
+    }
+
+    let lower = command.to_ascii_lowercase();
+    let mut saw_install_or_scaffold = false;
+    for segment in lower.split(|character: char| matches!(character, ';' | '&' | '|' | '\n')) {
+        let raw: Vec<&str> = segment.split_whitespace().collect();
+        if raw.is_empty() {
+            continue;
+        }
+        // Strip common prefixes (sudo/env/command and leading VAR=value).
+        let mut tokens: &[&str] = &raw;
+        loop {
+            match tokens.first().copied() {
+                Some("sudo" | "env" | "command" | "time" | "nice" | "nohup") => {
+                    tokens = &tokens[1..];
+                }
+                Some(token) if token.contains('=') && !token.starts_with('-') => {
+                    tokens = &tokens[1..];
+                }
+                _ => break,
+            }
+        }
+        if tokens.is_empty() {
+            continue;
+        }
+        let first = tokens[0];
+        let second = tokens.get(1).copied().unwrap_or("");
+        if is_manager_install(first, second, tokens) {
+            saw_install_or_scaffold = true;
+        } else if matches!(first, "cd" | "pushd" | "popd" | "mkdir" | "true" | "set") {
+            // Harmless setup segment that often precedes a scaffold or install.
+        } else {
+            return false;
+        }
+    }
+    saw_install_or_scaffold
+}
+
+fn guard_stop_finish(stop_reason: String, guidance: &str, iterations: u32) -> AgentFinish {
+    AgentFinish {
+        status: "no_progress",
+        final_content: format!("{stop_reason}. {guidance}"),
+        iterations,
+        stop_reason: Some(stop_reason),
+    }
+}
+
+fn shell_runaway_finish(stop_reason: String, iterations: u32) -> AgentFinish {
+    guard_stop_finish(
+        stop_reason,
+        "The shell command was stopped by the workspace file-count watchdog. Use Undo to revert the checkpoint and remove the created files.",
+        iterations,
+    )
+}
+
+fn file_cap_finish(stop_reason: String, iterations: u32) -> AgentFinish {
+    guard_stop_finish(
+        stop_reason,
+        "The model ignored the file guardrail cap; the run was stopped. Use Undo to revert the checkpoint if earlier edits should be removed.",
+        iterations,
+    )
+}
+
+fn oscillation_finish(iterations: u32) -> AgentFinish {
+    let stop_reason =
+        "Stopped: oscillation loop detected (repeated identical calls produced no new observation)"
+            .to_string();
+    guard_stop_finish(
+        stop_reason,
+        "The model repeated identical calls or reverted files too many times; the run was stopped before it could loop further. Review the trace and retry with a narrower task or a different approach.",
+        iterations,
+    )
 }
 
 struct RunContext<'a> {
@@ -2570,6 +3250,17 @@ impl RunContext<'_> {
         self.events.emit(
             "agent:notice",
             &AgentNoticeEvent {
+                run_id: self.run_id.to_string(),
+                conversation_id: self.conversation_id.to_string(),
+                message: message.into(),
+            },
+        );
+    }
+
+    fn error(&self, message: impl Into<String>) {
+        self.events.emit(
+            "agent:error",
+            &AgentErrorEvent {
                 run_id: self.run_id.to_string(),
                 conversation_id: self.conversation_id.to_string(),
                 message: message.into(),
@@ -2905,6 +3596,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             )
             .await;
         }
+        inject_scratchpad(&mut messages, &context.run_state.scratchpad_text());
 
         let completion = match complete(context, iterations, &messages, &tools, prompt_tools).await
         {
@@ -2930,7 +3622,8 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             Err(CompleteFailure::Fatal(message)) => return Err(AgentFailure::Fatal(message)),
         };
 
-        budget.add_completion(&messages, &tools, &completion);
+        let aged_for_budget = age_tool_observations(&messages);
+        budget.add_completion(&aged_for_budget, &tools, &completion);
 
         let (plan, content) = split_plan(&completion.content);
         if !plan.is_empty() {
@@ -2949,12 +3642,18 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             );
         }
 
+        let engine_discarded = completion.discarded_tool_calls;
         let (content, mut calls, parse_error) = if completion.tool_calls.is_empty() {
             let (clean, calls, error) = extract_text_tool_calls(&content);
             (clean, calls, error)
         } else {
             (content, completion.tool_calls, None)
         };
+        let mut discarded_calls = engine_discarded;
+        if calls.len() > MAX_TOOL_CALLS_PER_TURN {
+            discarded_calls += calls.len() - MAX_TOOL_CALLS_PER_TURN;
+            calls.truncate(MAX_TOOL_CALLS_PER_TURN);
+        }
 
         // A long completion can exhaust the budget after the loop-top check.
         // Stop before running its tools; a plain final answer is still allowed
@@ -3110,7 +3809,6 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             "content": content,
             "tool_calls": assistant_calls,
         }));
-
         for call in &calls {
             if context.control.is_cancelled() {
                 return Err(AgentFailure::Aborted);
@@ -3176,6 +3874,52 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 continue;
             }
 
+            let target_label = tool_target(&arguments_value);
+            // Sliding-window oscillation guard: intercept the third occurrence of
+            // the same (tool, normalized args) pair within the last 10 calls.
+            if context.guards.check_loop_guard(&tool_name, &canonical) {
+                let hint = format!(
+                    "LOOP GUARD: You already executed this exact call recently. Do not repeat it; synthesize your findings or change strategy.\nTool: `{tool_name}`\nAttempt: 3 (third identical call within the last 10 calls).\nNext: change the arguments, try a different tool, or inspect another file or range before retrying."
+                );
+                context.tool_start(
+                    &step_id,
+                    iterations,
+                    &tool_name,
+                    &call.arguments,
+                    risk,
+                    false,
+                );
+                context.tool_result(
+                    &step_id,
+                    &tool_name,
+                    ToolResultSignal {
+                        ok: false,
+                        output: &hint,
+                        duration_ms: 0,
+                        truncated: false,
+                        blocked: true,
+                        rejected: false,
+                    },
+                );
+                messages.push(tool_message_with_target(
+                    &call.id,
+                    &tool_name,
+                    &hint,
+                    &target_label,
+                ));
+                context.notice(format!(
+                    "LOOP GUARD: intercepted repeated `{tool_name}` call."
+                ));
+                if context.guards.loop_guard_triggers() >= MAX_LOOP_GUARD_TRIGGERS {
+                    context.error("Stopped: oscillation loop detected (LOOP GUARD triggered twice).");
+                    return Ok(oscillation_finish(iterations));
+                }
+                if let Some(reason) = runaway.blocked() {
+                    return Ok(no_progress_finish(reason, iterations));
+                }
+                continue;
+            }
+
             let duplicate = context.guards.check_duplicate(&tool_name, &canonical);
             if duplicate == DuplicateVerdict::Block {
                 let hint = format!(
@@ -3201,7 +3945,12 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                         rejected: false,
                     },
                 );
-                messages.push(tool_message(&call.id, &tool_name, &hint));
+                messages.push(tool_message_with_target(
+                    &call.id,
+                    &tool_name,
+                    &hint,
+                    &target_label,
+                ));
                 messages.push(json!({ "role": "user", "content": hint }));
                 if let Some(reason) = runaway.blocked() {
                     return Ok(no_progress_finish(reason, iterations));
@@ -3213,35 +3962,140 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             // Rejecting an unread file edit before approval keeps users from
             // approving an edit that is guaranteed to fail. A newly created
             // file is added to the read set after write_file succeeds.
+            let mut prospective_hash: Option<(PathBuf, Vec<u8>)> = None;
+            let mut creates_new_file = false;
             if let Some(root) = workspace.as_deref() {
-                if let Some(hint) =
-                    read_before_write_error(&context.guards, root, &tool_name, &arguments_value)
-                {
-                    context.tool_start(
-                        &step_id,
-                        iterations,
-                        &tool_name,
-                        &call.arguments,
-                        risk,
-                        false,
-                    );
-                    context.tool_result(
-                        &step_id,
-                        &tool_name,
-                        ToolResultSignal {
-                            ok: false,
-                            output: &hint,
-                            duration_ms: 0,
-                            truncated: false,
-                            blocked: true,
-                            rejected: false,
-                        },
-                    );
-                    messages.push(tool_message(&call.id, &tool_name, &hint));
-                    if let Some(reason) = runaway.blocked() {
-                        return Ok(no_progress_finish(reason, iterations));
+                if context.config.strict_read_before_edit {
+                    if let Some(hint) =
+                        read_before_write_error(&context.guards, root, &tool_name, &arguments_value)
+                    {
+                        context.tool_start(
+                            &step_id,
+                            iterations,
+                            &tool_name,
+                            &call.arguments,
+                            risk,
+                            false,
+                        );
+                        context.tool_result(
+                            &step_id,
+                            &tool_name,
+                            ToolResultSignal {
+                                ok: false,
+                                output: &hint,
+                                duration_ms: 0,
+                                truncated: false,
+                                blocked: true,
+                                rejected: false,
+                            },
+                        );
+                        messages.push(tool_message_with_target(
+                            &call.id,
+                            &tool_name,
+                            &hint,
+                            &target_label,
+                        ));
+                        context.notice(format!(
+                            "POLICY: rejected `{tool_name}` on an unread existing file."
+                        ));
+                        if let Some(reason) = runaway.blocked() {
+                            return Ok(no_progress_finish(reason, iterations));
+                        }
+                        continue;
                     }
-                    continue;
+                }
+                if matches!(tool_name.as_str(), "write_file" | "edit_file") {
+                    let target_path = guard_path(root, &arguments_value);
+                    let creates_new = tool_name == "write_file"
+                        && target_path
+                            .as_deref()
+                            .is_some_and(|path| !path.exists());
+                    creates_new_file = creates_new;
+                    if let Some(hit) =
+                        file_cap_hit(&context.guards, context.config, &tool_name, creates_new)
+                    {
+                        context.tool_start(
+                            &step_id,
+                            iterations,
+                            &tool_name,
+                            &call.arguments,
+                            risk,
+                            false,
+                        );
+                        context.tool_result(
+                            &step_id,
+                            &tool_name,
+                            ToolResultSignal {
+                                ok: false,
+                                output: &hit.message,
+                                duration_ms: 0,
+                                truncated: false,
+                                blocked: true,
+                                rejected: false,
+                            },
+                        );
+                        messages.push(tool_message_with_target(
+                            &call.id,
+                            &tool_name,
+                            &hit.message,
+                            &target_label,
+                        ));
+                        context.notice(hit.notice.clone());
+                        if hit.halt {
+                            context.error(hit.stop_reason.clone());
+                            return Ok(file_cap_finish(hit.stop_reason, iterations));
+                        }
+                        continue;
+                    }
+                    if let Some((path, current, proposed)) =
+                        prospective_file_content(root, &tool_name, &arguments_value).await
+                    {
+                        if context
+                            .guards
+                            .file_hash_thrash(&path, current.as_deref(), &proposed)
+                        {
+                            let label = path.strip_prefix(root).unwrap_or(&path).display();
+                            let hint = format!(
+                                "LOOP GUARD: `{tool_name}` would return `{label}` to a file state this run already produced (SHA-256 thrash). Blocked before writing; do not oscillate between previous file states. Make a different purposeful change or explain the blocker."
+                            );
+                            let triggers = context.guards.note_loop_guard_trigger();
+                            context.tool_start(
+                                &step_id,
+                                iterations,
+                                &tool_name,
+                                &call.arguments,
+                                risk,
+                                false,
+                            );
+                            context.tool_result(
+                                &step_id,
+                                &tool_name,
+                                ToolResultSignal {
+                                    ok: false,
+                                    output: &hint,
+                                    duration_ms: 0,
+                                    truncated: false,
+                                    blocked: true,
+                                    rejected: false,
+                                },
+                            );
+                            messages.push(tool_message_with_target(
+                                &call.id,
+                                &tool_name,
+                                &hint,
+                                &target_label,
+                            ));
+                            context.notice(format!(
+                                "LOOP GUARD: blocked `{tool_name}` on `{label}` — file hash returned to a previous state."
+                            ));
+                            if triggers >= MAX_LOOP_GUARD_TRIGGERS {
+                                context.error("Stopped: oscillation loop detected (file hash thrash).");
+                                return Ok(oscillation_finish(iterations));
+                            }
+                            continue;
+                        }
+                        prospective_hash = Some((path, proposed));
+                    }
                 }
             }
 
@@ -3266,6 +4120,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 request.unattended,
             );
             let requires_approval = decision.requires_approval;
+            let mut approved_this_step = !requires_approval;
             // verify_changes may auto-detect its command. The trace step and the
             // approval card must show the command that will actually run, not an
             // empty argument object.
@@ -3301,7 +4156,12 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                         rejected: false,
                     },
                 );
-                messages.push(tool_message(&call.id, &tool_name, &output));
+                messages.push(tool_message_with_target(
+                    &call.id,
+                    &tool_name,
+                    &output,
+                    &target_label,
+                ));
                 if let Some(reason) = runaway.failed() {
                     return Ok(no_progress_finish(reason, iterations));
                 }
@@ -3355,35 +4215,78 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                                 rejected: true,
                             },
                         );
-                        messages.push(tool_message(&call.id, &tool_name, &output));
+                        messages.push(tool_message_with_target(
+                            &call.id,
+                            &tool_name,
+                            &output,
+                            &target_label,
+                        ));
                         if let Some(reason) = runaway.blocked() {
                             return Ok(no_progress_finish(reason, iterations));
                         }
                         continue;
                     }
-                    Resolution::Approved => {}
+                    Resolution::Approved => {
+                        approved_this_step = true;
+                    }
                 }
             }
 
+            // An explicitly approved package install or scaffold command may
+            // legitimately create many files; everything else is watched.
+            let shell_command = arguments_value
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let shell_exempt = tool_name == "run_command"
+                && package_install_or_scaffold(shell_command)
+                && (approved_this_step
+                    || decision.rememberable.as_deref().is_some_and(|command| {
+                        context
+                            .control
+                            .command_rules()
+                            .iter()
+                            .any(|rule| command_matches_rule(command, rule))
+                    }));
+            let mut shell_snapshot: Option<HashSet<PathBuf>> = None;
+            if tool_name == "run_command"
+                && (context.config.shell_new_file_spike_limit > 0
+                    || context.config.strict_read_before_edit)
+            {
+                if let Some(root) = workspace.as_deref() {
+                    let root_path = root.to_path_buf();
+                    shell_snapshot = tauri::async_runtime::spawn_blocking(move || {
+                        workspace_file_snapshot(&root_path)
+                    })
+                    .await
+                    .ok();
+                }
+            }
+            let shell_tracked = shell_snapshot.is_some();
             // Only a built-in file edit has a trustworthy target path. Shell
-            // and MCP mutations have no provenance: a concurrent user edit in
-            // the same window would otherwise be recorded as the agent's and
-            // restored by undo. They are deliberately not attributed.
+            // commands are attributed only when the file-count watchdog aborts
+            // the run, so the created files can be undone in one click. MCP
+            // mutations have no provenance and are deliberately not attributed.
             let recorder = context
                 .recorder
                 .clone()
-                .filter(|_| is_file_edit_tool(&tool_name));
+                .filter(|_| is_file_edit_tool(&tool_name) || shell_tracked);
             let trusted_paths =
                 attribution_path(workspace.as_deref(), &tool_name, &arguments_value);
             if let Some(recorder) = recorder.as_ref() {
                 let recorder = recorder.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || recorder.baseline()).await;
             }
+            let read_hashes_before_command = if tool_name == "run_command" {
+                Some(context.guards.read_path_hashes())
+            } else {
+                None
+            };
             let started = Instant::now();
             let remaining_context = context
                 .config
                 .context_window
-                .saturating_sub(account_tokens(&messages, &tools));
+                .saturating_sub(account_tokens(&age_tool_observations(&messages), &tools));
             let outcome = execute_tool(
                 context,
                 workspace.as_deref(),
@@ -3400,13 +4303,73 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                 .as_ref()
                 .err()
                 .is_some_and(|error| error.starts_with("Syntax gate rejected"));
-            if let Some(recorder) = recorder {
-                if !syntax_rejected {
-                    let paths = trusted_paths;
-                    let _ =
-                        tauri::async_runtime::spawn_blocking(move || recorder.commit_step(&paths))
-                            .await;
+            // A shell command may have changed files the model read earlier;
+            // invalidate only those reads so later edits need a fresh read.
+            if let Some(before_reads) = read_hashes_before_command.as_ref() {
+                context.guards.invalidate_changed_reads(before_reads);
+            }
+            let mut shell_spike: Option<(usize, Vec<PathBuf>)> = None;
+            if let (Some(before), Some(root)) = (shell_snapshot.as_ref(), workspace.as_deref()) {
+                let root_path = root.to_path_buf();
+                if let Ok(after) = tauri::async_runtime::spawn_blocking(move || {
+                    workspace_file_snapshot(&root_path)
+                })
+                .await
+                {
+                    let created: Vec<PathBuf> =
+                        after.difference(before).cloned().collect();
+                    let delta = after.len().saturating_sub(before.len());
+                    let limit = context.config.shell_new_file_spike_limit;
+                    if limit > 0 && delta > limit && !shell_exempt {
+                        shell_spike = Some((delta, created));
+                    }
                 }
+            }
+            let commit_paths = if let Some((_, created)) = shell_spike.as_ref() {
+                created.clone()
+            } else {
+                trusted_paths
+            };
+            if let Some(recorder) = recorder {
+                if shell_spike.is_some() || !syntax_rejected {
+                    let paths = commit_paths;
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        recorder.commit_step(&paths)
+                    })
+                    .await;
+                }
+            }
+            if let Some((delta, _)) = shell_spike {
+                let stop_reason = format!("Stopped: runaway file creation (+{delta} files)");
+                let summary = match &outcome {
+                    Ok(text) => redact_secrets(text),
+                    Err(error) => redact_secrets(error),
+                };
+                let raw = format!(
+                    "[Guardrail] {stop_reason}. A single shell command created {delta} net new files (limit {}). The run was aborted; Undo restores the workspace checkpoint.\n{summary}",
+                    context.config.shell_new_file_spike_limit
+                );
+                let (output, truncated) = truncate_tool_output(&raw);
+                context.tool_result(
+                    &step_id,
+                    &tool_name,
+                    ToolResultSignal {
+                        ok: false,
+                        output: &output,
+                        duration_ms,
+                        truncated,
+                        blocked: true,
+                        rejected: false,
+                    },
+                );
+                context.notice(format!(
+                    "{stop_reason}. The run was stopped by the shell file-count watchdog; use Undo to revert the checkpoint."
+                ));
+                context.error(format!(
+                    "{stop_reason}. A single shell command created {delta} net new files (limit {}).",
+                    context.config.shell_new_file_spike_limit
+                ));
+                return Ok(shell_runaway_finish(stop_reason, iterations));
             }
             // A nested completion observes the same cancellation flag as the
             // outer run. Do not turn its abort into an ordinary tool error.
@@ -3428,12 +4391,36 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                     }
                 }
             }
+            if ok && is_file_edit_tool(&tool_name) {
+                context.guards.record_file_mutation();
+                if tool_name == "write_file" && creates_new_file {
+                    context.guards.record_file_creation();
+                }
+                if let Some((path, proposed)) = prospective_hash.as_ref() {
+                    context.guards.record_file_hash(path, proposed);
+                }
+            }
             // Count an executed mutation even if the tool reports a failure:
             // a timed-out command or a partial write may already have changed
             // the workspace, so subsequent reads belong to a new state. A
             // syntax rejection happened before execution and changes nothing.
             if !syntax_rejected {
                 context.guards.record_mutation(&tool_name);
+            }
+            let mut text = text;
+            if ok {
+                context.guards.observe_success();
+            } else if context.guards.observe_error(&tool_name, &text) {
+                // The exact same edit error repeated: show the model the current
+                // file content around the target so it stops guessing blind.
+                // Append before the redaction pass so raw file content can
+                // never reach the trace or model.
+                if let Some(root) = workspace.as_deref() {
+                    if let Some(block) = edit_error_context_block(root, &arguments_value, &text) {
+                        text.push_str("\n\n");
+                        text.push_str(&block);
+                    }
+                }
             }
             let mut text = redact_secrets(&text);
             if duplicate_warning {
@@ -3461,7 +4448,12 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
                     rejected: false,
                 },
             );
-            messages.push(tool_message(&call.id, &tool_name, &output));
+            messages.push(tool_message_with_target(
+                &call.id,
+                &tool_name,
+                &output,
+                &target_label,
+            ));
             let guard_reason = if ok {
                 let mutated = !matches!(risk, Risk::ReadOnly) && tool_name != "verify_changes";
                 runaway.succeeded(&tool_name, &canonical, &text, mutated)
@@ -3471,6 +4463,16 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             if let Some(reason) = guard_reason {
                 return Ok(no_progress_finish(reason, iterations));
             }
+        }
+        if discarded_calls > 0 {
+            // Warn after the tool results so the assistant tool-call batch is
+            // followed immediately by its matching tool observations.
+            let warning = format!(
+                "[Guardrail] This turn requested {} tool calls. Only the first {MAX_TOOL_CALLS_PER_TURN} were kept; {discarded_calls} excess call(s) were discarded. Emit at most {MAX_TOOL_CALLS_PER_TURN} focused tool calls per turn.",
+                MAX_TOOL_CALLS_PER_TURN + discarded_calls
+            );
+            context.notice(warning.clone());
+            messages.push(json!({ "role": "user", "content": warning }));
         }
 
         // The loop continues so the model can read the observations.
@@ -3485,6 +4487,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
             "You have reached the {max_iterations}-step limit. Do not call any more tools. Reply with a concise summary of what you completed, what is still unfinished, and the next concrete step."
         )
     }));
+    inject_scratchpad(&mut final_messages, &context.run_state.scratchpad_text());
     let final_content = match complete(context, iterations, &final_messages, &[], true).await {
         Ok(completion) => completion.content.trim().to_string(),
         Err(_) => String::new(),
@@ -3536,6 +4539,7 @@ async fn await_approval(
 struct Completion {
     content: String,
     tool_calls: Vec<ToolCallDraft>,
+    discarded_tool_calls: usize,
 }
 
 enum CompleteFailure {
@@ -3581,9 +4585,10 @@ async fn complete_with(
     max_tokens_override: Option<u32>,
 ) -> Result<Completion, CompleteFailure> {
     let request = context.request;
+    let aged = age_tool_observations(messages);
     let mut body = json!({
         "model": context.config.model,
-        "messages": wire_messages(messages),
+        "messages": wire_messages(&aged),
         "temperature": request.temperature.clamp(0.0, 2.0),
         "top_p": request.top_p.clamp(0.001, 1.0),
         "stream": true,
@@ -3741,6 +4746,7 @@ async fn complete_with(
     Ok(Completion {
         content: round.content,
         tool_calls,
+        discarded_tool_calls: round.discarded_tool_calls,
     })
 }
 
@@ -3782,10 +4788,92 @@ fn wire_messages(messages: &[Value]) -> Vec<Value> {
             let mut value = message.clone();
             if let Some(object) = value.as_object_mut() {
                 object.remove("_pinned");
+                object.remove("_target");
             }
             value
         })
         .collect()
+}
+
+const FOLDABLE_TOOLS: &[&str] = &[
+    "read_file",
+    "search_files",
+    "list_directory",
+    "run_command",
+];
+
+/// Keep the most recent 3 tool observations intact and fold older, long
+/// observations from noisy discovery tools into a compact tombstone. The model
+/// can always re-read when it still needs the exact content.
+fn age_tool_observations(messages: &[Value]) -> Vec<Value> {
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.get("role").and_then(Value::as_str) == Some("tool"))
+        .map(|(index, _)| index)
+        .collect();
+    let keep_from = tool_indices
+        .len()
+        .saturating_sub(RECENT_UNFOLDED_TOOL_RESULTS);
+    let fold: HashMap<usize, usize> = tool_indices
+        .into_iter()
+        .take(keep_from)
+        .enumerate()
+        .filter_map(|(ordinal, index)| {
+            let message = &messages[index];
+            let name = message.get("name").and_then(Value::as_str).unwrap_or("");
+            let content = message.get("content").and_then(Value::as_str).unwrap_or("");
+            if FOLDABLE_TOOLS.contains(&name) && content.chars().count() > MAX_FOLDED_OUTPUT_CHARS {
+                Some((index, ordinal))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut aged: Vec<Value> = Vec::with_capacity(messages.len());
+    for (index, message) in messages.iter().enumerate() {
+        let mut value = message.clone();
+        if fold.contains_key(&index) {
+            let name = message.get("name").and_then(Value::as_str).unwrap_or("");
+            let target = message
+                .get("_target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("-");
+            let ordinal = fold.get(&index).copied().unwrap_or(0) + 1;
+            value["content"] = json!(format!(
+                "[Step {ordinal}: {name} ({target}) — output folded to save context; re-read if needed]"
+            ));
+        }
+        aged.push(value);
+    }
+    aged
+}
+
+/// Replace any previous scratchpad block in the system prompt with `scratchpad`.
+fn inject_scratchpad(messages: &mut [Value], scratchpad: &str) {
+    let Some(system) = messages.first_mut() else {
+        return;
+    };
+    let Some(content) = system.get("content").and_then(Value::as_str) else {
+        return;
+    };
+    let mut base = content.to_string();
+    if let Some(start) = base.find("\n\n[AGENT SCRATCHPAD]") {
+        let tail = &base[start + 2..];
+        if let Some(end) = tail.find("[/AGENT SCRATCHPAD]") {
+            let end = start + 2 + end + "[/AGENT SCRATCHPAD]".len();
+            base.replace_range(start..end, "");
+        }
+    }
+    if !scratchpad.trim().is_empty() {
+        base.push_str(&format!(
+            "\n\n[AGENT SCRATCHPAD]\n{}\n[/AGENT SCRATCHPAD]",
+            scratchpad.trim()
+        ));
+    }
+    system["content"] = json!(base);
 }
 
 /// Remove the oldest unpinned prior turn, leaving the system prompt and the
@@ -4003,7 +5091,7 @@ async fn maybe_compact(
         .iter()
         .rposition(|message| message.get("role").and_then(Value::as_str) == Some("user"))
         .unwrap_or(0);
-    let before = account_tokens(messages, tools);
+    let before = account_tokens(&age_tool_observations(messages), tools);
     if !should_compact(before, context_window, context.request.compaction_threshold) {
         return;
     }
@@ -4519,6 +5607,22 @@ fn workspace_tools(has_workspace: bool, web_search: bool, knowledge: bool) -> Ve
                 }
             }
         }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "update_scratchpad",
+                "description": "Save pinned working memory for this run: confirmed facts, current hypothesis and next step. It is re-injected into the system prompt on every step (capped at 1500 characters) so small-context models do not lose the goal across long tool traces. Call it after new discoveries or plan changes.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "confirmed_facts": { "type": "string", "description": "Facts verified from files or command output." },
+                        "current_hypothesis": { "type": "string", "description": "What you believe is happening or needs to change." },
+                        "next_step": { "type": "string", "description": "The next concrete action." }
+                    },
+                    "required": ["confirmed_facts", "current_hypothesis", "next_step"]
+                }
+            }
+        }));
     }
     if web_search {
         tools.push(json!({
@@ -4900,7 +6004,8 @@ fn irreversible_command_reason(tool: &str, arguments: &Value) -> Option<&'static
 fn classify_risk(tool: &str, mcp: Option<&Arc<Mutex<McpRuntime>>>) -> Risk {
     match tool {
         "read_file" | "list_directory" | "search_files" | "search_symbols"
-        | "get_file_outline" | "web_search" | "explore_codebase" | "review_diff" => Risk::ReadOnly,
+        | "get_file_outline" | "web_search" | "explore_codebase" | "review_diff"
+        | "update_scratchpad" => Risk::ReadOnly,
         "write_file" | "edit_file" => Risk::Mutating,
         // verify_changes runs a shell command, so it inherits run_command's
         // approval tier. Its inner loop can only run that one command.
@@ -6030,18 +7135,53 @@ async fn execute_tool(
         "write_file" => {
             let root = require_workspace(workspace)?;
             let result = write_file(root, arguments, context.journal).await;
-            if result.is_ok() {
-                refresh_symbol_for_edit(context, root, arguments).await;
+            match result {
+                Ok(mut text) => {
+                    refresh_symbol_for_edit(context, root, arguments).await;
+                    if context.config.post_edit_syntax_check {
+                        if let Some(warning) = post_edit_syntax_warning(root, arguments).await {
+                            text.push_str("\n\n");
+                            text.push_str(&warning);
+                        }
+                    }
+                    Ok(text)
+                }
+                Err(error) => Err(append_syntax_gate_warning(
+                    error,
+                    context.config.post_edit_syntax_check,
+                )),
             }
-            result
         }
         "edit_file" => {
             let root = require_workspace(workspace)?;
             let result = edit_file(root, arguments, context.journal).await;
-            if result.is_ok() {
-                refresh_symbol_for_edit(context, root, arguments).await;
+            match result {
+                Ok(mut text) => {
+                    refresh_symbol_for_edit(context, root, arguments).await;
+                    if context.config.post_edit_syntax_check {
+                        if let Some(warning) = post_edit_syntax_warning(root, arguments).await {
+                            text.push_str("\n\n");
+                            text.push_str(&warning);
+                        }
+                    }
+                    Ok(text)
+                }
+                Err(error) => Err(append_syntax_gate_warning(
+                    error,
+                    context.config.post_edit_syntax_check,
+                )),
             }
-            result
+        }
+        "update_scratchpad" => {
+            let confirmed_facts = string_arg(arguments, "confirmed_facts")?;
+            let current_hypothesis = string_arg(arguments, "current_hypothesis")?;
+            let next_step = string_arg(arguments, "next_step")?;
+            context.run_state.set_scratchpad(
+                confirmed_facts,
+                current_hypothesis,
+                next_step,
+            );
+            Ok("Scratchpad updated. Confirmed facts, current hypothesis and next step are pinned into the system prompt for the next step.".to_string())
         }
         "explore_codebase" => {
             let root = require_workspace(workspace)?;
@@ -7162,6 +8302,224 @@ async fn run_command_tool(
     .map(|outcome| outcome.output)
 }
 
+/// Remove ANSI escape sequences while keeping carriage returns so overwrite
+/// handling can still see progress-bar segments.
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\x1b' {
+            out.push(character);
+            continue;
+        }
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            Some('(') | Some(')') => {
+                chars.next();
+                chars.next();
+            }
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// Simulate terminal carriage-return overwrites: only the last non-empty
+/// segment of each line survives.
+fn collapse_carriage_returns(input: &str) -> String {
+    let mut lines = Vec::new();
+    for line in input.split('\n') {
+        if line.contains('\r') {
+            let last = line
+                .split('\r')
+                .rev()
+                .map(str::trim_end)
+                .find(|segment| !segment.is_empty())
+                .unwrap_or("");
+            lines.push(last.to_string());
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+fn has_file_line_col(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b':' {
+            index += 1;
+            continue;
+        }
+        // Require a path-like token immediately before the colon.
+        let mut path_start = index;
+        while path_start > 0
+            && (bytes[path_start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[path_start - 1], b'/' | b'\\' | b'_' | b'-' | b'.'))
+        {
+            path_start -= 1;
+        }
+        let mut cursor = index + 1;
+        let digits_start = cursor;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+        if cursor > digits_start && path_start < index && cursor < bytes.len() && bytes[cursor] == b':' {
+            let mut col = cursor + 1;
+            let col_start = col;
+            while col < bytes.len() && bytes[col].is_ascii_digit() {
+                col += 1;
+            }
+            if col > col_start {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("(line ") || lower.contains(": line ")
+}
+
+fn is_diagnostic_shell_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    const KEYS: &[&str] = &[
+        "error",
+        "warning",
+        "failed",
+        "panicked",
+        "fatal",
+        "exception",
+        "traceback",
+        "assertion",
+        "undefined reference",
+        "cannot find",
+        "not found",
+        "denied",
+    ];
+    KEYS.iter().any(|key| lower.contains(key)) || has_file_line_col(line)
+}
+
+fn is_repetitive_progress_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || is_diagnostic_shell_line(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const NOISE_HINTS: &[&str] = &[
+        "downloading",
+        "downloaded",
+        "fetching ",
+        "fetched ",
+        "compiling ",
+        "compiled ",
+        "building [",
+        "checking ",
+        "checked ",
+        "updating crates.io",
+        "updating git repository",
+        "updating index",
+        "adding ",
+        "added ",
+        "installing ",
+        "installed ",
+        "resolving deltas",
+        "receiving objects",
+        "unpacking objects",
+        "counting objects",
+        "remote: counting",
+        "remote: compressing",
+        "remote: total",
+        "remote: enumerating",
+        "progress:",
+        "extracting ",
+        "unpacking ",
+        "collecting ",
+        "using cached",
+        "preparing metadata",
+        "building wheel",
+        "created wheel",
+        "npm warn",
+        "npm notice",
+        "packages are looking for funding",
+        "need to install the following packages",
+        "found 0 vulnerabilities",
+        "audited ",
+        "go: downloading",
+        "go: finding",
+        "downloading dependencies",
+        "resolving dependencies",
+        "writing lockfile",
+        "package-lock.json",
+    ];
+    if NOISE_HINTS.iter().any(|hint| lower.starts_with(hint) || lower.contains(hint)) {
+        return true;
+    }
+    // Progress bars: percentages, bracketed bars, and spinner glyphs.
+    if trimmed.contains('%')
+        && trimmed
+            .chars()
+            .all(|character| character.is_ascii_digit() || matches!(character, '%' | '.' | ' ' | '[' | ']' | '#' | '=' | '-' | '>' | '|' | '/'))
+    {
+        return true;
+    }
+    if matches!(trimmed.chars().next(), Some('⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏' | '⣾' | '⣽' | '⣻' | '⢿' | '⡿' | '⣟' | '⣯' | '⣷')) {
+        return true;
+    }
+    false
+}
+
+/// Clean shell output before it reaches the model: remove ANSI escapes and
+/// carriage-return redraws, and when the command failed drop repetitive
+/// download/compile progress lines while keeping diagnostics.
+fn strip_shell_noise(output: &str, ok: bool) -> String {
+    let sanitized = collapse_carriage_returns(&strip_ansi_sequences(output));
+    if ok {
+        return sanitized;
+    }
+    let mut kept = Vec::new();
+    let mut dropped = 0usize;
+    for line in sanitized.lines() {
+        if is_repetitive_progress_line(line) {
+            dropped += 1;
+            continue;
+        }
+        kept.push(line);
+    }
+    if dropped == 0 {
+        return sanitized;
+    }
+    if kept.iter().all(|line| line.trim().is_empty()) {
+        return sanitized;
+    }
+    format!(
+        "[... {dropped} repetitive progress line(s) omitted ...]\n{}",
+        kept.join("\n")
+    )
+}
+
 struct ShellOutcome {
     ok: bool,
     output: String,
@@ -7252,23 +8610,24 @@ async fn run_shell(
     if output.trim().is_empty() {
         output.push_str("(no output)");
     }
-
-    if timed_out {
-        return Err(format!(
-            "The command timed out after {}s and its process group was killed.\n$ {command}\n{output}",
-            timeout.as_secs()
-        ));
-    }
     let ok = status
         .as_ref()
         .map(|value| value.success())
         .unwrap_or(false);
+    let cleaned = strip_shell_noise(&output, ok);
+
+    if timed_out {
+        return Err(format!(
+            "The command timed out after {}s and its process group was killed.\n$ {command}\n{cleaned}",
+            timeout.as_secs()
+        ));
+    }
     let status_label = status
         .map(|value| value.to_string())
         .unwrap_or_else(|error| format!("unknown ({error})"));
     Ok(ShellOutcome {
         ok,
-        output: format!("$ {command}\nexit: {status_label}\n{output}"),
+        output: format!("$ {command}\nexit: {status_label}\n{cleaned}"),
     })
 }
 
@@ -8595,6 +9954,33 @@ fn tool_message(id: &str, name: &str, content: &str) -> Value {
     })
 }
 
+/// Tool observation with an internal `_target` label used by observation aging.
+/// `wire_messages` strips it before the request reaches the model.
+fn tool_message_with_target(id: &str, name: &str, content: &str, target: &str) -> Value {
+    json!({
+        "role": "tool",
+        "tool_call_id": id,
+        "name": name,
+        "content": content,
+        "_target": target,
+    })
+}
+
+/// Short, model-readable target label for a tool call, used in folded output
+/// tombstones. Empty when the call has no recognizable target argument.
+fn tool_target(arguments: &Value) -> String {
+    for key in ["path", "command", "query", "pattern", "goal"] {
+        if let Some(value) = arguments.get(key).and_then(Value::as_str) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                let first_line = trimmed.lines().next().unwrap_or(trimmed);
+                return clip_chars(first_line, 120);
+            }
+        }
+    }
+    String::new()
+}
+
 fn mcp_content_text(value: &Value) -> String {
     if let Some(parts) = value.get("content").and_then(Value::as_array) {
         let text = parts
@@ -8784,6 +10170,7 @@ fn parse_prompt_tool_json(raw: &str) -> Result<Vec<ToolCallDraft>, String> {
 
 #[cfg(test)]
 mod e2e;
+
 
 #[cfg(test)]
 mod tests {
@@ -10399,6 +11786,11 @@ mod tests {
             model: "fake-model".into(),
             context_window: 16_384,
             sandbox: SandboxMode::Off,
+            max_new_files_per_run: 25,
+            max_mutations_per_run: 60,
+            shell_new_file_spike_limit: 30,
+            strict_read_before_edit: true,
+            post_edit_syntax_check: true,
         };
         let request = agent_request(&root);
         let events = AgentEvents::capture();
@@ -10571,6 +11963,11 @@ mod tests {
             rag_top_k: None,
             rag_max_tokens: None,
             unattended: false,
+            max_new_files_per_run: None,
+            max_mutations_per_run: None,
+            shell_new_file_spike_limit: None,
+            strict_read_before_edit: None,
+            post_edit_syntax_check: None,
         }
     }
 
@@ -10744,6 +12141,11 @@ mod tests {
             model: "fake-model".into(),
             context_window: 16_384,
             sandbox: SandboxMode::Off,
+            max_new_files_per_run: 25,
+            max_mutations_per_run: 60,
+            shell_new_file_spike_limit: 30,
+            strict_read_before_edit: true,
+            post_edit_syntax_check: true,
         };
         let request = agent_request(&root);
         let events = AgentEvents::capture();
@@ -11689,5 +13091,376 @@ mod tests {
             info.content
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn guard_test_config() -> AgentRuntimeConfig {
+        AgentRuntimeConfig {
+            base_url: "http://127.0.0.1:1".into(),
+            api_key: String::new(),
+            model: "fake-model".into(),
+            context_window: 16_384,
+            sandbox: SandboxMode::Off,
+            max_new_files_per_run: 25,
+            max_mutations_per_run: 60,
+            shell_new_file_spike_limit: 30,
+            strict_read_before_edit: true,
+            post_edit_syntax_check: true,
+        }
+    }
+
+    #[test]
+    fn hard_caps_block_new_files_after_25_and_halt_if_ignored() {
+        let root = temp_workspace("file-caps");
+        let journal = RunJournal::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let guards = AgentGuards::default();
+        let config = guard_test_config();
+
+        for index in 0..25 {
+            let arguments = json!({
+                "path": format!("generated/file_{index}.txt"),
+                "content": format!("content {index}\n"),
+            });
+            let (path, current, proposed) = runtime
+                .block_on(prospective_file_content(&root, "write_file", &arguments))
+                .expect("prospective content");
+            assert!(!guards.file_hash_thrash(&path, current.as_deref(), &proposed));
+            assert!(
+                file_cap_hit(&guards, &config, "write_file", true).is_none(),
+                "file {index} is within the 25-file cap"
+            );
+            runtime
+                .block_on(write_file(&root, &arguments, &journal))
+                .expect("write within cap");
+            guards.record_file_hash(&path, &proposed);
+            guards.record_file_creation();
+            guards.record_file_mutation();
+        }
+        assert_eq!(guards.files_created(), 25);
+        assert_eq!(guards.total_mutations(), 25);
+
+        let extra = json!({"path": "generated/file_25.txt", "content": "too many\n"});
+        assert!(
+            read_before_write_error(&guards, &root, "write_file", &extra).is_none(),
+            "new files bypass read-before-edit and reach the hard cap"
+        );
+        let hit = file_cap_hit(&guards, &config, "write_file", true)
+            .expect("the 26th new file must be rejected");
+        assert!(hit.message.starts_with("POLICY:"), "{}", hit.message);
+        assert!(hit.message.contains("25"), "{}", hit.message);
+        assert!(hit.message.contains("Consolidate"), "{}", hit.message);
+        assert!(hit.message.contains("ask the user"), "{}", hit.message);
+        assert!(!hit.halt, "the first rejected attempt is a warning");
+        assert!(hit.notice.contains("checkpoint undo"), "{}", hit.notice);
+
+        let second = file_cap_hit(&guards, &config, "write_file", true)
+            .expect("the repeated attempt must still be rejected");
+        assert!(second.halt, "ignoring the cap twice halts the run");
+        assert!(second.stop_reason.contains("file creation cap"), "{}", second.stop_reason);
+        assert!(!root.join("generated/file_25.txt").exists());
+
+        let mut mutations_config = config.clone();
+        mutations_config.max_new_files_per_run = 0;
+        while guards.total_mutations() < 60 {
+            guards.record_file_mutation();
+        }
+        let mutation_hit = file_cap_hit(&guards, &mutations_config, "edit_file", false)
+            .expect("the 61st mutation must be rejected");
+        assert!(mutation_hit.message.contains("60"), "{}", mutation_hit.message);
+        assert!(
+            mutation_hit.message.contains("file mutations"),
+            "{}",
+            mutation_hit.message
+        );
+        assert!(
+            file_cap_hit(&guards, &mutations_config, "read_file", false).is_none(),
+            "read-only tools are not mutation-capped"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_file_spike_snapshot_skips_noise_dirs_and_counts_new_files() {
+        let root = temp_workspace("file-spike");
+        for noise in [".git", "node_modules", "target"] {
+            let directory = root.join(noise);
+            std::fs::create_dir_all(&directory).expect("create noise dir");
+            std::fs::write(directory.join("ignored.bin"), "x").expect("write noise file");
+        }
+        std::fs::write(root.join("existing.txt"), "keep\n").expect("write existing");
+        let before = workspace_file_snapshot(&root);
+        assert_eq!(before.len(), 1, "noise directories are pruned: {before:?}");
+        for index in 0..31 {
+            std::fs::write(root.join(format!("bulk_{index}.txt")), "x").expect("write bulk");
+        }
+        let after = workspace_file_snapshot(&root);
+        let created: Vec<&PathBuf> = after.difference(&before).collect();
+        assert_eq!(created.len(), 31);
+        assert!(after.len().saturating_sub(before.len()) > 30);
+        assert!(!after.iter().any(|path| {
+            path.starts_with(".git") || path.starts_with("node_modules") || path.starts_with("target")
+        }));
+
+        let finish = shell_runaway_finish(
+            "Stopped: runaway file creation (+31 files)".to_string(),
+            2,
+        );
+        assert_eq!(finish.status, "no_progress");
+        assert_eq!(
+            finish.stop_reason.as_deref(),
+            Some("Stopped: runaway file creation (+31 files)")
+        );
+        assert!(finish.final_content.contains("Undo to revert the checkpoint"));
+        assert!(package_install_or_scaffold("npm install"));
+        assert!(package_install_or_scaffold("cargo new demo"));
+        assert!(package_install_or_scaffold("tar xf archive.tar"));
+        assert!(!package_install_or_scaffold(
+            "for i in $(seq 1 35); do echo x > bulk_$i.txt; done"
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sliding_window_detects_alternating_oscillation_and_halts_after_two_triggers() {
+        let guards = AgentGuards::default();
+        let a = r#"{"path":"a.txt"}"#;
+        let b = r#"{"path":"b.txt"}"#;
+        assert!(!guards.check_loop_guard("read_file", a));
+        assert!(!guards.check_loop_guard("read_file", b));
+        assert!(!guards.check_loop_guard("read_file", a));
+        assert!(!guards.check_loop_guard("read_file", b));
+        assert!(
+            guards.check_loop_guard("read_file", a),
+            "the third A within the last 10 calls is intercepted"
+        );
+        assert_eq!(guards.loop_guard_triggers(), 1);
+        assert!(
+            guards.check_loop_guard("read_file", b),
+            "the third B within the last 10 calls is intercepted"
+        );
+        assert_eq!(guards.loop_guard_triggers(), MAX_LOOP_GUARD_TRIGGERS);
+        assert!(
+            !guards.check_loop_guard("read_file", r#"{"path":"c.txt"}"#),
+            "a fresh call is still allowed"
+        );
+        let finish = oscillation_finish(6);
+        assert_eq!(finish.status, "no_progress");
+        let reason = finish.stop_reason.expect("a stop reason");
+        assert!(reason.starts_with("Stopped: oscillation loop detected"), "{reason}");
+        assert!(reason.contains("no new observation"), "{reason}");
+    }
+
+    #[test]
+    fn file_hash_thrash_blocks_return_to_previous_state() {
+        let guards = AgentGuards::default();
+        let path = PathBuf::from("src/example.rs");
+        let v1 = b"fn main() {}\\n";
+        let v2 = b"fn main() { println!(\"v2\"); }\\n";
+        assert!(!guards.file_hash_thrash(&path, Some(v1), v2));
+        guards.record_file_hash(&path, v2);
+        assert_eq!(
+            guards.file_hash_history(&path),
+            vec![sha256_bytes(v1), sha256_bytes(v2)]
+        );
+        assert!(
+            guards.file_hash_thrash(&path, Some(v2), v1),
+            "returning to the earlier SHA-256 state must be blocked"
+        );
+        assert!(
+            !guards.file_hash_thrash(&path, Some(v2), b"fn main() { println!(\"v3\"); }\\n"),
+            "a genuinely new state stays allowed"
+        );
+    }
+
+    #[test]
+    fn policy_requires_read_before_edit_and_invalidates_changed_shell_files() {
+        let root = temp_workspace("policy-read");
+        let path = root.join("notes.txt");
+        std::fs::write(&path, "v1\n").expect("write notes");
+        let guards = AgentGuards::default();
+        let edit = json!({"path": "notes.txt", "old_text": "v1", "new_text": "v2"});
+
+        let error = read_before_write_error(&guards, &root, "edit_file", &edit)
+            .expect("unread existing file must be rejected");
+        assert!(
+            error.starts_with(
+                "POLICY: You must call read_file on 'notes.txt' before editing or overwriting it."
+            ),
+            "{error}"
+        );
+        assert!(error.contains("Read-before-write guardrail"), "{error}");
+        assert!(error.contains("not read"), "{error}");
+        assert!(
+            read_before_write_error(&guards, &root, "write_file", &json!({"path": "notes.txt", "content": "v2\n"}))
+                .is_some(),
+            "overwriting an unread existing file is also rejected"
+        );
+
+        guards.note_read(&path);
+        assert!(read_before_write_error(&guards, &root, "edit_file", &edit).is_none());
+        let before = guards.read_path_hashes();
+        guards.invalidate_changed_reads(&before);
+        assert!(
+            read_before_write_error(&guards, &root, "edit_file", &edit).is_none(),
+            "an unchanged file keeps its read grant after a shell command"
+        );
+
+        let before = guards.read_path_hashes();
+        std::fs::write(&path, "shell changed\n").expect("simulate shell edit");
+        guards.invalidate_changed_reads(&before);
+        let error = read_before_write_error(&guards, &root, "edit_file", &edit)
+            .expect("a shell-modified file must be read again");
+        assert!(error.starts_with("POLICY: You must call read_file on 'notes.txt'"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_edit_syntax_warning_reports_first_error_location() {
+        let root = temp_workspace("syntax-warning");
+        std::fs::write(
+            root.join("broken.rs"),
+            "fn main() {\n    let value = ;\n}\n",
+        )
+        .expect("write broken source");
+        std::fs::write(root.join("valid.rs"), "fn main() {}\n").expect("write valid source");
+        std::fs::write(root.join("notes.txt"), "(((").expect("write text");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        let warning = runtime
+            .block_on(post_edit_syntax_warning(
+                &root,
+                &json!({"path": "broken.rs"}),
+            ))
+            .expect("syntax error must produce a warning");
+        assert!(
+            warning.starts_with(
+                "⚠️ SYNTAX WARNING: Your edit introduced a syntax error at line "
+            ),
+            "{warning}"
+        );
+        assert!(warning.contains(", col "), "{warning}");
+        assert!(
+            warning.ends_with("Fix this immediately before moving on."),
+            "{warning}"
+        );
+        assert!(runtime
+            .block_on(post_edit_syntax_warning(&root, &json!({"path": "valid.rs"})))
+            .is_none());
+        assert!(runtime
+            .block_on(post_edit_syntax_warning(&root, &json!({"path": "notes.txt"})))
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn observation_aging_folds_old_outputs_and_preserves_last_three() {
+        let long_output = "x".repeat(MAX_FOLDED_OUTPUT_CHARS + 50);
+        let messages = vec![
+            json!({"role": "system", "content": "system"}),
+            tool_message_with_target("1", "read_file", &long_output, "src/lib.rs"),
+            tool_message_with_target("2", "list_directory", "short listing", "."),
+            tool_message_with_target("3", "run_command", &long_output, "cargo test"),
+            tool_message_with_target("4", "search_files", &long_output, "needle"),
+            tool_message_with_target("5", "read_file", &long_output, "README.md"),
+        ];
+        let aged = age_tool_observations(&messages);
+        assert_eq!(aged.len(), messages.len());
+        assert_eq!(
+            aged[1]["content"].as_str(),
+            Some("[Step 1: read_file (src/lib.rs) — output folded to save context; re-read if needed]")
+        );
+        assert_eq!(
+            aged[2]["content"].as_str(),
+            Some("short listing"),
+            "an old output under the 600-character threshold stays intact"
+        );
+        for index in [3usize, 4, 5] {
+            assert_eq!(
+                aged[index]["content"], messages[index]["content"],
+                "the last 3 tool results stay intact"
+            );
+        }
+        let wire = wire_messages(&aged);
+        assert!(
+            wire.iter().all(|message| message.get("_target").is_none()),
+            "internal target markers must be stripped before the request"
+        );
+        assert!(
+            account_tokens(&aged, &[]) < account_tokens(&messages, &[]),
+            "aging must reduce the prompt token estimate"
+        );
+    }
+
+    #[test]
+    fn scratchpad_is_capped_and_injected_once_into_the_system_prompt() {
+        let state = PinnedRunState::default();
+        state.set_scratchpad(&"fact ".repeat(1_000), "hypothesis", "next step");
+        let text = state.scratchpad_text();
+        assert!(!text.is_empty());
+        assert!(
+            text.chars().count() <= MAX_SCRATCHPAD_CHARS,
+            "scratchpad must be capped at {MAX_SCRATCHPAD_CHARS} chars, got {}",
+            text.chars().count()
+        );
+        let mut messages = vec![json!({"role": "system", "content": "base prompt"})];
+        inject_scratchpad(&mut messages, &text);
+        let first = messages[0]["content"].as_str().expect("system content");
+        assert!(first.starts_with("base prompt"), "{first}");
+        assert!(first.contains("[AGENT SCRATCHPAD]"), "{first}");
+        assert!(first.contains("Confirmed facts:"), "{first}");
+        inject_scratchpad(&mut messages, "fresh next step");
+        let second = messages[0]["content"].as_str().expect("system content");
+        assert_eq!(second.matches("[AGENT SCRATCHPAD]").count(), 1, "{second}");
+        assert!(second.contains("fresh next step"), "{second}");
+        assert!(!second.contains("Current hypothesis:"), "{second}");
+    }
+
+    #[test]
+    fn repeated_edit_errors_attach_current_content_around_target() {
+        let root = temp_workspace("edit-error-context");
+        let path = root.join("big.txt");
+        let content: String = (1..=120).map(|line| format!("line {line}\n")).collect();
+        std::fs::write(&path, content).expect("write file");
+        let guards = AgentGuards::default();
+        assert!(!guards.observe_error("edit_file", "same error"));
+        assert!(guards.observe_error("edit_file", "same error"));
+        let arguments = json!({"path": "big.txt", "old_text": "line 60", "new_text": "changed"});
+        let block = edit_error_context_block(&root, &arguments, "same error")
+            .expect("repeated edit error gets file context");
+        assert!(block.contains("lines 20-100"), "{block}");
+        assert!(block.contains("   60: line 60"), "{block}");
+        assert!(!block.contains("   19: line 19"), "{block}");
+        assert!(!block.contains("  101: line 101"), "{block}");
+        guards.observe_success();
+        assert!(
+            !guards.observe_error("edit_file", "same error"),
+            "a success resets the identical-error streak"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shell_output_strips_ansi_progress_and_keeps_diagnostics() {
+        let raw = "\u{1b}[32m   Compiling demo v0.1.0\u{1b}[0m\n\
+Downloading crate 10%\rDownloading crate 100%\n\
+error[E0425]: cannot find value `x`\n\
+  --> src/main.rs:3:5\n\
+[100%] done\n";
+        let cleaned = strip_shell_noise(raw, false);
+        assert!(!cleaned.contains('\u{1b}'), "{cleaned}");
+        assert!(!cleaned.contains('\r'), "{cleaned}");
+        assert!(cleaned.contains("repetitive progress line(s) omitted"), "{cleaned}");
+        assert!(!cleaned.contains("Compiling demo"), "{cleaned}");
+        assert!(!cleaned.contains("Downloading crate"), "{cleaned}");
+        assert!(cleaned.contains("error[E0425]"), "{cleaned}");
+        assert!(cleaned.contains("src/main.rs:3:5"), "{cleaned}");
+        let ok_output = strip_shell_noise("\u{1b}[32mok\u{1b}[0m\n", true);
+        assert_eq!(ok_output.trim(), "ok");
     }
 }

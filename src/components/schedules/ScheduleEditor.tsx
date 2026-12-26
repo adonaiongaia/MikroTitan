@@ -100,6 +100,8 @@ function defaultTask(settings: AppSettings | null): ScheduledTask {
     unloadAfterRun: true,
     maxAgentSteps: 10,
     executionTimeoutSeconds: 300,
+    maxNewFilesPerRun: null,
+    shellNewFileSpikeLimit: null,
     lastRunAt: null,
     lastStatus: null,
   };
@@ -1288,6 +1290,54 @@ export function ScheduleEditor({
                       ),
                     }))
                   }
+                  className={inputClass}
+                />
+              </Field>
+              <Field
+                label="Max new files / run"
+                hint="Default 5 for scheduled runs. Blank uses 5; 0 disables the cap."
+              >
+                <input
+                  type="number"
+                  aria-label="Max new files per run"
+                  min={0}
+                  max={500}
+                  placeholder="5"
+                  value={draft.maxNewFilesPerRun ?? ""}
+                  onChange={(event) => {
+                    const parsed = parseOptionalNumber(event.target.value);
+                    setDraft((previous) => ({
+                      ...previous,
+                      maxNewFilesPerRun:
+                        parsed === null
+                          ? null
+                          : Math.max(0, Math.min(500, Math.round(parsed))),
+                    }));
+                  }}
+                  className={inputClass}
+                />
+              </Field>
+              <Field
+                label="Shell file-spike limit"
+                hint="Default 10 for scheduled runs. Blank uses 10; 0 disables the watchdog."
+              >
+                <input
+                  type="number"
+                  aria-label="Shell file-spike limit"
+                  min={0}
+                  max={500}
+                  placeholder="10"
+                  value={draft.shellNewFileSpikeLimit ?? ""}
+                  onChange={(event) => {
+                    const parsed = parseOptionalNumber(event.target.value);
+                    setDraft((previous) => ({
+                      ...previous,
+                      shellNewFileSpikeLimit:
+                        parsed === null
+                          ? null
+                          : Math.max(0, Math.min(500, Math.round(parsed))),
+                    }));
+                  }}
                   className={inputClass}
                 />
               </Field>

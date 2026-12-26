@@ -219,6 +219,13 @@ pub struct ScheduledTask {
     pub max_agent_steps: u32,
     #[serde(default = "default_timeout")]
     pub execution_timeout_seconds: u64,
+    /// Optional new-file cap override for this task. `None` uses the tighter
+    /// scheduled default (5 files per run).
+    #[serde(default)]
+    pub max_new_files_per_run: Option<u32>,
+    /// Optional shell file-spike limit override. `None` uses 10 for scheduled runs.
+    #[serde(default)]
+    pub shell_new_file_spike_limit: Option<u32>,
     #[serde(default)]
     pub last_run_at: Option<u64>,
     #[serde(default)]
@@ -511,6 +518,9 @@ fn normalize_task(
     task.execution_timeout_seconds = task
         .execution_timeout_seconds
         .clamp(MIN_EXECUTION_TIMEOUT_SECS, MAX_EXECUTION_TIMEOUT_SECS);
+    task.max_new_files_per_run = task.max_new_files_per_run.map(|value| value.min(500));
+    task.shell_new_file_spike_limit =
+        task.shell_new_file_spike_limit.map(|value| value.min(500));
 
     task.workspace_id = task.workspace_id.trim().to_string();
     if !task.workspace_id.is_empty() {
@@ -1359,6 +1369,13 @@ fn build_agent_request(task: &ScheduledTask, run_id: &str, session_id: &str) -> 
         rag_top_k: None,
         rag_max_tokens: None,
         unattended: true,
+        max_new_files_per_run: Some(task.max_new_files_per_run.unwrap_or(5).min(500)),
+        max_mutations_per_run: None,
+        shell_new_file_spike_limit: Some(
+            task.shell_new_file_spike_limit.unwrap_or(10).min(500),
+        ),
+        strict_read_before_edit: None,
+        post_edit_syntax_check: None,
     }
 }
 
@@ -2060,6 +2077,8 @@ mod tests {
             unload_after_run: true,
             max_agent_steps: 0,
             execution_timeout_seconds: 1,
+            max_new_files_per_run: None,
+            shell_new_file_spike_limit: None,
             last_run_at: None,
             last_status: None,
             last_error: None,
@@ -2087,6 +2106,27 @@ mod tests {
         assert_eq!(task.execution_timeout_seconds, MIN_EXECUTION_TIMEOUT_SECS);
         assert_eq!(task.next_run_at, Some(now + 30 * 60_000));
         assert!(task.unload_after_run);
+    }
+
+    #[test]
+    fn scheduled_requests_default_to_tighter_file_guardrails() {
+        let now = 1_700_000_000_000;
+        let task = normalize_task(sample_task(), None, now).expect("valid task");
+        let request = build_agent_request(&task, "run-1", "sess-1");
+        assert_eq!(request.max_new_files_per_run, Some(5));
+        assert_eq!(request.shell_new_file_spike_limit, Some(10));
+        assert_eq!(request.max_mutations_per_run, None);
+        assert_eq!(request.strict_read_before_edit, None);
+        assert_eq!(request.post_edit_syntax_check, None);
+        assert!(request.unattended);
+
+        let mut custom = sample_task();
+        custom.max_new_files_per_run = Some(3);
+        custom.shell_new_file_spike_limit = Some(0);
+        let task = normalize_task(custom, None, now).expect("valid custom task");
+        let request = build_agent_request(&task, "run-2", "sess-2");
+        assert_eq!(request.max_new_files_per_run, Some(3));
+        assert_eq!(request.shell_new_file_spike_limit, Some(0));
     }
 
     #[test]

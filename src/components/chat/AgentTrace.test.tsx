@@ -134,3 +134,74 @@ describe("AgentTraceView handoff controls", () => {
     );
   });
 });
+
+describe("AgentTraceView guardrail badges", () => {
+  const step = (id: string, output: string, tool = "edit_file") =>
+    ({
+      id,
+      tool,
+      status: "blocked",
+      risk: "read_only",
+      output,
+      thought: "",
+      arguments: "{}",
+      duration_ms: 5,
+      truncated: false,
+      created_at: 1_700_000_000_000,
+    }) as unknown as AgentTrace["steps"][number];
+
+  it("renders distinct LOOP GUARD, POLICY and SYNTAX WARNING badges", () => {
+    const html = render(
+      trace({
+        steps: [
+          step("s1", "LOOP GUARD: You already executed this exact call recently."),
+          step("s2", "POLICY: You must call read_file on 'notes.txt' before editing or overwriting it."),
+          step("s3", "⚠️ SYNTAX WARNING: Your edit introduced a syntax error at line 2, col 1."),
+        ],
+      }),
+    );
+
+    expect(html).toContain("LOOP GUARD");
+    expect(html).toContain("POLICY");
+    expect(html).toContain("SYNTAX WARNING");
+    expect(html).toContain("The loop guard intercepted");
+    expect(html).toContain("A policy guardrail rejected");
+    expect(html).toContain("Tree-sitter found a syntax error");
+  });
+
+  it("ignores markers that only appear inside file content", () => {
+    const html = render(
+      trace({
+        steps: [
+          step(
+            "s1",
+            "// LOOP GUARD docs mention POLICY: and a SYNTAX WARNING in prose.\nconst note = 'LOOP GUARD';\n  POLICY: indented prose is not a guard.",
+            "read_file",
+          ),
+        ],
+      }),
+    );
+
+    expect(html).not.toContain("The loop guard intercepted");
+    expect(html).not.toContain("A policy guardrail rejected");
+    expect(html).not.toContain("Tree-sitter found a syntax error");
+  });
+
+  it("finds a marker inside a JSON-wrapped tool error", () => {
+    const html = render(
+      trace({
+        steps: [
+          step(
+            "s1",
+            JSON.stringify({
+              ok: false,
+              error: "⚠️ SYNTAX WARNING: Your edit introduced a syntax error at line 2, col 1.",
+            }),
+          ),
+        ],
+      }),
+    );
+
+    expect(html).toContain("Tree-sitter found a syntax error");
+  });
+});
