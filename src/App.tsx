@@ -16,22 +16,23 @@ import { SettingsView } from "./components/settings/SettingsView";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { Sidebar } from "./components/Sidebar";
 import { Button } from "./components/ui/Button";
-import { StatusPill } from "./components/ui/StatusPill";
+import { EngineStatusPill } from "./components/ui/EngineStatusPill";
 import { useChat } from "./hooks/useChat";
 import { useConverter } from "./hooks/useConverter";
 import { useDownloads } from "./hooks/useDownloads";
 import { useEngine } from "./hooks/useEngine";
-import { adoptSettings } from "./hooks/useSettings";
+import { adoptSettings, useSettings } from "./hooks/useSettings";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { api, Events } from "./lib/api";
-import { engineLabel } from "./lib/engine-controller";
+import { engineActionLabel, engineLabel } from "./lib/engine-controller";
+import { activeRemoteProfile, linkedStatusText } from "./lib/remoteLink";
 import { errorMessage } from "./lib/format";
 import type { AppUpdateInfo, ScheduleRunEvent, ViewId } from "./types";
 
 const HEADINGS: Record<ViewId, { title: string; subtitle: string }> = {
   chat: {
     title: "Chat Workspace",
-    subtitle: "Streaming local inference over Janas or llama.cpp",
+    subtitle: "Streaming inference over Janas, llama.cpp or Remote Link",
   },
   models: {
     title: "Model Explorer",
@@ -47,7 +48,7 @@ const HEADINGS: Record<ViewId, { title: string; subtitle: string }> = {
   },
   benchmark: {
     title: "Side-by-Side Bench",
-    subtitle: "Engine and quantization trade-offs on this exact machine",
+    subtitle: "Engine and quantization trade-offs on local or remote targets",
   },
   knowledge: {
     title: "Knowledge Vault",
@@ -69,6 +70,10 @@ const HEADINGS: Record<ViewId, { title: string; subtitle: string }> = {
 
 export default function App() {
   const engine = useEngine();
+  // Load the shared settings snapshot at the shell so the header and sidebar
+  // can name the selected Remote Link profile before any view mounts.
+  const { settings } = useSettings();
+  const activeRemote = activeRemoteProfile(settings);
   // Long-lived async state lives above the tabs so switching views never
   // interrupts a stream, a conversion, or an in-flight model download.
   const chat = useChat();
@@ -302,7 +307,7 @@ export default function App() {
       // (settings::activate_model) so the local API gateway applies it too.
       const saved = await api.activateLocalModel(path);
       adoptSettings(saved);
-      if (engine.snapshot.pid !== null) await engine.stop();
+      if (engine.snapshot.status !== "disconnected") await engine.stop();
       await engine.switchTo(isGguf ? "llama" : "janas");
       setView("chat");
       setToast(
@@ -335,14 +340,30 @@ export default function App() {
             </h1>
             <p className="mt-0.5 truncate text-[10.5px] text-slate-500">
               {heading.subtitle}
-              {engine.active ? ` · ${engineLabel(engine.active.kind)} active` : ""}
+              {engine.active
+                ? engine.active.kind === "remote"
+                  ? activeRemote
+                    ? ` · ${linkedStatusText(
+                        activeRemote.name,
+                        engine.active.base_url ?? activeRemote.base_url,
+                      )}`
+                    : " · Link active"
+                  : ` · ${engineLabel(engine.active.kind)} active`
+                : ""}
             </p>
           </div>
 
           <div className="flex shrink-0 items-center gap-3">
-            <StatusPill
+            <EngineStatusPill
+              kind={engine.selected}
               status={engine.snapshot.status}
               detail={engine.snapshot.detail}
+              profileName={activeRemote?.name}
+              baseUrl={
+                engine.active?.kind === "remote" && engine.active.base_url
+                  ? engine.active.base_url
+                  : activeRemote?.base_url
+              }
             />
             <Button
               size="sm"
@@ -362,7 +383,7 @@ export default function App() {
                 )
               }
             >
-              {running ? "Stop engine" : "Start engine"}
+              {engineActionLabel(engine.selected, running)}
             </Button>
           </div>
         </header>

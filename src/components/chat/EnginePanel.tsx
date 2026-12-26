@@ -11,6 +11,7 @@ import {
   FolderOpen,
   HardDrive,
   Layers,
+  Link2,
   Loader2,
   MemoryStick,
   Pencil,
@@ -47,6 +48,7 @@ import {
   adapterWarningView,
   fallbackLabel,
 } from "../../lib/llamaHardening";
+import { activeRemoteProfile } from "../../lib/remoteLink";
 import { shortcutLabel } from "../../lib/shortcuts";
 import { useBackendCapabilities } from "../../hooks/useBackendCapabilities";
 import {
@@ -54,6 +56,7 @@ import {
   supportsLiveLora,
 } from "../../lib/backendCapabilities";
 import type {
+  ActiveEngineInfo,
   AdapterWarningEvent,
   AgentPreferences,
   AppSettings,
@@ -71,10 +74,11 @@ import type {
 } from "../../types";
 import { Slider } from "../ui/Slider";
 import { GpuOffloadControl } from "../ui/GpuOffloadControl";
-import { StatusPill } from "../ui/StatusPill";
+import { EngineStatusPill } from "../ui/EngineStatusPill";
 import { Toggle } from "../ui/Toggle";
 import { TokenTicker } from "./TokenTicker";
 import { JanasCalibrationCard } from "./JanasCalibrationCard";
+import { LinkConnectionCard } from "./LinkConnectionCard";
 
 interface EnginePanelProps {
   collapsed: boolean;
@@ -88,6 +92,8 @@ interface EnginePanelProps {
   ) => void;
   settings: AppSettings | null;
   activeEngine: EngineKind | null;
+  /** Metadata for the running engine, including a connected Remote Link. */
+  activeInfo?: ActiveEngineInfo | null;
   engineTelemetry: EngineTelemetry | null;
   engineRunning: boolean;
   engineBusy: boolean;
@@ -103,6 +109,8 @@ interface EnginePanelProps {
   /** Open the Model Library so a bundle's LoRA adapters can be paired. */
   onOpenModelLibrary: () => void;
   onSwitchEngine: (engine: EngineKind) => Promise<void>;
+  /** Stop the running engine; Link mode uses it for Disconnect. */
+  onStopEngine?: () => Promise<void>;
   onApplyEngineSettings: (patch: Partial<AppSettings>) => Promise<void>;
   /** Adopt a full settings document a command already persisted. */
   onAdoptSettings: (next: AppSettings) => void;
@@ -229,6 +237,7 @@ export function EnginePanel({
   onUpdate,
   settings,
   activeEngine,
+  activeInfo = null,
   engineTelemetry,
   engineRunning,
   engineBusy,
@@ -240,6 +249,7 @@ export function EnginePanel({
   onOpenEngineSetup,
   onOpenModelLibrary,
   onSwitchEngine,
+  onStopEngine,
   onApplyEngineSettings,
   onAdoptSettings,
   samplingOverrides,
@@ -324,9 +334,16 @@ export function EnginePanel({
   // keeps showing llama.cpp settings instead of falling back to Janas. The
   // other engine's values stay in `form` (and in settings.json) untouched, so a
   // switch never discards them; only the visible subtree changes.
+  const isRemote = activeEngine === "remote";
   const isLlama = activeEngine === "llama";
+  // Link mode has no local model profile; keep the path empty so the profile
+  // loads and debounced saves stay idle.
   const activeModelPath = (
-    isLlama ? (settings?.llama_model_path ?? "") : (settings?.model_path ?? "")
+    isRemote
+      ? ""
+      : isLlama
+        ? (settings?.llama_model_path ?? "")
+        : (settings?.model_path ?? "")
   ).trim();
   const activeModelName = activeModelPath
     ? basename(activeModelPath)
@@ -859,6 +876,7 @@ export function EnginePanel({
         />
 
         {/* Per-model profile: what this model remembers. */}
+        {!isRemote ? (
         <section className="space-y-1.5">
           <SectionTitle>Model profile</SectionTitle>
           <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-2.5 py-2">
@@ -992,12 +1010,13 @@ export function EnginePanel({
             ) : null}
           </div>
         </section>
+        ) : null}
 
         {/* Shared: engine switch and live status. */}
         <section className="space-y-2">
           <SectionTitle>Engine</SectionTitle>
-          <div className="grid grid-cols-2 gap-2">
-            {(["janas", "llama"] as const).map((kind) => (
+          <div className="grid grid-cols-3 gap-2">
+            {(["janas", "llama", "remote"] as const).map((kind) => (
               <button
                 key={kind}
                 type="button"
@@ -1015,28 +1034,45 @@ export function EnginePanel({
                 <span className="flex items-center gap-1.5 text-[10.5px] font-medium text-slate-200">
                   {kind === "janas" ? (
                     <HardDrive className="h-3 w-3 text-slate-500" />
-                  ) : (
+                  ) : kind === "llama" ? (
                     <Zap className="h-3 w-3 text-slate-500" />
+                  ) : (
+                    <Link2 className="h-3 w-3 text-slate-500" />
                   )}
-                  {kind === "janas" ? "Janas-LLM" : "llama.cpp"}
+                  {kind === "janas"
+                    ? "Janas"
+                    : kind === "llama"
+                      ? "Llama"
+                      : "Link"}
                 </span>
                 <span className="mt-0.5 block text-[9px] text-slate-600">
                   {activeEngine === kind
                     ? engineRunning
                       ? "active"
-                      : "selected · click to start"
-                    : "switch & restart"}
+                      : kind === "remote"
+                        ? "selected · click to connect"
+                        : "selected · click to start"
+                    : kind === "remote"
+                      ? "connect remote"
+                      : "switch & restart"}
                 </span>
               </button>
             ))}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            <StatusPill
+            <EngineStatusPill
+              kind={activeEngine}
               status={engineStatus}
               detail={
                 engineRunning
                   ? "The engine process is running."
                   : "No engine process is running."
+              }
+              profileName={activeRemoteProfile(settings)?.name}
+              baseUrl={
+                activeInfo?.kind === "remote" && activeInfo.base_url
+                  ? activeInfo.base_url
+                  : activeRemoteProfile(settings)?.base_url
               }
             />
             {fallbackStep ? (
@@ -1047,12 +1083,13 @@ export function EnginePanel({
             ) : null}
           </div>
           <p className="text-[10px] leading-4 text-slate-600">
-            Starting one engine stops the other first, so they never contend for
-            the same GPU or model lock.
+            Starting an engine or connecting a Link stops the others first, so
+            they never contend for the same GPU or model lock.
           </p>
         </section>
 
         {/* Shared: the model the active engine will launch. */}
+        {!isRemote ? (
         <section className="space-y-1.5">
           <SectionTitle>Active model</SectionTitle>
           <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-2.5 py-2">
@@ -1077,6 +1114,7 @@ export function EnginePanel({
             </p>
           </div>
         </section>
+        ) : null}
 
         {/* Shared: capability-aware sampling. */}
         <section className="space-y-3">
@@ -1231,7 +1269,20 @@ export function EnginePanel({
         </section>
 
         {/* Only the active engine's runtime controls are mounted. */}
-        {isLlama ? (
+        {isRemote ? (
+          <LinkConnectionCard
+            settings={settings}
+            activeInfo={activeInfo}
+            activeEngine={activeEngine}
+            engineRunning={engineRunning}
+            engineStatus={engineStatus}
+            engineBusy={engineBusy}
+            onSwitchEngine={onSwitchEngine}
+            onStopEngine={onStopEngine ?? (async () => undefined)}
+            onRefreshSettings={onRefreshSettings}
+            onApplyEngineSettings={onApplyEngineSettings}
+          />
+        ) : isLlama ? (
           <LlamaEngineSection
             form={form}
             update={update}
@@ -1498,6 +1549,7 @@ export function EnginePanel({
           </div>
         </section>
 
+        {!isRemote ? (
         <div className="space-y-2 rounded-xl border border-white/5 bg-white/[0.02] p-2.5">
           <p className="flex items-center gap-1.5 text-[10px] leading-4 text-slate-500">
             <Sparkles className="h-3 w-3 text-acid-500/70" />
@@ -1555,6 +1607,7 @@ export function EnginePanel({
             </p>
           ) : null}
         </div>
+        ) : null}
       </div>
     </aside>
   );

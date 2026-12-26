@@ -61,11 +61,12 @@ export function useEngine(): EngineController {
   const [adapterWarning, setAdapterWarning] =
     useState<AdapterWarningEvent | null>(null);
   const [logs, setLogs] = useState<EngineLog[]>([]);
-  // Only llama is unambiguous; a missing or legacy stored value falls back to
-  // Janas instead of leaking an unexpected string into the panel and badge.
-  const [selectedKind, setSelectedKind] = useState<EngineKind>(() =>
-    selectedEngineStore.get() === "llama" ? "llama" : "janas",
-  );
+  // A missing or legacy stored value falls back to Janas instead of leaking
+  // an unexpected string into the panel and badge.
+  const [selectedKind, setSelectedKind] = useState<EngineKind>(() => {
+    const stored = selectedEngineStore.get();
+    return stored === "llama" || stored === "remote" ? stored : "janas";
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 

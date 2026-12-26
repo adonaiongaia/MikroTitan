@@ -34,7 +34,7 @@ use crate::{
     error::{AppError, AppResult},
     mcp::McpServerSpec,
     rag::KnowledgeStore,
-    settings::{self, SettingsStore},
+    settings::{self, AppSettings, SettingsStore},
     util::{now_ms, truncate_line},
 };
 
@@ -99,6 +99,14 @@ pub struct ScheduleEngineConfig {
     /// model for the selected engine.
     #[serde(default)]
     pub model_path: String,
+    /// Remote Link profile id when `engine` is `remote`. Accepts the
+    /// snake_case spelling as an alias for API clients that send it directly.
+    #[serde(default, alias = "remote_profile_id")]
+    pub remote_profile_id: Option<String>,
+    /// Remote model id override for a Remote Link task. `None` uses the
+    /// profile's default model.
+    #[serde(default, alias = "remote_model_id")]
+    pub remote_model_id: Option<String>,
     /// llama.cpp companions. `None` keeps the model profile's value, while
     /// `Some("")` explicitly clears it for this job.
     #[serde(default)]
@@ -140,6 +148,8 @@ impl Default for ScheduleEngineConfig {
         Self {
             engine: default_engine(),
             model_path: String::new(),
+            remote_profile_id: None,
+            remote_model_id: None,
             mmproj_path: None,
             draft_path: None,
             mtp_path: None,
@@ -541,6 +551,16 @@ fn normalize_task(
 
     let config = &mut task.engine_config;
     config.model_path = config.model_path.trim().to_string();
+    config.remote_profile_id = config
+        .remote_profile_id
+        .take()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    config.remote_model_id = config
+        .remote_model_id
+        .take()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     for slot in [
         &mut config.mmproj_path,
         &mut config.draft_path,
@@ -1191,6 +1211,89 @@ async fn wait_for_ready(
     }
 }
 
+/// Resolve the Remote Link profile a task targets, applying the task's model
+/// and context overrides without writing them back to the saved profile.
+fn configured_remote_profile(
+    base: &AppSettings,
+    task: &ScheduledTask,
+) -> AppResult<settings::RemoteProfile> {
+    let profile_id = task
+        .engine_config
+        .remote_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            base.active_remote_profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .ok_or_else(|| {
+            AppError::message(
+                "This scheduled task targets a Remote Link but has no Remote Link profile. Choose a profile in the schedule editor.",
+            )
+        })?;
+    let mut profile = base.remote_profile(profile_id).cloned().ok_or_else(|| {
+        AppError::message(format!(
+            "The scheduled task's Remote Link profile \"{profile_id}\" no longer exists."
+        ))
+    })?;
+    if let Some(model) = task
+        .engine_config
+        .remote_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        profile.default_model = Some(model.to_string());
+    }
+    if let Some(context) = task.engine_config.context_size {
+        profile.context_window_override = Some(context.clamp(512, 1_048_576));
+    }
+    Ok(profile)
+}
+
+async fn wait_for_remote_ready(
+    supervisor: &Arc<EngineSupervisor>,
+    expected_model: Option<&str>,
+) -> AppResult<()> {
+    let started = std::time::Instant::now();
+    loop {
+        let snapshot = supervisor.snapshot().await;
+        match snapshot.status {
+            EngineStatus::Ready => {
+                if let Some(active) = supervisor.active_info().await {
+                    if active.kind == EngineKind::Remote
+                        && expected_model
+                            .map(|expected| active.model == expected)
+                            .unwrap_or(true)
+                    {
+                        return Ok(());
+                    }
+                }
+                return Err(AppError::message(
+                    "The Remote Link answered for a different model than the scheduled task asked for.",
+                ));
+            }
+            EngineStatus::Disconnected => {
+                return Err(AppError::message(format!(
+                    "The Remote Link stopped: {}",
+                    snapshot.detail
+                )));
+            }
+            _ => {}
+        }
+        if started.elapsed() > ENGINE_READY_TIMEOUT {
+            return Err(AppError::message(format!(
+                "The Remote Link did not become ready within {}s.",
+                ENGINE_READY_TIMEOUT.as_secs()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Make sure the task's engine and model are loaded and ready. Returns
 /// immediately when the configured model is already active; otherwise stops
 /// the previous engine and launches the task's model with its mmproj and
@@ -1203,12 +1306,55 @@ async fn ensure_engine_ready(
 ) -> AppResult<()> {
     let kind = task.engine_config.engine;
     let base = settings_store.get();
+    if kind == EngineKind::Remote {
+        let profile = configured_remote_profile(&base, task)?;
+        let profile_id = profile.id.clone();
+        let expected_model = profile.default_model.clone();
+        let active = supervisor.active_info().await;
+        if let Some(active) = active.as_ref() {
+            if active.kind == EngineKind::Remote
+                && supervisor.snapshot().await.status == EngineStatus::Ready
+            {
+                let same_model = expected_model
+                    .as_deref()
+                    .map(|expected| active.model == expected)
+                    .unwrap_or(true);
+                if same_model {
+                    return Ok(());
+                }
+            }
+        }
+        let mut next = base.clone();
+        match next
+            .remote_profiles
+            .iter_mut()
+            .find(|existing| existing.id == profile.id)
+        {
+            Some(existing) => *existing = profile.clone(),
+            None => next.remote_profiles.push(profile.clone()),
+        }
+        next.active_remote_profile_id = Some(profile_id);
+        if active.is_some() {
+            supervisor
+                .switch(app, &next, None)
+                .await
+                .map_err(|err| {
+                    AppError::message(format!("Could not stop the previous engine: {err}"))
+                })?;
+        }
+        supervisor
+            .switch(app, &next, Some(EngineKind::Remote))
+            .await
+            .map_err(|err| AppError::message(format!("Could not connect the Remote Link: {err}")))?;
+        return wait_for_remote_ready(supervisor, expected_model.as_deref()).await;
+    }
     let raw_model = {
         let configured = task.engine_config.model_path.trim();
         if configured.is_empty() {
             match kind {
                 EngineKind::Janas => base.model_path.trim().to_string(),
                 EngineKind::Llama => base.llama_model_path.trim().to_string(),
+                EngineKind::Remote => String::new(),
             }
         } else {
             configured.to_string()
@@ -1291,6 +1437,7 @@ async fn ensure_engine_ready(
                 next.ctx_size = value.clamp(512, 1_048_576);
             }
         }
+        EngineKind::Remote => {}
     }
 
     // The supervisor treats a same-kind switch as a no-op, which is right for

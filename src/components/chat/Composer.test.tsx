@@ -105,6 +105,25 @@ function renderBanner(messages: ResumeMessage[]): string {
   );
 }
 
+describe("Composer remote Link wording", () => {
+  it("asks to connect when a remote Link is not ready", () => {
+    const html = renderToStaticMarkup(
+      <Composer {...baseProps} agentMode={false} ready={false} remote />,
+    );
+    expect(html).toContain("Connect a Remote Link to begin chatting");
+    expect(html).not.toContain("Start an engine to begin chatting");
+  });
+
+  it("uses remote wording when a remote Link is ready", () => {
+    const html = renderToStaticMarkup(
+      <Composer {...baseProps} agentMode={false} remote />,
+    );
+    expect(html).toContain("Message the remote model…");
+    expect(html).toContain("Remote Link");
+    expect(html).not.toContain("local engine");
+  });
+});
+
 describe("Composer handoff banner", () => {
   it("offers a retry after a failed resume", () => {
     const html = renderBanner(failedResume);

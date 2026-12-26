@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { effectiveSpecType, selectedLaunch } from "./engine-controller";
+import {
+  effectiveSpecType,
+  engineActionLabel,
+  selectedLaunch,
+} from "./engine-controller";
 import type { ActiveEngineInfo, EngineSnapshot } from "../types";
 
 function snapshot(patch: Partial<EngineSnapshot> = {}): EngineSnapshot {
@@ -30,6 +34,15 @@ function active(kind: ActiveEngineInfo["kind"]): ActiveEngineInfo {
     started_at_ms: 1,
   };
 }
+
+describe("engineActionLabel", () => {
+  it("uses Link wording for remote and engine wording for local", () => {
+    expect(engineActionLabel("remote", false)).toBe("Connect");
+    expect(engineActionLabel("remote", true)).toBe("Disconnect");
+    expect(engineActionLabel("janas", false)).toBe("Start engine");
+    expect(engineActionLabel("llama", true)).toBe("Stop engine");
+  });
+});
 
 describe("effectiveSpecType", () => {
   it("claims draft-mtp only when a model can actually run it", () => {
@@ -70,6 +83,28 @@ describe("selectedLaunch", () => {
   it("does not trust a snapshot after the child exits", () => {
     expect(
       selectedLaunch("llama", active("llama"), snapshot({ pid: null })),
+    ).toBeNull();
+  });
+
+  it("describes a linked Remote engine even though it has no child pid", () => {
+    const launch: ActiveEngineInfo = {
+      ...active("janas"),
+      kind: "remote",
+      pid: 0,
+      host: "192.168.1.50",
+      port: 8080,
+      model: "llama-3",
+      base_url: "http://192.168.1.50:8080",
+    };
+    expect(
+      selectedLaunch("remote", launch, snapshot({ pid: null, status: "ready" })),
+    ).toBe(launch);
+    expect(
+      selectedLaunch(
+        "remote",
+        launch,
+        snapshot({ pid: null, status: "disconnected" }),
+      ),
     ).toBeNull();
   });
 });

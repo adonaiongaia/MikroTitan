@@ -4,9 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DEFAULT_AGENT_PREFERENCES } from "../../hooks/useAgentPreferences";
+import { DEFAULT_ENGINE_PREFERENCES } from "../../hooks/useEnginePreferences";
 import { DEFAULT_APP_SETTINGS } from "../../lib/settingsDefaults";
-import type { AppSettings } from "../../types";
-import { AgentConfiguration } from "./EnginePanel";
+import type { AppSettings, RemoteProfile } from "../../types";
+import { AgentConfiguration, EnginePanel } from "./EnginePanel";
 
 const apiMocks = vi.hoisted(() => ({
   agentApprovalRules: vi.fn(),
@@ -21,6 +22,10 @@ vi.mock("../../lib/api", () => ({
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({
   ask: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn().mockRejectedValue(new Error("no tauri ipc in tests")),
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
@@ -162,5 +167,146 @@ describe("AgentConfiguration guardrail controls", () => {
       guardToggle("Require read before edit").click();
     });
     expect(onApply).not.toHaveBeenCalled();
+  });
+});
+
+function enginePanelProps(
+  settings: AppSettings,
+  activeEngine: "janas" | "llama" | "remote",
+) {
+  const noop = vi.fn(async () => undefined);
+  return {
+    collapsed: false,
+    onToggle: vi.fn(),
+    preferences: { ...DEFAULT_ENGINE_PREFERENCES },
+    globalPreferences: { ...DEFAULT_ENGINE_PREFERENCES },
+    onUpdate: vi.fn(),
+    settings,
+    activeEngine,
+    activeInfo: null,
+    engineTelemetry: null,
+    engineRunning: false,
+    engineBusy: false,
+    engineStatus: "disconnected" as const,
+    janasCalibrationReady: false,
+    janasCalibrationSupported: false,
+    adapterWarning: null,
+    onDismissAdapterWarning: vi.fn(),
+    onOpenEngineSetup: vi.fn(),
+    onOpenModelLibrary: vi.fn(),
+    onSwitchEngine: noop,
+    onStopEngine: noop,
+    onApplyEngineSettings: noop,
+    onAdoptSettings: vi.fn(),
+    samplingOverrides: null,
+    onSamplingOverridesChange: vi.fn(),
+    onPromoteGlobalSampling: vi.fn(),
+    onRefreshSettings: noop,
+    onRestartEngine: noop,
+    onReset: noop,
+    agentPreferences: { ...DEFAULT_AGENT_PREFERENCES },
+    onAgentUpdate: vi.fn(),
+    onPickWorkspace: noop,
+    onClearWorkspace: vi.fn(),
+    workspaceLocked: false,
+    systemPrompt: "",
+    onSystemPromptChange: vi.fn(),
+    explicitArtifactTags: false,
+    onExplicitArtifactTagsChange: vi.fn(),
+    usingDefaultPrompt: true,
+    onUseDefaultPrompt: vi.fn(),
+    onMakeDefaultPrompt: vi.fn(),
+    personas: [],
+    onAddPersona: vi.fn(() => null),
+    onUpdatePersona: vi.fn(() => null),
+    onDeletePersona: vi.fn(),
+    workspaceRoot: "",
+    approvalRulesVersion: 0,
+    usage: null,
+    elapsedMs: null,
+    firstTokenMs: null,
+    liveBytes: 0,
+    streaming: false,
+    startedAtMs: null,
+  };
+}
+
+const remoteProfile: RemoteProfile = {
+  id: "remote-test",
+  name: "Home LAN",
+  base_url: "http://192.168.1.50:8080",
+  api_key: null,
+  default_model: "llama-3",
+  context_window_override: null,
+  tls_insecure_skip_verify: false,
+  custom_headers: null,
+};
+
+async function renderEnginePanel(
+  settings: AppSettings,
+  activeEngine: "janas" | "llama" | "remote",
+) {
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<EnginePanel {...enginePanelProps(settings, activeEngine)} />);
+  });
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+describe("EnginePanel Link mode mounts only Link controls", () => {
+  it("mounts the Link connection card and unmounts local-only sections", async () => {
+    await renderEnginePanel(
+      {
+        ...DEFAULT_APP_SETTINGS,
+        remote_profiles: [remoteProfile],
+        active_remote_profile_id: remoteProfile.id,
+      },
+      "remote",
+    );
+
+    expect(
+      container.querySelector('[data-testid="link-connection-card"]'),
+    ).not.toBeNull();
+    expect(container.textContent).toContain("Remote Link");
+    expect(container.textContent).toContain("Test & Fetch Models");
+    // Local-only controls are unmounted instead of hidden.
+    expect(container.textContent).not.toContain("Model profile");
+    expect(container.textContent).not.toContain("Active model");
+    expect(container.textContent).not.toContain("Apply runtime");
+    expect(container.textContent).not.toContain("GPU offload");
+    expect(container.textContent).not.toContain("Machine calibration");
+    expect(container.textContent).not.toContain("llama.cpp binary");
+    // The engine switch still offers all three engines.
+    const engineButtons = Array.from(container.querySelectorAll("button")).filter(
+      (button) =>
+        ["Janas", "Llama", "Link"].includes(
+          button.querySelector("span")?.textContent?.trim() ?? "",
+        ),
+    );
+    expect(engineButtons.length).toBeGreaterThanOrEqual(3);
+    // Sampling stays available in Link mode.
+    expect(container.textContent).toContain("Sampling");
+  });
+
+  it("mounts local controls and unmounts the Link card for a local engine", async () => {
+    await renderEnginePanel(
+      {
+        ...DEFAULT_APP_SETTINGS,
+        remote_profiles: [remoteProfile],
+        active_remote_profile_id: remoteProfile.id,
+      },
+      "llama",
+    );
+
+    expect(
+      container.querySelector('[data-testid="link-connection-card"]'),
+    ).toBeNull();
+    expect(container.textContent).not.toContain("Test & Fetch Models");
+    expect(container.textContent).toContain("Model profile");
+    expect(container.textContent).toContain("Active model");
+    expect(container.textContent).toContain("Apply runtime");
   });
 });

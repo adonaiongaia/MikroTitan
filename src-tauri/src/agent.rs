@@ -566,6 +566,11 @@ struct AgentRuntimeConfig {
     api_key: String,
     model: String,
     context_window: usize,
+    /// True when the model runs on a Remote Link endpoint. All tools still run
+    /// locally inside the pinned workspace.
+    remote: bool,
+    custom_headers: Vec<(String, String)>,
+    tls_insecure_skip_verify: bool,
     sandbox: SandboxMode,
     max_new_files_per_run: usize,
     max_mutations_per_run: usize,
@@ -1542,16 +1547,57 @@ async fn prepare_agent_run(
     // composer instead of surfacing as an event after the UI looks started.
     let workspace = prepare_workspace(&request.workspace_root).map_err(AppError::message)?;
 
-    let model = Path::new(&active.model)
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_string())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "janas".into());
+    let is_remote = active.kind == crate::engines::EngineKind::Remote;
+    let remote_runtime = if is_remote {
+        supervisor.active_remote()
+    } else {
+        None
+    };
+    let base_url = if is_remote {
+        remote_runtime
+            .as_ref()
+            .map(|runtime| runtime.base_url.clone())
+            .or_else(|| active.base_url.clone())
+            .unwrap_or_else(|| format!("http://{}:{}", active.host, active.port))
+    } else {
+        format!("http://{}:{}", active.host, active.port)
+    };
+    let api_key = if is_remote {
+        remote_runtime
+            .as_ref()
+            .map(|runtime| runtime.api_key.clone())
+            .unwrap_or(launch_key)
+    } else {
+        launch_key
+    };
+    let model = if is_remote {
+        let model = active.model.trim();
+        if model.is_empty() {
+            "remote".to_string()
+        } else {
+            model.to_string()
+        }
+    } else {
+        Path::new(&active.model)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "janas".into())
+    };
     let config = AgentRuntimeConfig {
-        base_url: format!("http://{}:{}", active.host, active.port),
-        api_key: launch_key,
+        base_url,
+        api_key,
         model,
         context_window: active.context_window.max(512) as usize,
+        remote: is_remote,
+        custom_headers: remote_runtime
+            .as_ref()
+            .map(|runtime| runtime.headers.clone())
+            .unwrap_or_default(),
+        tls_insecure_skip_verify: remote_runtime
+            .as_ref()
+            .map(|runtime| runtime.tls_insecure_skip_verify)
+            .unwrap_or(false),
         sandbox: SandboxMode::parse(&settings.agent_sandbox_mode),
         max_new_files_per_run: request
             .max_new_files_per_run
@@ -3335,10 +3381,29 @@ async fn run_agent(
     let started = Instant::now();
     let run_id = request.run_id.clone();
     let conversation_id = request.conversation_id.clone();
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let http = if config.remote {
+        let runtime = crate::engines::remote::RemoteRuntime {
+            profile_id: String::new(),
+            profile_name: String::new(),
+            base_url: config.base_url.clone(),
+            api_key: config.api_key.clone(),
+            headers: config.custom_headers.clone(),
+            tls_insecure_skip_verify: config.tls_insecure_skip_verify,
+        };
+        crate::engines::remote::build_chat_client(&runtime).unwrap_or_else(|_| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(
+                    crate::engines::remote::REMOTE_CONNECT_TIMEOUT_SECS,
+                ))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+    } else {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    };
     let events = AgentEvents::tauri(&app, observer);
     let context = RunContext {
         events: &events,
@@ -4594,23 +4659,27 @@ async fn complete_with(
         "stream": true,
         "stream_options": { "include_usage": true },
     });
-    if let Some(top_k) = request.top_k {
-        body["top_k"] = json!(top_k.clamp(1, 100));
-    }
     if let Some(max_tokens) = max_tokens_override
         .or(request.max_tokens)
         .filter(|value| *value > 0)
     {
         body["max_tokens"] = json!(max_tokens);
     }
-    if let Some(min_p) = request.min_p.filter(|value| *value > 0.0) {
-        body["min_p"] = json!(min_p.clamp(0.0, 1.0));
-    }
-    if let Some(penalty) = request.repeat_penalty.filter(|value| *value > 0.0) {
-        body["repeat_penalty"] = json!(penalty.clamp(0.1, 4.0));
-    }
-    if let Some(thinking) = request.thinking {
-        body["chat_template_kwargs"] = json!({ "enable_thinking": thinking });
+    // Non-standard sampling fields are local-engine features. Strict cloud
+    // providers reject them with HTTP 400, so Remote Link requests omit them.
+    if !context.config.remote {
+        if let Some(top_k) = request.top_k {
+            body["top_k"] = json!(top_k.clamp(1, 100));
+        }
+        if let Some(min_p) = request.min_p.filter(|value| *value > 0.0) {
+            body["min_p"] = json!(min_p.clamp(0.0, 1.0));
+        }
+        if let Some(penalty) = request.repeat_penalty.filter(|value| *value > 0.0) {
+            body["repeat_penalty"] = json!(penalty.clamp(0.1, 4.0));
+        }
+        if let Some(thinking) = request.thinking {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": thinking });
+        }
     }
     if !tools.is_empty() && !prompt_tools {
         body["tools"] = Value::Array(tools.to_vec());
@@ -4618,9 +4687,14 @@ async fn complete_with(
         body["parallel_tool_calls"] = json!(true);
     }
 
-    let url = format!("{}/v1/chat/completions", context.config.base_url);
+    let url = crate::engines::remote::chat_completions_url(&context.config.base_url);
     let mut builder = context.http.post(&url).json(&body);
-    if !context.config.api_key.trim().is_empty() {
+    let custom_auth = context
+        .config
+        .custom_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    if !context.config.api_key.trim().is_empty() && !custom_auth {
         builder = builder.bearer_auth(context.config.api_key.trim());
     }
 
@@ -5229,7 +5303,7 @@ async fn summarize(
     transcript: &str,
     max_tokens: u32,
 ) -> Result<String, String> {
-    let body = json!({
+    let mut body = json!({
         "model": context.config.model,
         "messages": [
             {
@@ -5241,18 +5315,25 @@ async fn summarize(
         "temperature": 0.2,
         "top_p": 0.9,
         "max_tokens": max_tokens,
-        "stream": false,
+        "stream": false
+    });
+    if !context.config.remote {
         // Some thinking models spend the whole summary budget in reasoning
         // and return empty content. A memory note does not need that channel.
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
-    let url = format!("{}/v1/chat/completions", context.config.base_url);
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+    let url = crate::engines::remote::chat_completions_url(&context.config.base_url);
     let mut builder = context
         .http
         .post(&url)
         .timeout(Duration::from_secs(180))
         .json(&body);
-    if !context.config.api_key.trim().is_empty() {
+    let custom_auth = context
+        .config
+        .custom_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    if !context.config.api_key.trim().is_empty() && !custom_auth {
         builder = builder.bearer_auth(context.config.api_key.trim());
     }
     let response = builder
@@ -11785,6 +11866,9 @@ mod tests {
             api_key: String::new(),
             model: "fake-model".into(),
             context_window: 16_384,
+            remote: false,
+            custom_headers: Vec::new(),
+            tls_insecure_skip_verify: false,
             sandbox: SandboxMode::Off,
             max_new_files_per_run: 25,
             max_mutations_per_run: 60,
@@ -12140,6 +12224,9 @@ mod tests {
             api_key: String::new(),
             model: "fake-model".into(),
             context_window: 16_384,
+            remote: false,
+            custom_headers: Vec::new(),
+            tls_insecure_skip_verify: false,
             sandbox: SandboxMode::Off,
             max_new_files_per_run: 25,
             max_mutations_per_run: 60,
@@ -13099,6 +13186,9 @@ mod tests {
             api_key: String::new(),
             model: "fake-model".into(),
             context_window: 16_384,
+            remote: false,
+            custom_headers: Vec::new(),
+            tls_insecure_skip_verify: false,
             sandbox: SandboxMode::Off,
             max_new_files_per_run: 25,
             max_mutations_per_run: 60,

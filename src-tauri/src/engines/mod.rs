@@ -37,6 +37,7 @@ use crate::{
 pub mod binary;
 pub mod janas;
 pub mod llama;
+pub mod remote;
 
 const ENGINE_PID_FILE: &str = "engine.pid";
 
@@ -45,6 +46,9 @@ const ENGINE_PID_FILE: &str = "engine.pid";
 pub enum EngineKind {
     Janas,
     Llama,
+    /// OpenAI-compatible endpoint reached over LAN/Tailscale/SSH tunnel or a
+    /// cloud provider. It is a link, not a local child process.
+    Remote,
 }
 
 impl EngineKind {
@@ -52,6 +56,7 @@ impl EngineKind {
         match self {
             Self::Janas => "Janas",
             Self::Llama => "llama.cpp",
+            Self::Remote => "Remote",
         }
     }
 
@@ -59,6 +64,7 @@ impl EngineKind {
         match self {
             Self::Janas => "janas",
             Self::Llama => "llama",
+            Self::Remote => "remote",
         }
     }
 
@@ -66,6 +72,7 @@ impl EngineKind {
         match self {
             Self::Janas => "janas-server",
             Self::Llama => "llama-server",
+            Self::Remote => "remote",
         }
     }
 
@@ -83,6 +90,7 @@ impl EngineKind {
             "llama" | "llama.cpp" | "llamacpp" | "llama-server" | "llama_server" => {
                 Some(Self::Llama)
             }
+            "remote" | "remote-link" | "remote_link" | "link" => Some(Self::Remote),
             _ => None,
         }
     }
@@ -133,6 +141,9 @@ pub struct EngineLaunch {
     /// Resolves when the child has been reaped. `None` for Janas, whose
     /// lifecycle is owned by the existing `EngineManager`.
     pub exit_rx: Option<watch::Receiver<Option<i32>>>,
+    /// Canonical remote base URL for a Remote Link launch. `None` for local
+    /// engines. Never contains credentials.
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,6 +164,9 @@ pub struct ActiveEngineInfo {
     pub started_at_ms: u64,
     /// True when the running build advertises Janas calibration routes.
     pub calibration_supported: bool,
+    /// Normalized remote base URL when the active engine is Remote Link.
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 impl From<&EngineLaunch> for ActiveEngineInfo {
@@ -170,6 +184,7 @@ impl From<&EngineLaunch> for ActiveEngineInfo {
             warning: launch.probe.warning.clone(),
             started_at_ms: launch.started_at_ms,
             calibration_supported: launch.calibration_supported,
+            base_url: launch.base_url.clone(),
         }
     }
 }
@@ -189,6 +204,32 @@ pub fn active_chat_config(
     config.llama_ctx_size = active.context_window;
     config.model_path = active.model.clone();
     config.api_key = launch_key.to_string();
+    if active.kind == EngineKind::Remote {
+        let profile = saved.active_remote_profile();
+        let base_url = active
+            .base_url
+            .clone()
+            .or_else(|| profile.map(|item| item.base_url.clone()))
+            .unwrap_or_default();
+        config.remote_endpoint = Some(remote::RemoteRuntime {
+            profile_id: profile.map(|item| item.id.clone()).unwrap_or_default(),
+            profile_name: profile.map(|item| item.name.clone()).unwrap_or_default(),
+            base_url,
+            api_key: launch_key.to_string(),
+            headers: profile
+                .map(|item| {
+                    remote::runtime_from_profile(item)
+                        .map(|runtime| runtime.headers)
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default(),
+            tls_insecure_skip_verify: profile
+                .map(|item| item.tls_insecure_skip_verify)
+                .unwrap_or(false),
+        });
+    } else {
+        config.remote_endpoint = None;
+    }
     config
 }
 
@@ -322,6 +363,7 @@ pub struct EngineSupervisor<R: Runtime = tauri::Wry> {
     janas: Arc<EngineManager>,
     janas_runner: Arc<dyn EngineRunner<R>>,
     llama_runner: Arc<dyn EngineRunner<R>>,
+    remote_runner: Arc<remote::RemoteRunner>,
 }
 
 impl EngineSupervisor<tauri::Wry> {
@@ -334,6 +376,7 @@ impl EngineSupervisor<tauri::Wry> {
             preferred: RwLock::new(EngineKind::Janas),
             janas_runner: Arc::new(janas::JanasRunner::new(janas.clone())),
             llama_runner: Arc::new(llama::LlamaRunner::new()),
+            remote_runner: Arc::new(remote::RemoteRunner::new()),
             janas,
         }
     }
@@ -350,6 +393,7 @@ impl EngineSupervisor<tauri::test::MockRuntime> {
             preferred: RwLock::new(EngineKind::Llama),
             janas_runner: Arc::new(janas::JanasRunner::new(janas.clone())),
             llama_runner: Arc::new(llama::LlamaRunner::new()),
+            remote_runner: Arc::new(remote::RemoteRunner::new()),
             janas,
         }
     }
@@ -386,11 +430,53 @@ impl<R: Runtime> EngineSupervisor<R> {
             .map(|active| (active.info.clone(), active.launch.api_key.clone()))
     }
 
+    /// Runtime details of the active Remote Link, including custom headers and
+    /// the TLS setting. `None` for local engines and for a stopped link.
+    pub fn active_remote(&self) -> Option<remote::RemoteRuntime> {
+        self.remote_runner.runtime()
+    }
+
+    /// Clear the active Remote Link after its monitor or a chat stream sees a
+    /// disconnect. Idempotent and safe when another engine is active.
+    pub async fn notify_remote_disconnect(&self, app: &AppHandle<R>, detail: impl Into<String>) {
+        let detail = detail.into();
+        let mut guard = self.active.lock().await;
+        let matches = guard
+            .as_ref()
+            .map(|active| active.info.kind == EngineKind::Remote)
+            .unwrap_or(false);
+        if !matches {
+            self.remote_runner.clear();
+            return;
+        }
+        let active = guard.take().expect("checked above");
+        drop(guard);
+        self.remote_runner.clear();
+        remove_pidfile(app);
+        self.publish_active(app, None);
+        self.publish_snapshot(
+            app,
+            EngineSnapshot {
+                status: EngineStatus::Disconnected,
+                detail,
+                pid: None,
+                model: Some(active.info.model),
+                port: active.info.port,
+                started_at_ms: None,
+            },
+        );
+    }
+
     /// The command layer uses this to refuse replacing a binary that is still
     /// mapped into a running process.
     pub async fn ensure_inactive(&self, kind: EngineKind) -> AppResult<()> {
         if let Some(active) = self.active_info().await {
             if active.kind == kind {
+                if kind == EngineKind::Remote {
+                    return Err(AppError::message(
+                        "The Remote Link is still connected. Stop it before replacing a local engine binary.",
+                    ));
+                }
                 return Err(AppError::message(format!(
                     "{} is still running (pid {}). Stop it before updating or rolling back its binary.",
                     kind.label(),
@@ -474,7 +560,12 @@ impl<R: Runtime> EngineSupervisor<R> {
         let previous = self.active.lock().await.take();
 
         if let Some(active) = previous {
-            if target == Some(active.info.kind) && self.process_alive(&active) {
+            // Remote Link always re-handshakes on an explicit switch: the user
+            // may have edited the active profile, URL or model in between.
+            if target == Some(active.info.kind)
+                && active.info.kind != EngineKind::Remote
+                && self.process_alive(&active)
+            {
                 *self.active.lock().await = Some(active);
                 return Ok(self.snapshot().await);
             }
@@ -543,15 +634,21 @@ impl<R: Runtime> EngineSupervisor<R> {
         }
 
         let info = ActiveEngineInfo::from(&launch);
+        // A Remote Link handshake has already proved the endpoint during
+        // `spawn_process`, so it becomes Ready immediately. Local engines still
+        // start LoadingModel until `/health` answers.
+        let remote_ready = kind == EngineKind::Remote;
         *self.active.lock().await = Some(ActiveEngine {
             info: info.clone(),
             launch: launch.clone(),
-            ready: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(remote_ready)),
             settings: settings.clone(),
         });
         self.set_preferred(kind);
 
-        write_pidfile(app, &launch);
+        if !remote_ready {
+            write_pidfile(app, &launch);
+        }
 
         let detail = match kind {
             EngineKind::Janas => format!(
@@ -564,11 +661,24 @@ impl<R: Runtime> EngineSupervisor<R> {
                 kind.label(),
                 launch.port
             ),
+            EngineKind::Remote => {
+                let target = launch
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| format!("{}:{}", launch.host, launch.port));
+                format!(
+                    "{} link to {target} is ready with model {}",
+                    kind.label(),
+                    launch.model
+                )
+            }
         };
-        self.publish_snapshot(
-            app,
-            snapshot_from_launch(&launch, EngineStatus::LoadingModel, detail),
-        );
+        let status = if remote_ready {
+            EngineStatus::Ready
+        } else {
+            EngineStatus::LoadingModel
+        };
+        self.publish_snapshot(app, snapshot_from_launch(&launch, status, detail));
         self.publish_active(app, Some(info));
 
         // Only after the launch is published: a fast health response must not
@@ -609,6 +719,7 @@ impl<R: Runtime> EngineSupervisor<R> {
         match active.info.kind {
             EngineKind::Janas => self.janas.is_running(),
             EngineKind::Llama => pid_alive(active.info.pid),
+            EngineKind::Remote => self.remote_runner.is_connected(),
         }
     }
 
@@ -616,6 +727,7 @@ impl<R: Runtime> EngineSupervisor<R> {
         match kind {
             EngineKind::Janas => self.janas_runner.clone(),
             EngineKind::Llama => self.llama_runner.clone(),
+            EngineKind::Remote => self.remote_runner.clone(),
         }
     }
 
@@ -629,10 +741,18 @@ impl<R: Runtime> EngineSupervisor<R> {
         let port = match kind {
             EngineKind::Janas => settings.port,
             EngineKind::Llama => settings.llama_port,
+            EngineKind::Remote => settings
+                .active_remote_profile()
+                .and_then(|profile| reqwest::Url::parse(profile.base_url.trim()).ok())
+                .and_then(|url| url.port_or_known_default())
+                .unwrap_or(0),
         };
         let model = match kind {
             EngineKind::Janas => settings.model_display_name(),
             EngineKind::Llama => settings.llama_model_display_name(),
+            EngineKind::Remote => settings
+                .active_remote_profile()
+                .and_then(|profile| profile.default_model.clone()),
         };
         self.publish_snapshot(
             app,
@@ -940,11 +1060,22 @@ fn snapshot_from_launch(
     EngineSnapshot {
         status,
         detail: detail.into(),
-        pid: Some(launch.pid),
+        pid: if launch.kind == EngineKind::Remote {
+            None
+        } else {
+            Some(launch.pid)
+        },
         model: Some(launch.model.clone()),
         port: launch.port,
         started_at_ms: Some(launch.started_at_ms),
     }
+}
+
+/// Resolve the managed supervisor from an app handle, for background monitors
+/// and chat streams that need to publish a clean `Disconnected` transition.
+pub fn supervisor_handle<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<EngineSupervisor<R>>> {
+    app.try_state::<Arc<EngineSupervisor<R>>>()
+        .map(|state| state.inner().clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -1571,6 +1702,7 @@ mod hardening_tests {
             api_key: "launch-key".into(),
             fallbacks: Vec::new(),
             exit_rx: None,
+            base_url: None,
         };
         let info = ActiveEngineInfo::from(&launch);
         *supervisor.active.lock().await = Some(ActiveEngine {

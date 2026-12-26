@@ -3168,6 +3168,7 @@ mod tests {
             warning: None,
             started_at_ms: 0,
             calibration_supported: false,
+            base_url: None,
         };
 
         assert_eq!(

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::{
-    engines::EngineKind,
+    engines::{remote, EngineKind},
     error::{AppError, AppResult},
 };
 
@@ -99,6 +99,83 @@ pub struct ModelProfile {
 pub struct ModelPreset {
     pub name: String,
     pub profile: ModelProfile,
+}
+
+/// One saved Remote Link endpoint. The API key lives in `settings.json`
+/// (owner-only permissions) and is never logged or placed in an error message.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteProfile {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub default_model: Option<String>,
+    pub context_window_override: Option<u32>,
+    /// Accept a self-signed certificate on a LAN endpoint. Off by default.
+    pub tls_insecure_skip_verify: bool,
+    pub custom_headers: Option<HashMap<String, String>>,
+}
+
+impl std::fmt::Debug for RemoteProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RemoteProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                &self
+                    .api_key
+                    .as_ref()
+                    .map(|value| if value.is_empty() { "" } else { "<redacted>" }),
+            )
+            .field("default_model", &self.default_model)
+            .field("context_window_override", &self.context_window_override)
+            .field("tls_insecure_skip_verify", &self.tls_insecure_skip_verify)
+            .field(
+                "custom_headers",
+                &self.custom_headers.as_ref().map(|headers| {
+                    let mut names: Vec<&String> = headers.keys().collect();
+                    names.sort();
+                    names
+                }),
+            )
+            .finish()
+    }
+}
+
+impl RemoteProfile {
+    pub fn normalize(&mut self) {
+        self.id = self.id.trim().to_string();
+        self.name = self.name.trim().to_string();
+        self.base_url = self.base_url.trim().to_string();
+        self.api_key = self
+            .api_key
+            .take()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.default_model = self
+            .default_model
+            .take()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.context_window_override = self
+            .context_window_override
+            .map(|value| value.clamp(512, 1_048_576));
+        if let Some(headers) = self.custom_headers.take() {
+            let mut clean = HashMap::new();
+            for (name, value) in headers {
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                clean.insert(name, value.trim().to_string());
+            }
+            self.custom_headers = (!clean.is_empty()).then_some(clean);
+        }
+    }
 }
 
 /// Normalise an `--n-gpu-layers` profile value. "auto" and -1 both mean "fit
@@ -680,6 +757,20 @@ pub struct AppSettings {
     pub gateway_inject_memory: bool,
     /// Document Vault collections injected into external gateway requests.
     pub gateway_default_rag_collections: Vec<String>,
+    /// Saved Remote Link endpoints. The key is protected by the settings
+    /// file's owner-only mode.
+    #[serde(default)]
+    pub remote_profiles: Vec<RemoteProfile>,
+    /// The Remote Link profile used by the Remote engine.
+    #[serde(default)]
+    pub active_remote_profile_id: Option<String>,
+    /// Connect the active Remote Link when the app starts.
+    #[serde(default)]
+    pub auto_connect_remote_on_startup: bool,
+    /// Runtime-only Remote Link details for the active chat turn. Never
+    /// serialized to settings.json or the webview.
+    #[serde(skip)]
+    pub remote_endpoint: Option<remote::RemoteRuntime>,
     /// Per-launch environment overrides. This is deliberately not serialized:
     /// the benchmark runner puts `JANAS_ATTN=float` and similar target flags on
     /// a cloned AppSettings so a measurement never rewrites saved settings.
@@ -765,6 +856,10 @@ impl Default for AppSettings {
             gateway_auto_switch_models: true,
             gateway_inject_memory: false,
             gateway_default_rag_collections: Vec::new(),
+            remote_profiles: Vec::new(),
+            active_remote_profile_id: None,
+            auto_connect_remote_on_startup: false,
+            remote_endpoint: None,
             launch_env: Vec::new(),
             settings_revision: SETTINGS_REVISION,
         }
@@ -904,6 +999,33 @@ impl AppSettings {
             .filter(|stem| !stem.is_empty())
     }
 
+    /// The `model` value sent in completion payloads: the raw remote model id
+    /// for Remote Link turns, or the local model stem otherwise.
+    pub fn chat_model_name(&self) -> Option<String> {
+        if self.remote_endpoint.is_some() {
+            let model = self.model_path.trim();
+            (!model.is_empty()).then(|| model.to_string())
+        } else {
+            self.model_display_name()
+        }
+    }
+
+    pub fn remote_profile(&self, id: &str) -> Option<&RemoteProfile> {
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        self.remote_profiles
+            .iter()
+            .find(|profile| profile.id == id)
+    }
+
+    pub fn active_remote_profile(&self) -> Option<&RemoteProfile> {
+        self.active_remote_profile_id
+            .as_deref()
+            .and_then(|id| self.remote_profile(id))
+    }
+
     pub fn llama_model_display_name(&self) -> Option<String> {
         Path::new(self.llama_model_path.trim())
             .file_stem()
@@ -962,6 +1084,24 @@ impl AppSettings {
         {
             self.active_bundle_id.clear();
         }
+        // Remote Link profiles: trim values, drop duplicate/blank ids, and keep
+        // the active pointer meaningful.
+        let mut remote_ids = std::collections::HashSet::new();
+        let mut remote_profiles = Vec::new();
+        for mut profile in self.remote_profiles.drain(..) {
+            profile.normalize();
+            if profile.id.is_empty() || !remote_ids.insert(profile.id.clone()) {
+                continue;
+            }
+            remote_profiles.push(profile);
+        }
+        self.remote_profiles = remote_profiles;
+        self.active_remote_profile_id = self
+            .active_remote_profile_id
+            .take()
+            .map(|id| id.trim().to_string())
+            .filter(|id| self.remote_profiles.iter().any(|profile| &profile.id == id));
+        self.remote_endpoint = None;
         self.model_profiles.retain(|_, profile| {
             profile.normalize();
             !profile.model_path.is_empty()
@@ -2603,6 +2743,104 @@ pub fn save_global_default_profile(
     let mut settings = store.get();
     settings.promote_global_profile(&model_path)?;
     store.save(settings)
+}
+
+// ---------------------------------------------------------------------------
+// Remote Link profiles
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn remote_list_profiles(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+) -> Vec<RemoteProfile> {
+    store.get().remote_profiles
+}
+
+#[tauri::command]
+pub fn remote_save_profile(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    mut profile: RemoteProfile,
+) -> AppResult<RemoteProfile> {
+    profile.normalize();
+    profile.base_url = remote::normalize_base_url(&profile.base_url)?;
+    // Validate custom header names and values before saving so a bad header
+    // fails in the editor instead of at connect time.
+    remote::runtime_from_profile(&profile)?;
+    if profile.name.is_empty() {
+        profile.name = reqwest::Url::parse(&profile.base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_else(|| "Remote endpoint".into());
+    }
+    if profile.name.chars().count() > 80 {
+        profile.name = profile.name.chars().take(80).collect();
+    }
+    let mut settings = store.get();
+    if profile.id.is_empty() {
+        profile.id = uuid::Uuid::new_v4().simple().to_string();
+    }
+    match settings
+        .remote_profiles
+        .iter_mut()
+        .find(|existing| existing.id == profile.id)
+    {
+        Some(existing) => *existing = profile.clone(),
+        None => settings.remote_profiles.push(profile.clone()),
+    }
+    let active_still_exists = settings
+        .active_remote_profile_id
+        .as_deref()
+        .and_then(|id| settings.remote_profile(id))
+        .is_some();
+    if !active_still_exists {
+        settings.active_remote_profile_id = Some(profile.id.clone());
+    }
+    store.save(settings)?;
+    Ok(profile)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn remote_delete_profile(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    profile_id: String,
+) -> AppResult<Vec<RemoteProfile>> {
+    let mut settings = store.get();
+    settings
+        .remote_profiles
+        .retain(|profile| profile.id != profile_id.trim());
+    if settings.active_remote_profile_id.as_deref() == Some(profile_id.trim()) {
+        settings.active_remote_profile_id = settings
+            .remote_profiles
+            .first()
+            .map(|profile| profile.id.clone());
+    }
+    let saved = store.save(settings)?;
+    Ok(saved.remote_profiles)
+}
+
+/// Test a profile without saving it. Every HTTP call runs in Rust; the webview
+/// keeps its strict CSP.
+#[tauri::command]
+pub async fn remote_test_connection(
+    mut profile: RemoteProfile,
+) -> AppResult<remote::RemoteTestResult> {
+    profile.normalize();
+    profile.base_url = remote::normalize_base_url(&profile.base_url)?;
+    remote::runtime_from_profile(&profile)?;
+    remote::test_profile(&profile).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn remote_list_models(
+    store: State<'_, std::sync::Arc<SettingsStore>>,
+    profile_id: String,
+) -> AppResult<Vec<remote::RemoteModelInfo>> {
+    let profile = store
+        .get()
+        .remote_profile(&profile_id)
+        .cloned()
+        .ok_or_else(|| AppError::message("That Remote Link profile no longer exists."))?;
+    remote::list_profile_models(&profile).await
 }
 
 #[cfg(test)]

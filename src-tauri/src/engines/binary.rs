@@ -574,11 +574,17 @@ async fn rollback<R: Runtime>(
 }
 
 fn parse_engine_type(raw: &str) -> AppResult<EngineKind> {
-    EngineKind::parse_public(raw).ok_or_else(|| {
+    let kind = EngineKind::parse_public(raw).ok_or_else(|| {
         AppError::message(format!(
             "Unknown engine type \"{raw}\". Use \"llama\" or \"janas\"."
         ))
-    })
+    })?;
+    if kind == EngineKind::Remote {
+        return Err(AppError::message(
+            "Remote Link is an HTTP endpoint, not an installable binary. Configure it with a Remote Link profile instead.",
+        ));
+    }
+    Ok(kind)
 }
 
 pub(crate) fn validate_url(raw: &str) -> AppResult<reqwest::Url> {
@@ -1364,6 +1370,7 @@ fn library_belongs_to(kind: EngineKind, name: &str) -> bool {
     match kind {
         EngineKind::Llama => is_llama_runtime_library(name),
         EngineKind::Janas => is_runtime_library(name),
+        EngineKind::Remote => false,
     }
 }
 

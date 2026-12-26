@@ -10,7 +10,7 @@ export type ViewId =
   | "settings";
 
 export type EngineStatus = "disconnected" | "indexing" | "loading_model" | "ready";
-export type EngineKind = "janas" | "llama";
+export type EngineKind = "janas" | "llama" | "remote";
 
 export interface EngineSnapshot {
   status: EngineStatus;
@@ -42,6 +42,37 @@ export interface ActiveEngineInfo {
   started_at_ms: number;
   /** True when the running build advertises Janas calibration routes. */
   calibration_supported?: boolean;
+  /** Normalized base URL for an active Remote Link (nil for local engines). */
+  base_url?: string | null;
+}
+
+/** One saved Remote Link endpoint. The API key stays in the Rust backend. */
+export interface RemoteProfile {
+  id: string;
+  name: string;
+  base_url: string;
+  api_key: string | null;
+  default_model: string | null;
+  context_window_override: number | null;
+  tls_insecure_skip_verify: boolean;
+  custom_headers: Record<string, string> | null;
+}
+
+export interface RemoteModelInfo {
+  id: string;
+  context_length?: number | null;
+}
+
+export interface RemoteTestResult {
+  base_url: string;
+  models: RemoteModelInfo[];
+  selected_model: string | null;
+  context_window: number | null;
+  health_status: number | null;
+  props_status: number | null;
+  message: string;
+  /** Round-trip wall time measured by the frontend wrapper, in ms. */
+  latency_ms?: number;
 }
 
 /** State returned by Janas's `/janas/calibration` routes. */
@@ -551,6 +582,12 @@ export interface AppSettings {
   gateway_inject_memory: boolean;
   /** Document Vault collections injected into external gateway requests. */
   gateway_default_rag_collections: string[];
+  /** Saved Remote Link endpoints. */
+  remote_profiles: RemoteProfile[];
+  /** Selected Remote Link profile id. */
+  active_remote_profile_id: string | null;
+  /** Reconnect the selected Remote Link on app startup. */
+  auto_connect_remote_on_startup: boolean;
 }
 
 /** State of the local OpenAI-compatible gateway. */
@@ -1660,6 +1697,10 @@ export interface ScheduleEngineConfig {
   engine: EngineKind;
   /** Main model path; empty uses the current settings model for the engine. */
   modelPath: string;
+  /** Remote Link profile id when engine is "remote". */
+  remoteProfileId?: string | null;
+  /** Remote model id override; empty uses the profile default. */
+  remoteModelId?: string | null;
   /** llama.cpp companions; include the settings value to override per task. */
   mmprojPath?: string | null;
   draftPath?: string | null;

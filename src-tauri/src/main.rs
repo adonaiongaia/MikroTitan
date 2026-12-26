@@ -11,6 +11,8 @@ mod converter;
 mod desktop_launcher;
 #[cfg(test)]
 mod dual_engine_harness;
+#[cfg(test)]
+mod remote_link_smoke;
 mod engine;
 mod engines;
 mod error;
@@ -79,6 +81,8 @@ fn save_settings(
     next.default_profile = current.default_profile;
     next.model_presets = current.model_presets;
     next.active_presets = current.active_presets;
+    // Remote Link profiles have their own commands and writer.
+    next.remote_profiles = current.remote_profiles;
     store.save(next)
 }
 
@@ -146,10 +150,11 @@ async fn switch_engine(
     let target = match engine.trim().to_ascii_lowercase().as_str() {
         "janas" | "janas-server" => Some(EngineKind::Janas),
         "llama" | "llama.cpp" | "llamacpp" => Some(EngineKind::Llama),
+        "remote" | "remote-link" | "link" => Some(EngineKind::Remote),
         "none" | "stop" => None,
         other => {
             return Err(AppError::message(format!(
-                "Unknown engine \"{other}\". Use \"janas\", \"llama\", or \"none\"."
+                "Unknown engine \"{other}\". Use \"janas\", \"llama\", \"remote\", or \"none\"."
             )))
         }
     };
@@ -226,9 +231,35 @@ async fn stream_chat(
     request: ChatRequest,
 ) -> AppResult<()> {
     schedules.note_user_activity();
-    let engine = engine.inner().clone();
-    let memory = memory.inner().clone();
-    let knowledge = knowledge.inner().clone();
+    let result = run_stream_chat(
+        &app,
+        engine.inner(),
+        supervisor.inner(),
+        store.inner(),
+        memory.inner(),
+        knowledge.inner(),
+        request,
+    )
+    .await;
+    // A finished turn is recent user activity too, so the scheduled-task
+    // unload rule does not stop an engine the user just finished using.
+    schedules.note_user_activity();
+    result
+}
+
+/// Shared chat entry used by the command and the live smoke harness. The SSE
+/// proxy is provider-neutral; point it at whichever engine the supervisor has
+/// active, and authenticate with that child's launch key so editing the saved
+/// Local API key does not break a running engine.
+pub(crate) async fn run_stream_chat<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    engine: &EngineManager,
+    supervisor: &EngineSupervisor<R>,
+    store: &SettingsStore,
+    memory: &MemoryStore,
+    knowledge: &Arc<KnowledgeStore>,
+    request: ChatRequest,
+) -> AppResult<()> {
     let (active, launch_key) = supervisor
         .active_connection()
         .await
@@ -238,17 +269,15 @@ async fn stream_chat(
         return Err(AppError::EngineNotReady);
     }
 
-    // The existing SSE proxy is provider-neutral. Point it at whichever engine
-    // the supervisor has active, and authenticate with that child's launch key
-    // so editing the saved Local API key does not break a running engine.
-    let config = engines::active_chat_config(&store.get(), &active, &launch_key);
-    let result = engine
-        .stream_chat(&app, &config, &memory, knowledge, request)
-        .await;
-    // A finished turn is recent user activity too, so the scheduled-task
-    // unload rule does not stop an engine the user just finished using.
-    schedules.note_user_activity();
-    result
+    let mut config = engines::active_chat_config(&store.get(), &active, &launch_key);
+    if active.kind == EngineKind::Remote {
+        if let Some(runtime) = supervisor.active_remote() {
+            config.remote_endpoint = Some(runtime);
+        }
+    }
+    engine
+        .stream_chat(app, &config, memory, knowledge.clone(), request)
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -962,6 +991,24 @@ fn main() {
             // The gateway is a local HTTP server that can opt into LAN access.
             // It is managed before the async boot so RunEvent::Exit can always
             // stop it, and it is started here when the user left it enabled.
+            // Optionally reconnect the selected Remote Link on startup before
+            // any local engine is provisioned. The switch path stops nothing
+            // here because no local engine has started yet.
+            let boot_settings = store.get();
+            if boot_settings.auto_connect_remote_on_startup
+                && boot_settings.active_remote_profile().is_some()
+            {
+                let app_for_remote = app.handle().clone();
+                let supervisor_for_remote = supervisor.clone();
+                let store_for_remote = store.clone();
+                tauri::async_runtime::spawn(async move {
+                    let settings = store_for_remote.get();
+                    let _ = supervisor_for_remote
+                        .switch(&app_for_remote, &settings, Some(EngineKind::Remote))
+                        .await;
+                });
+            }
+
             let gateway_manager = Arc::new(gateway::GatewayManager::new());
             app.manage(gateway_manager.clone());
             let gateway_enabled = store.get().gateway_enabled;
@@ -1018,6 +1065,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_settings,
             save_settings,
+            settings::remote_list_profiles,
+            settings::remote_save_profile,
+            settings::remote_delete_profile,
+            settings::remote_test_connection,
+            settings::remote_list_models,
             settings::get_model_profile,
             settings::save_model_profile,
             settings::reset_model_profile,

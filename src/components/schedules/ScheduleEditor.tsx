@@ -3,6 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Loader2, RefreshCw, X } from "lucide-react";
 
 import { usePersistentState } from "../../hooks/usePersistentState";
+import { useRemoteModels } from "../../hooks/useRemoteModels";
 import { useSettings } from "../../hooks/useSettings";
 import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
@@ -239,6 +240,21 @@ export function ScheduleEditor({
   useEffect(() => {
     if (task || !settings) return;
     setDraft((previous) => {
+      if (previous.engineConfig.engine === "remote") {
+        if (previous.engineConfig.remoteProfileId) return previous;
+        const fallback =
+          settings.active_remote_profile_id ??
+          settings.remote_profiles?.[0]?.id ??
+          null;
+        if (!fallback) return previous;
+        return {
+          ...previous,
+          engineConfig: {
+            ...previous.engineConfig,
+            remoteProfileId: fallback,
+          },
+        };
+      }
       if (previous.engineConfig.modelPath) return previous;
       // When settings arrive after the editor opens, pick the engine that
       // already has a model configured instead of leaving Janas empty.
@@ -447,9 +463,35 @@ export function ScheduleEditor({
   };
 
   const changeEngine = (engine: EngineKind) => {
+    if (engine === "remote") {
+      const profiles = settings?.remote_profiles ?? [];
+      const current = draft.engineConfig.remoteProfileId ?? null;
+      const fallback =
+        current && profiles.some((profile) => profile.id === current)
+          ? current
+          : (profiles.find(
+              (profile) => profile.id === settings?.active_remote_profile_id,
+            )?.id ??
+            profiles[0]?.id ??
+            null);
+      updateEngine({
+        engine,
+        modelPath: "",
+        remoteProfileId: fallback,
+        remoteModelId: draft.engineConfig.remoteModelId ?? "",
+        mmprojPath: "",
+        draftPath: "",
+        mtpPath: "",
+        draftMax: null,
+        contextSize: null,
+      });
+      return;
+    }
     const llama = engine === "llama";
     updateEngine({
       engine,
+      remoteProfileId: null,
+      remoteModelId: null,
       modelPath: llama
         ? (settings?.llama_model_path ?? "")
         : (settings?.model_path ?? ""),
@@ -473,6 +515,7 @@ export function ScheduleEditor({
 
   const modelOptions = useMemo(() => {
     const engine = draft.engineConfig.engine;
+    if (engine === "remote") return [];
     const paths: string[] = [];
     const add = (path: string | null | undefined) => {
       if (path && !paths.includes(path)) paths.push(path);
@@ -584,6 +627,13 @@ export function ScheduleEditor({
       setError("The starting prompt cannot be empty.");
       return;
     }
+    if (
+      draft.engineConfig.engine === "remote" &&
+      !draft.engineConfig.remoteProfileId?.trim()
+    ) {
+      setError("Choose a Remote Link profile for this timer.");
+      return;
+    }
     if (draft.scheduleType === "interval" && draft.intervalMinutes < 1) {
       setError("Interval must be at least 1 minute.");
       return;
@@ -645,6 +695,12 @@ export function ScheduleEditor({
       : Math.max(1, draft.intervalMinutes);
   const engineConfig = draft.engineConfig;
   const isLlama = engineConfig.engine === "llama";
+  const isRemote = engineConfig.engine === "remote";
+  const remoteProfiles = settings?.remote_profiles ?? [];
+  const remoteProfileId = engineConfig.remoteProfileId ?? "";
+  const activeRemoteProfile =
+    remoteProfiles.find((profile) => profile.id === remoteProfileId) ?? null;
+  const remoteModels = useRemoteModels(isRemote ? remoteProfileId : null);
   const orphanScopes = draft.mcpToolScopes.filter(
     (scope) => !availableServers.some((server) => server.id === scope.serverId),
   );
@@ -908,8 +964,32 @@ export function ScheduleEditor({
                 >
                   <option value="janas">Janas</option>
                   <option value="llama">llama.cpp</option>
+                  <option value="remote">Remote Link</option>
                 </select>
               </Field>
+              {isRemote ? (
+                <Field label="Remote Link profile">
+                  <select
+                    aria-label="Remote Link profile"
+                    value={remoteProfileId}
+                    onChange={(event) =>
+                      updateEngine({
+                        remoteProfileId: event.target.value || null,
+                      })
+                    }
+                    className={inputClass}
+                  >
+                    {remoteProfiles.length === 0 ? (
+                      <option value="">No saved Link profiles</option>
+                    ) : null}
+                    {remoteProfiles.map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.name}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              ) : (
               <Field label="Model">
                 <select
                   value={engineConfig.modelPath}
@@ -927,7 +1007,46 @@ export function ScheduleEditor({
                   ))}
                 </select>
               </Field>
+              )}
             </div>
+            {isRemote ? (
+              <>
+                <Field label="Model ID override">
+                  <input
+                    type="text"
+                    aria-label="Remote model ID"
+                    list={`schedule-remote-models-${remoteProfileId || "none"}`}
+                    value={engineConfig.remoteModelId ?? ""}
+                    onChange={(event) =>
+                      updateEngine({ remoteModelId: event.target.value })
+                    }
+                    placeholder={
+                      activeRemoteProfile?.default_model ||
+                      "Use profile default model"
+                    }
+                    spellCheck={false}
+                    className={cn(inputClass, "font-mono text-[10.5px]")}
+                  />
+                  <datalist
+                    id={`schedule-remote-models-${remoteProfileId || "none"}`}
+                  >
+                    {remoteModels.map((model) => (
+                      <option key={model.id} value={model.id} />
+                    ))}
+                  </datalist>
+                </Field>
+                <p className="text-[10px] leading-4 text-slate-600">
+                  Empty uses the profile's default model. The Link connects on
+                  demand when the timer fires.
+                </p>
+                {remoteProfiles.length === 0 ? (
+                  <p className="text-[10px] leading-4 text-amber-300/80">
+                    Add a Remote Link profile in Engine Settings → Link first.
+                  </p>
+                ) : null}
+              </>
+            ) : (
+              <>
             {engineConfig.modelPath ? (
               <p className="break-all font-mono text-[10px] leading-4 text-slate-600">
                 {engineConfig.modelPath}
@@ -1017,6 +1136,8 @@ export function ScheduleEditor({
                   className={cn(inputClass, "max-w-[180px]")}
                 />
               </Field>
+            )}
+              </>
             )}
 
             <div className="grid gap-3 sm:grid-cols-4">

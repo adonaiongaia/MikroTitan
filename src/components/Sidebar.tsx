@@ -16,15 +16,16 @@ import {
 } from "lucide-react";
 
 import { cn } from "../lib/cn";
-import { engineLabel } from "../lib/engine-controller";
+import { engineActionLabel, engineLabel } from "../lib/engine-controller";
 import { basename } from "../lib/format";
+import { remoteHostLabel } from "../lib/remoteLink";
 import { shortcutKeys, shortcutLabel } from "../lib/shortcuts";
 import type { EngineController } from "../hooks/useEngine";
 import { useEngineSelection } from "../hooks/useSettings";
 import type { ViewId } from "../types";
 import { Logo } from "./Logo";
 import { Button } from "./ui/Button";
-import { StatusPill } from "./ui/StatusPill";
+import { EngineStatusPill } from "./ui/EngineStatusPill";
 
 interface SidebarProps {
   view: ViewId;
@@ -78,18 +79,30 @@ export function Sidebar({
   // selected engine's configured values instead of falling back to Janas.
   const selection = useEngineSelection();
   const kind = engine.selected;
+  const isRemote = kind === "remote";
   // Only trust the snapshot while it belongs to the selected engine. During a
   // switch the old child is still alive, so use the target's configured model
-  // and port until the new process publishes its own.
-  const launched = engine.active?.kind === kind && snapshot.pid !== null;
+  // and port until the new process publishes its own. A Remote Link has no
+  // pid, so its status carries readiness.
+  const launched =
+    engine.active?.kind === kind &&
+    (isRemote ? snapshot.status !== "disconnected" : snapshot.pid !== null);
   const modelPath =
     (launched ? snapshot.model : "") ||
-    (kind === "llama" ? selection.llamaModel : selection.janasModel);
+    (isRemote
+      ? selection.remoteModel
+      : kind === "llama"
+        ? selection.llamaModel
+        : selection.janasModel);
   const port = launched
     ? snapshot.port
     : kind === "llama"
       ? selection.llamaPort
       : selection.janasPort;
+  const remoteBaseUrl =
+    engine.active?.kind === "remote" && engine.active.base_url
+      ? engine.active.base_url
+      : selection.remoteBaseUrl;
 
   return (
     <aside className="flex w-[248px] shrink-0 flex-col border-r border-white/5 bg-ink-900/50">
@@ -146,14 +159,19 @@ export function Sidebar({
 
       <div className="mt-auto space-y-3 p-3">
         <div className="rounded-2xl border border-white/10 bg-ink-850 p-3.5">
-          <div className="flex items-center justify-between">
-            <StatusPill
+          <div className="flex items-center justify-between gap-2">
+            <EngineStatusPill
+              kind={kind}
               status={snapshot.status}
               detail={snapshot.detail}
+              profileName={selection.remoteProfileName}
+              baseUrl={remoteBaseUrl}
             />
-            <span className="flex items-center gap-1 text-[10px] text-slate-600">
-              <Cpu className="h-3 w-3" />
-              :{port}
+            <span className="flex min-w-0 items-center gap-1 text-[10px] text-slate-600">
+              <Cpu className="h-3 w-3 shrink-0" />
+              <span className="truncate">
+                {isRemote ? remoteHostLabel(remoteBaseUrl) || "remote" : `:${port}`}
+              </span>
             </span>
           </div>
 
@@ -163,10 +181,16 @@ export function Sidebar({
           </p>
           <p className="mt-1.5 truncate text-xs font-medium text-slate-300">
             {modelPath
-              ? basename(modelPath)
-              : kind === "llama"
-                ? "No GGUF selected"
-                : "No model selected"}
+              ? isRemote
+                ? modelPath
+                : basename(modelPath)
+              : isRemote
+                ? selection.remoteProfileName
+                  ? "No model selected"
+                  : "No Link profile"
+                : kind === "llama"
+                  ? "No GGUF selected"
+                  : "No model selected"}
           </p>
           <p className="mt-0.5 line-clamp-2 text-[10px] leading-4 text-slate-600">
             {snapshot.detail}
@@ -203,7 +227,7 @@ export function Sidebar({
               )
             }
           >
-            {running ? "Stop engine" : "Start engine"}
+            {engineActionLabel(kind, running)}
           </Button>
         </div>
 
@@ -223,9 +247,13 @@ export function Sidebar({
         </button>
 
         <p className="px-1 text-[10px] leading-4 text-slate-600">
-          {engine.active?.kind === "llama"
-            ? "llama.cpp runs on this machine. Prompts never leave it."
-            : "janas-server runs on this machine. Prompts never leave it."}
+          {isRemote
+            ? `Remote Link forwards prompts to ${
+                remoteHostLabel(remoteBaseUrl) || "the configured endpoint"
+              }. Prompts leave this machine.`
+            : engine.active?.kind === "llama"
+              ? "llama.cpp runs on this machine. Prompts never leave it."
+              : "janas-server runs on this machine. Prompts never leave it."}
         </p>
       </div>
     </aside>

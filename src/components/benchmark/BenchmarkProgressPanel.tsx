@@ -28,6 +28,14 @@ const PHASE_LABELS: Record<BenchmarkPhase, string> = {
   measuring: "Measuring",
 };
 
+function engineLabel(engine: BenchmarkProgress["engine"]): string {
+  return engine === "janas"
+    ? "Janas"
+    : engine === "llama"
+      ? "llama.cpp"
+      : "Remote Link";
+}
+
 function phaseProgress(progress: BenchmarkProgress | null, maxTokens: number) {
   if (!progress) return null;
   const within =
@@ -49,6 +57,8 @@ export function BenchmarkProgressPanel({
 }: BenchmarkProgressPanelProps) {
   const value = phaseProgress(progress, maxTokens);
   const phase = progress?.phase;
+  const remote = progress?.engine === "remote";
+  const processMetrics = progress && !remote ? progress : null;
 
   return (
     <section className="panel overflow-hidden border-acid-400/20">
@@ -69,7 +79,7 @@ export function BenchmarkProgressPanel({
             </p>
             <p className="truncate text-[10px] text-slate-500">
               {progress
-                ? `Target ${progress.target_index + 1} of ${progress.target_count} · ${progress.engine === "janas" ? "Janas" : "llama.cpp"}`
+                ? `Target ${progress.target_index + 1} of ${progress.target_count} · ${engineLabel(progress.engine)}`
                 : "Stopping the current engine and building the target list."}
             </p>
           </div>
@@ -155,17 +165,25 @@ export function BenchmarkProgressPanel({
           <Metric
             icon={<Cpu className="h-3 w-3" />}
             label="Peak RSS"
-            value={formatBytes(progress?.rss_bytes ?? 0)}
+            value={processMetrics ? formatBytes(processMetrics.rss_bytes) : "—"}
           />
           <Metric
             icon={<HardDrive className="h-3 w-3" />}
             label="SSD read (gen)"
-            value={`${formatBytes(progress?.read_bytes_per_sec ?? 0)}/s`}
+            value={
+              processMetrics
+                ? `${formatBytes(processMetrics.read_bytes_per_sec)}/s`
+                : "—"
+            }
           />
           <Metric
             icon={<HardDrive className="h-3 w-3" />}
             label="Read calls/s"
-            value={Math.round(progress?.read_ops_per_sec ?? 0).toLocaleString()}
+            value={
+              processMetrics
+                ? Math.round(processMetrics.read_ops_per_sec).toLocaleString()
+                : "—"
+            }
           />
         </div>
 
@@ -174,9 +192,9 @@ export function BenchmarkProgressPanel({
             "The previous engine is excluded from every measurement."}
         </p>
         <p className="text-[9.5px] leading-4 text-slate-600">
-          Live tokens are stream deltas. SSD and read-call figures cover
-          generation only: model loading is excluded, and cached reads count as
-          calls but not as SSD bytes.
+          {remote
+            ? "Live tokens are stream deltas. Remote Link targets do not report local process or SSD metrics."
+            : "Live tokens are stream deltas. SSD and read-call figures cover generation only: model loading is excluded, and cached reads count as calls but not as SSD bytes."}
         </p>
       </div>
     </section>

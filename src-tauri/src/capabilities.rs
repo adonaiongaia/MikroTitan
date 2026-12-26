@@ -18,7 +18,7 @@ use tauri::State;
 
 use crate::{
     engine::EngineStatus,
-    engines::{EngineKind, EngineSupervisor},
+    engines::{remote, EngineKind, EngineSupervisor},
     error::AppResult,
     settings::SettingsStore,
 };
@@ -171,11 +171,30 @@ pub async fn get_backend_capabilities(
     supervisor: State<'_, Arc<EngineSupervisor>>,
     store: State<'_, Arc<SettingsStore>>,
 ) -> AppResult<BTreeMap<String, bool>> {
+    backend_capabilities(supervisor.inner(), store.inner()).await
+}
+
+/// Shared capability probe used by the command and the live smoke harness.
+pub(crate) async fn backend_capabilities<R: tauri::Runtime>(
+    supervisor: &EngineSupervisor<R>,
+    store: &SettingsStore,
+) -> AppResult<BTreeMap<String, bool>> {
     let settings = store.get();
     let (active, launch_key) = match supervisor.active_connection().await {
         Some((active, key)) => (Some(active), key),
         None => (None, String::new()),
     };
+    // A Remote Link has no local loopback endpoint. Probe the connected
+    // profile's real URL with its API key, custom headers and TLS setting, or
+    // return the safe defaults when its runtime is unavailable. Never fall
+    // back to the saved local host and port while a Link is active.
+    if let Some(info) = active.as_ref() {
+        if info.kind == EngineKind::Remote {
+            let runtime = supervisor.active_remote();
+            return Ok(remote_capabilities(runtime.as_ref()).await);
+        }
+    }
+
     let host = active
         .as_ref()
         .map(|info| info.host.clone())
@@ -204,6 +223,68 @@ pub async fn get_backend_capabilities(
     }
 
     Ok(capabilities)
+}
+
+/// Capability map for an active Remote Link. A missing runtime or an
+/// unreachable endpoint returns the safe defaults; remote endpoints never
+/// advertise llama.cpp's live LoRA route.
+async fn remote_capabilities(
+    runtime: Option<&remote::RemoteRuntime>,
+) -> BTreeMap<String, bool> {
+    let Some(runtime) = runtime else {
+        return fallback_capabilities();
+    };
+    let mut capabilities = detect_remote_capabilities(runtime)
+        .await
+        .unwrap_or_else(fallback_capabilities);
+    capabilities.insert("supports_live_lora".into(), false);
+    capabilities
+}
+
+/// Probe the connected Remote Link using its canonical base URL (including any
+/// path prefix, HTTPS and Skip TLS Verify), API key, custom headers and
+/// optional custom Authorization override. Root routes use `root_url`, API
+/// routes use `api_url`, so a base such as `https://host/api` probes
+/// `/api/props` and `/api/v1/models` instead of a local `http://host:port`.
+async fn detect_remote_capabilities(
+    runtime: &remote::RemoteRuntime,
+) -> Option<BTreeMap<String, bool>> {
+    let client =
+        remote::build_client_with_connect_timeout(runtime, Duration::from_millis(450)).ok()?;
+    let deadline = Instant::now() + Duration::from_millis(1_800);
+    for (path, overlay) in ENDPOINTS {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let url = if path.starts_with("/v1/") {
+            remote::api_url(&runtime.base_url, path)
+        } else {
+            remote::root_url(&runtime.base_url, path)
+        };
+        let Some(value) = fetch_remote_json(&client, &url, runtime).await else {
+            continue;
+        };
+        if let Some(capabilities) = parse_capabilities(&value, overlay) {
+            return Some(capabilities);
+        }
+    }
+    None
+}
+
+async fn fetch_remote_json(
+    client: &reqwest::Client,
+    url: &str,
+    runtime: &remote::RemoteRuntime,
+) -> Option<Value> {
+    let request = remote::authorize(
+        client.get(url).timeout(Duration::from_millis(700)),
+        runtime,
+    );
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json::<Value>().await.ok()
 }
 
 /// The sampling map, or `None` when no endpoint answered with sampling keys.
@@ -631,5 +712,141 @@ mod tests {
         assert!(capabilities["min_p"]);
         assert!(capabilities["temperature"]);
         server.join().expect("fake engine finished");
+    }
+
+    fn remote_runtime(
+        base_url: &str,
+        api_key: &str,
+        headers: Vec<(String, String)>,
+    ) -> remote::RemoteRuntime {
+        remote::RemoteRuntime {
+            profile_id: "remote-test".into(),
+            profile_name: "Remote test".into(),
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            headers,
+            tls_insecure_skip_verify: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_probe_uses_base_path_bearer_auth_and_custom_headers() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{Arc, Mutex},
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake remote");
+        let port = listener.local_addr().expect("fake remote address").port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_on_server = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            for _ in 0..ENDPOINTS.len() {
+                let (mut stream, _) = listener.accept().expect("accept remote probe");
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).expect("read remote probe");
+                let request = String::from_utf8_lossy(&request[..read]).to_string();
+                seen_on_server.lock().expect("seen lock").push(request.clone());
+                let (status, body) = if request.starts_with("GET /api/v1/models ") {
+                    (
+                        "200 OK",
+                        r#"{"object":"list","data":[{"id":"remote-model","capabilities":{"min_p":true,"temperature":true}}]}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":"unknown"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+
+        let runtime = remote_runtime(
+            &format!("http://127.0.0.1:{port}/api"),
+            "remote-secret",
+            vec![("X-Tenant".into(), "studio".into())],
+        );
+        let capabilities = remote_capabilities(Some(&runtime)).await;
+        assert!(capabilities["min_p"]);
+        assert!(capabilities["temperature"]);
+        assert!(capabilities["top_p"]);
+        assert!(!capabilities["supports_live_lora"]);
+        server.join().expect("fake remote finished");
+
+        let requests = seen.lock().expect("seen lock");
+        assert_eq!(requests.len(), ENDPOINTS.len());
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("GET /api/v1/models ")));
+        for request in requests.iter() {
+            let lower = request.to_ascii_lowercase();
+            assert!(lower.contains("authorization: bearer remote-secret"));
+            assert!(lower.contains("x-tenant: studio"));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_probe_prefers_a_custom_authorization_header() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            sync::{Arc, Mutex},
+        };
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fake remote");
+        let port = listener.local_addr().expect("fake remote address").port();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen_on_server = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept remote probe");
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).expect("read remote probe");
+            let request = String::from_utf8_lossy(&request[..read]).to_string();
+            *seen_on_server.lock().expect("seen lock") = request.clone();
+            let body = r#"{"default_generation_settings":{"temperature":0.7,"top_p":0.9,"min_p":null}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        let runtime = remote_runtime(
+            &format!("http://127.0.0.1:{port}/api"),
+            "remote-secret",
+            vec![("Authorization".into(), "Bearer custom-tenant".into())],
+        );
+        let capabilities = remote_capabilities(Some(&runtime)).await;
+        assert!(capabilities["temperature"]);
+        assert!(capabilities["top_p"]);
+        assert!(!capabilities["min_p"]);
+        assert!(!capabilities["supports_live_lora"]);
+        server.join().expect("fake remote finished");
+
+        let request = seen.lock().expect("seen lock").clone();
+        assert!(request.starts_with("GET /api/props "));
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("authorization: bearer custom-tenant"));
+        assert!(!lower.contains("remote-secret"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_unreachable_remote_runtime_returns_safe_defaults() {
+        let missing = remote_capabilities(None).await;
+        assert_eq!(missing, fallback_capabilities());
+        assert!(!missing["min_p"]);
+        assert!(missing["temperature"]);
+        assert!(!missing["supports_live_lora"]);
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind probe port");
+        let port = listener.local_addr().expect("probe address").port();
+        drop(listener);
+        let runtime = remote_runtime(&format!("http://127.0.0.1:{port}"), "", Vec::new());
+        let unreachable = remote_capabilities(Some(&runtime)).await;
+        assert_eq!(unreachable, fallback_capabilities());
+        assert!(!unreachable["supports_live_lora"]);
     }
 }

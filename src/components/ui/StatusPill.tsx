@@ -38,10 +38,17 @@ const META: Record<
 interface StatusPillProps {
   status: EngineStatus;
   detail?: string;
+  /** Override the default status word, for example with the Link target. */
+  label?: string;
   className?: string;
 }
 
-export function StatusPill({ status, detail, className }: StatusPillProps) {
+export function StatusPill({
+  status,
+  detail,
+  label,
+  className,
+}: StatusPillProps) {
   const meta = META[status];
   const active = status === "indexing" || status === "loading_model";
   return (
@@ -66,7 +73,7 @@ export function StatusPill({ status, detail, className }: StatusPillProps) {
         ) : null}
         <span className={cn("relative h-1.5 w-1.5 rounded-full", meta.dot)} />
       </span>
-      {meta.label}
+      {label ?? meta.label}
     </span>
   );
 }

@@ -10,6 +10,7 @@ import type {
 export const ENGINE_LABELS: Record<EngineKind, string> = {
   janas: "Janas",
   llama: "llama.cpp",
+  remote: "Link",
 };
 
 export function engineLabel(
@@ -17,6 +18,15 @@ export function engineLabel(
   fallback = "No engine",
 ): string {
   return kind ? ENGINE_LABELS[kind] : fallback;
+}
+
+/** Label for the main engine control in the header, sidebar and chat notice. */
+export function engineActionLabel(
+  selected: EngineKind,
+  running: boolean,
+): string {
+  if (selected === "remote") return running ? "Disconnect" : "Connect";
+  return running ? "Stop engine" : "Start engine";
 }
 
 /**
@@ -30,7 +40,14 @@ export function selectedLaunch(
   active: ActiveEngineInfo | null,
   snapshot: EngineSnapshot,
 ): ActiveEngineInfo | null {
-  return active?.kind === selected && snapshot.pid !== null ? active : null;
+  if (!active || active.kind !== selected) return null;
+  // A Remote Link has no child process, so its snapshot keeps pid null while
+  // it is connected; readiness is carried by the status instead.
+  const running =
+    selected === "remote"
+      ? snapshot.status !== "disconnected"
+      : snapshot.pid !== null;
+  return running ? active : null;
 }
 
 /** The sampling block the Rust proxy forwards to either engine. Both engines

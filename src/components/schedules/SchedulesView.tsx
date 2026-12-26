@@ -39,6 +39,10 @@ function basename(path: string): string {
 }
 
 function engineLabel(task: ScheduledTask): string {
+  if (task.engineConfig.engine === "remote") {
+    const model = task.engineConfig.remoteModelId?.trim();
+    return `Remote Link · ${model || "profile model"}`;
+  }
   const engine = task.engineConfig.engine === "llama" ? "llama.cpp" : "Janas";
   const model = task.engineConfig.modelPath
     ? basename(task.engineConfig.modelPath)

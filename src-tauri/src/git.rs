@@ -26,7 +26,7 @@ use tokio::process::Command;
 
 use crate::{
     engine::EngineStatus,
-    engines::EngineSupervisor,
+    engines::{remote, EngineKind, EngineSupervisor},
     error::{AppError, AppResult},
 };
 
@@ -1278,12 +1278,32 @@ pub async fn draft_commit_message(
         return Err(AppError::EngineNotReady);
     }
 
+    let is_remote = active.kind == EngineKind::Remote;
+    let remote_runtime = if is_remote {
+        supervisor.active_remote()
+    } else {
+        None
+    };
+    let base_url = if is_remote {
+        remote_runtime
+            .as_ref()
+            .map(|runtime| runtime.base_url.clone())
+            .or_else(|| active.base_url.clone())
+            .unwrap_or_else(|| format!("http://{}:{}", active.host, active.port))
+    } else {
+        format!("http://{}:{}", active.host, active.port)
+    };
+    let model = if is_remote {
+        active.model.trim().to_string()
+    } else {
+        active.model.clone()
+    };
     request_commit_subject(
-        &active.host,
-        active.port,
+        &base_url,
         &launch_key,
-        &active.model,
+        &model,
         &diff,
+        remote_runtime.as_ref(),
     )
     .await
 }
@@ -1291,11 +1311,11 @@ pub async fn draft_commit_message(
 /// One non-streaming completion against the engine. It takes plain values, not
 /// the supervisor, so the fake-engine test can call it directly.
 async fn request_commit_subject(
-    host: &str,
-    port: u16,
+    base_url: &str,
     api_key: &str,
     model: &str,
     diff: &str,
+    remote_runtime: Option<&remote::RemoteRuntime>,
 ) -> AppResult<String> {
     let body = serde_json::json!({
         "model": model,
@@ -1317,40 +1337,53 @@ async fn request_commit_subject(
         "max_tokens": COMMIT_MESSAGE_MAX_TOKENS,
         "stream": false
     });
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(3))
+    let client = match remote_runtime {
+        Some(runtime) => remote::build_chat_client(runtime)?,
+        None => reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(60))
+            .no_proxy()
+            .build()
+            .map_err(|error| AppError::message(format!("Could not prepare the request: {error}")))?,
+    };
+    let url = remote::chat_completions_url(base_url);
+    let mut request = client
+        .post(url)
         .timeout(Duration::from_secs(60))
-        .no_proxy()
-        .build()
-        .map_err(|error| AppError::message(format!("Could not prepare the request: {error}")))?;
-    let url = format!("http://{host}:{port}/v1/chat/completions");
-    let mut request = client.post(url).json(&body);
-    if !api_key.trim().is_empty() {
+        .json(&body);
+    if let Some(runtime) = remote_runtime {
+        request = remote::authorize(request, runtime);
+    } else if !api_key.trim().is_empty() {
         request = request.bearer_auth(api_key.trim());
     }
+    let label = if remote_runtime.is_some() {
+        "remote model"
+    } else {
+        "local model"
+    };
     let response = request
         .send()
         .await
-        .map_err(|error| AppError::message(format!("The local model did not answer: {error}")))?;
+        .map_err(|error| AppError::message(format!("The {label} did not answer: {error}")))?;
     if !response.status().is_success() {
         return Err(AppError::message(format!(
-            "The local model returned HTTP {}.",
+            "The {label} returned HTTP {}.",
             response.status().as_u16()
         )));
     }
     let value: serde_json::Value = response
         .json()
         .await
-        .map_err(|error| AppError::message(format!("The local model sent an invalid reply: {error}")))?;
+        .map_err(|error| AppError::message(format!("The {label} sent an invalid reply: {error}")))?;
     let content = value
         .pointer("/choices/0/message/content")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
     let subject = clean_commit_subject(content);
     if subject.is_empty() {
-        return Err(AppError::message(
-            "The local model returned an empty message. Write one yourself.",
-        ));
+        return Err(AppError::message(format!(
+            "The {label} returned an empty message. Write one yourself."
+        )));
     }
     Ok(subject)
 }
@@ -1976,11 +2009,11 @@ mod tests {
         assert!(ready, "the fake engine did not start");
 
         let subject = request_commit_subject(
-            "127.0.0.1",
-            port,
+            &format!("http://127.0.0.1:{port}"),
             "",
             "fake-model",
             "diff --git a/x.txt b/x.txt\n+one\n",
+            None,
         )
         .await;
         let _ = child.kill();

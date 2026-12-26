@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Gauge, Plus, Trash2 } from "lucide-react";
+import { Gauge, Link2, Plus, Trash2 } from "lucide-react";
 
+import { useRemoteModels } from "../../hooks/useRemoteModels";
+import { useSettings } from "../../hooks/useSettings";
 import { Button } from "../ui/Button";
 import { AUTO_GPU_LAYERS, GpuOffloadControl } from "../ui/GpuOffloadControl";
 import { Toggle } from "../ui/Toggle";
 import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
 import { formatBytes, uid } from "../../lib/format";
+import { activeRemoteProfile } from "../../lib/remoteLink";
 import type { LibraryModel } from "../../types";
 import type {
   BenchmarkEngine,
@@ -31,7 +34,11 @@ function engineFor(path: string): BenchmarkEngine {
 }
 
 function engineName(engine: BenchmarkEngine): string {
-  return engine === "janas" ? "Janas" : "llama.cpp";
+  return engine === "janas"
+    ? "Janas"
+    : engine === "llama"
+      ? "llama.cpp"
+      : "Remote Link";
 }
 
 function targetFor(model: LibraryModel): BenchmarkTarget {
@@ -46,6 +53,58 @@ function targetFor(model: LibraryModel): BenchmarkTarget {
     gpu_layers: AUTO_GPU_LAYERS,
     extra_flags: "",
   };
+}
+
+/** Default Link target label names the profile and the model it will run. */
+function linkTargetLabel(
+  profileName: string | null | undefined,
+  modelId: string | null | undefined,
+): string {
+  const name = profileName?.trim() || "Remote Link";
+  const model = modelId?.trim();
+  return model ? `${name} · ${model}` : `${name} (Link)`;
+}
+
+/** True while the label is still the generated Link target label. */
+function isAutoLinkTargetLabel(
+  label: string,
+  profileName: string | null | undefined,
+): boolean {
+  const name = profileName?.trim() || "Remote Link";
+  return label.trim() === `${name} (Link)` || label.startsWith(`${name} · `);
+}
+
+function uniqueLinkTargetLabel(
+  targets: BenchmarkTarget[],
+  targetId: string,
+  base: string,
+): string {
+  let label = base;
+  let suffix = 2;
+  while (
+    targets.some((target) => target.id !== targetId && target.label === label)
+  ) {
+    label = `${base} (${suffix})`;
+    suffix += 1;
+  }
+  return label;
+}
+
+function RemoteModelDatalist({
+  profileId,
+  listId,
+}: {
+  profileId: string | null | undefined;
+  listId: string;
+}) {
+  const models = useRemoteModels(profileId);
+  return (
+    <datalist id={listId}>
+      {models.map((model) => (
+        <option key={model.id} value={model.id} />
+      ))}
+    </datalist>
+  );
 }
 
 export function BenchmarkConfigurator({
@@ -66,6 +125,9 @@ export function BenchmarkConfigurator({
   const [warmup, setWarmup] = useState(false);
   const initializedTargets = useRef(false);
   const initializedPreset = useRef(false);
+  const { settings } = useSettings();
+  const remoteProfiles = settings?.remote_profiles ?? [];
+  const activeRemote = activeRemoteProfile(settings);
 
   useEffect(() => {
     let disposed = false;
@@ -143,6 +205,33 @@ export function BenchmarkConfigurator({
     ]);
   };
 
+  const addRemoteTarget = () => {
+    if (targets.length >= 4) return;
+    const profile = activeRemote ?? remoteProfiles[0] ?? null;
+    const id = `target-${uid()}`;
+    const label = uniqueLinkTargetLabel(
+      targets,
+      id,
+      linkTargetLabel(profile?.name, profile?.default_model),
+    );
+    setTargets((current) => [
+      ...current,
+      {
+        id,
+        label,
+        engine: "remote",
+        model_path: "",
+        // 0 lets the backend use the profile's resolved context; 512 or more
+        // overrides it for this target.
+        ctx_size: 0,
+        gpu_layers: 0,
+        extra_flags: "",
+        remote_profile_id: profile?.id ?? null,
+        remote_model_id: "",
+      },
+    ]);
+  };
+
   const removeTarget = (index: number) => {
     if (targets.length <= 2) return;
     setTargets((current) => current.filter((_, position) => position !== index));
@@ -162,9 +251,13 @@ export function BenchmarkConfigurator({
     setStructured(preset.structured);
   };
 
+  const targetReady = (target: BenchmarkTarget) =>
+    target.engine === "remote"
+      ? Boolean(target.remote_profile_id?.trim())
+      : target.model_path.trim().length > 0;
   const ready =
     targets.length >= 2 &&
-    targets.every((target) => target.model_path.trim().length > 0) &&
+    targets.every(targetReady) &&
     prompt.trim().length > 0 &&
     maxTokens > 0;
 
@@ -180,11 +273,28 @@ export function BenchmarkConfigurator({
       structured,
     };
     void onStart(
-      targets.map((target, index) => ({
-        ...target,
-        label: target.label.trim() || `Target ${index + 1}`,
-        extra_flags: target.extra_flags.trim(),
-      })),
+      targets.map((target, index) => {
+        const label = target.label.trim() || `Target ${index + 1}`;
+        if (target.engine === "remote") {
+          return {
+            ...target,
+            label,
+            model_path: "",
+            extra_flags: "",
+            gpu_layers: 0,
+            ctx_size: target.ctx_size >= 512 ? target.ctx_size : 0,
+            remote_profile_id: target.remote_profile_id ?? null,
+            remote_model_id: target.remote_model_id?.trim() || null,
+          };
+        }
+        return {
+          ...target,
+          label,
+          extra_flags: target.extra_flags.trim(),
+          remote_profile_id: null,
+          remote_model_id: null,
+        };
+      }),
       workload,
       warmup,
     );
@@ -235,7 +345,9 @@ export function BenchmarkConfigurator({
                     "rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase tracking-[0.12em]",
                     target.engine === "janas"
                       ? "border-acid-400/25 bg-acid-400/10 text-acid-300"
-                      : "border-sky-400/25 bg-sky-400/10 text-sky-300",
+                      : target.engine === "llama"
+                        ? "border-sky-400/25 bg-sky-400/10 text-sky-300"
+                        : "border-violet-400/25 bg-violet-400/10 text-violet-300",
                   )}
                 >
                   {engineName(target.engine)}
@@ -264,6 +376,128 @@ export function BenchmarkConfigurator({
                   }
                 />
               </label>
+              {target.engine === "remote" ? (
+                <>
+                  <label className="block min-w-0">
+                    <span className="label">Remote Link profile</span>
+                    <select
+                      className="field mt-1.5"
+                      aria-label={`Target ${index + 1} Remote Link profile`}
+                      value={target.remote_profile_id ?? ""}
+                      disabled={running}
+                      onChange={(event) => {
+                        const profileId = event.target.value || null;
+                        const previousProfile = remoteProfiles.find(
+                          (profile) => profile.id === target.remote_profile_id,
+                        );
+                        const nextProfile = remoteProfiles.find(
+                          (profile) => profile.id === profileId,
+                        );
+                        const patch: Partial<BenchmarkTarget> = {
+                          remote_profile_id: profileId,
+                        };
+                        if (
+                          previousProfile &&
+                          nextProfile &&
+                          isAutoLinkTargetLabel(
+                            target.label,
+                            previousProfile.name,
+                          )
+                        ) {
+                          patch.label = uniqueLinkTargetLabel(
+                            targets,
+                            target.id,
+                            linkTargetLabel(
+                              nextProfile.name,
+                              target.remote_model_id ||
+                                nextProfile.default_model,
+                            ),
+                          );
+                        }
+                        updateTarget(index, patch);
+                      }}
+                    >
+                      {remoteProfiles.length === 0 ? (
+                        <option value="">No saved Link profiles</option>
+                      ) : null}
+                      {remoteProfiles.map((profile) => (
+                        <option key={profile.id} value={profile.id}>
+                          {profile.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block min-w-0">
+                    <span className="label">Model ID override</span>
+                    <input
+                      className="field mt-1.5 font-mono text-[11px]"
+                      aria-label={`Target ${index + 1} remote model ID`}
+                      list={`bench-remote-models-${target.id}`}
+                      value={target.remote_model_id ?? ""}
+                      disabled={running}
+                      placeholder={
+                        remoteProfiles.find(
+                          (profile) => profile.id === target.remote_profile_id,
+                        )?.default_model || "Use profile default model"
+                      }
+                      spellCheck={false}
+                      onChange={(event) => {
+                        const modelId = event.target.value;
+                        const profile = remoteProfiles.find(
+                          (candidate) =>
+                            candidate.id === target.remote_profile_id,
+                        );
+                        const patch: Partial<BenchmarkTarget> = {
+                          remote_model_id: modelId,
+                        };
+                        if (
+                          profile &&
+                          isAutoLinkTargetLabel(target.label, profile.name)
+                        ) {
+                          patch.label = uniqueLinkTargetLabel(
+                            targets,
+                            target.id,
+                            linkTargetLabel(
+                              profile.name,
+                              modelId || profile.default_model,
+                            ),
+                          );
+                        }
+                        updateTarget(index, patch);
+                      }}
+                    />
+                    <RemoteModelDatalist
+                      profileId={target.remote_profile_id}
+                      listId={`bench-remote-models-${target.id}`}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="label">Context window</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1_048_576}
+                      step={512}
+                      className="field mt-1.5 font-mono"
+                      value={target.ctx_size}
+                      disabled={running}
+                      onChange={(event) =>
+                        updateTarget(index, {
+                          ctx_size: Number(event.target.value),
+                        })
+                      }
+                    />
+                    <span className="mt-1 block text-[10px] leading-4 text-slate-600">
+                      0 uses the profile context; 512 or more overrides it.
+                    </span>
+                  </label>
+                  <p className="self-center text-[10px] leading-4 text-slate-600">
+                    Runs on the remote endpoint. GPU layers and extra flags do
+                    not apply.
+                  </p>
+                </>
+              ) : (
+                <>
               <label className="block min-w-0">
                 <span className="label">Model</span>
                 <select
@@ -347,19 +581,39 @@ export function BenchmarkConfigurator({
                   for this launch only.
                 </span>
               </label>
+                </>
+              )}
             </div>
           </div>
         ))}
 
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={addTarget}
-          disabled={running || targets.length >= 4 || models.length === 0}
-          icon={<Plus className="h-3.5 w-3.5" />}
-        >
-          Add target
-        </Button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={addTarget}
+            disabled={running || targets.length >= 4 || models.length === 0}
+            icon={<Plus className="h-3.5 w-3.5" />}
+          >
+            Add target
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={addRemoteTarget}
+            disabled={
+              running || targets.length >= 4 || remoteProfiles.length === 0
+            }
+            icon={<Link2 className="h-3.5 w-3.5" />}
+            title={
+              remoteProfiles.length === 0
+                ? "Add a Remote Link profile in Engine Settings → Link first"
+                : "Add a Remote Link benchmark target"
+            }
+          >
+            Add Link target
+          </Button>
+        </div>
       </div>
 
       <div className="mt-5 border-t border-white/5 pt-4">
@@ -476,7 +730,8 @@ export function BenchmarkConfigurator({
         </Button>
         {!ready ? (
           <p className="mt-2 text-center text-[10px] text-slate-600">
-            Choose at least two models and a non-empty prompt to start.
+            Choose at least two models or Link targets and a non-empty prompt
+            to start.
           </p>
         ) : null}
       </div>

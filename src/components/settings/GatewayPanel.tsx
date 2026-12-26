@@ -347,7 +347,11 @@ client = OpenAI(base_url="${apiBase}", api_key="${apiKey}")
             ) : null}
             {status?.active_engine ? (
               <span>
-                Engine: {status.active_engine === "llama" ? "llama.cpp" : "Janas"}
+                Engine: {status.active_engine === "llama"
+                  ? "llama.cpp"
+                  : status.active_engine === "remote"
+                    ? "Remote"
+                    : "Janas"}
               </span>
             ) : null}
             {status?.active_model ? (

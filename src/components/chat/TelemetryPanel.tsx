@@ -4,18 +4,33 @@ import {
   ChevronDown,
   ChevronUp,
   Cpu,
+  Globe,
   HardDrive,
   Layers,
   Loader2,
   Play,
+  Timer,
   Zap,
 } from "lucide-react";
 
 import { cn } from "../../lib/cn";
 import { formatBytes } from "../../lib/format";
-import type { StorageBenchmark, Telemetry } from "../../types";
+import type { EngineStatus, StorageBenchmark, Telemetry } from "../../types";
 import { useTelemetry, type TelemetryPoint } from "../../hooks/useTelemetry";
 import { Button } from "../ui/Button";
+
+/** Remote Link metrics derived from the chat stream, in place of local
+ * process sampling (a remote endpoint exposes no PID or hardware counters). */
+export interface RemoteTelemetry {
+  connected: boolean;
+  profileName: string | null;
+  endpointHost: string;
+  modelName: string;
+  latencyMs: number | null;
+  promptTps: number | null;
+  replyTps: number | null;
+  status: EngineStatus;
+}
 
 interface TelemetryPanelProps {
   collapsed: boolean;
@@ -29,6 +44,14 @@ interface TelemetryPanelProps {
   onBenchmark: () => void;
   tokensGenerated: number;
   streaming: boolean;
+  /** Present in Link mode; replaces local process and hardware cards. */
+  remote?: RemoteTelemetry | null;
+}
+
+function formatTps(value: number | null): string {
+  return value === null || !Number.isFinite(value)
+    ? "—"
+    : `${value.toFixed(1)} tok/s`;
 }
 
 export function TelemetryPanel({
@@ -42,15 +65,152 @@ export function TelemetryPanel({
   onBenchmark,
   tokensGenerated,
   streaming,
+  remote = null,
 }: TelemetryPanelProps) {
   // Sampling lives here so the once-a-second update repaints the panel, not the
-  // whole chat transcript above it.
-  const { telemetry, history } = useTelemetry(pid, true, modelPath);
+  // whole chat transcript above it. Link mode has no local pid to sample.
+  const isRemote = remote !== null;
+  const { telemetry, history } = useTelemetry(
+    isRemote ? null : pid,
+    !isRemote,
+    isRemote ? "" : modelPath,
+  );
   const ramBytes = Math.min(
     telemetry.model_bytes,
     Math.round(telemetry.resident_ratio * telemetry.model_bytes),
   );
   const diskBytes = Math.max(0, telemetry.model_bytes - ramBytes);
+
+  if (remote) {
+    if (collapsed) {
+      return (
+        <div className="flex h-9 shrink-0 items-center gap-3 border-t border-white/5 bg-ink-900/60 px-4">
+          <Globe className="h-3.5 w-3.5 text-slate-500" />
+          <span className="text-[9px] uppercase tracking-[0.18em] text-slate-600">
+            remote telemetry
+          </span>
+          <span className="truncate font-mono text-[10px] text-slate-500">
+            {remote.endpointHost || "No endpoint"}
+          </span>
+          <span className="font-mono text-[10px] text-slate-600">
+            {remote.latencyMs !== null ? `${remote.latencyMs} ms` : "—"}
+          </span>
+          <button
+            type="button"
+            onClick={onToggle}
+            className="ml-auto flex items-center gap-1 text-[10px] text-slate-500 transition hover:text-slate-200"
+          >
+            <ChevronUp className="h-3 w-3" />
+            Show
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div className="shrink-0 border-t border-white/5 bg-ink-900/60">
+        <div className="flex h-9 items-center gap-3 px-4">
+          <Globe className="h-3.5 w-3.5 text-acid-400/80" />
+          <span className="text-[9px] font-semibold uppercase tracking-[0.18em] text-slate-400">
+            remote telemetry
+          </span>
+          <span className="truncate text-[9px] text-slate-600">
+            {remote.connected ? "Linked" : "Disconnected"} ·{" "}
+            {remote.profileName || "Remote Link"} ·{" "}
+            {remote.endpointHost || "—"} · {remote.modelName || "—"}
+          </span>
+          <button
+            type="button"
+            onClick={onToggle}
+            className="ml-auto flex shrink-0 items-center gap-1 text-[10px] text-slate-500 transition hover:text-slate-200"
+          >
+            <ChevronDown className="h-3 w-3" />
+            Hide
+          </button>
+        </div>
+
+        <div className="max-h-[248px] overflow-y-auto px-4 pb-3">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(200px,100%),1fr))] gap-2">
+            <RemoteCard
+              icon={<Timer className="h-3 w-3" />}
+              title="Remote latency"
+            >
+              <div className="mt-1 flex items-baseline gap-1.5">
+                <span className="font-mono text-base font-semibold text-acid-200">
+                  {remote.latencyMs !== null
+                    ? `${remote.latencyMs} ms`
+                    : "—"}
+                </span>
+              </div>
+              <p className="mt-1 text-[8px] text-slate-700">
+                {remote.connected
+                  ? "Time to first token for the last reply"
+                  : "Connect a Link profile to measure"}
+              </p>
+            </RemoteCard>
+
+            <RemoteCard
+              icon={<Zap className="h-3 w-3" />}
+              title="Remote throughput"
+            >
+              <div className="mt-1 space-y-0.5 font-mono text-[10px] text-slate-300">
+                <p className="flex justify-between gap-2">
+                  <span className="text-[9px] text-slate-500">
+                    Prompt read
+                  </span>
+                  <span>{formatTps(remote.promptTps)}</span>
+                </p>
+                <p className="flex justify-between gap-2">
+                  <span className="text-[9px] text-slate-500">
+                    Reply write
+                  </span>
+                  <span>{formatTps(remote.replyTps)}</span>
+                </p>
+              </div>
+              <p className="mt-1 text-[8px] text-slate-700">
+                Derived from the last stream's token usage
+              </p>
+            </RemoteCard>
+
+            <RemoteCard
+              icon={<Globe className="h-3 w-3" />}
+              title="Endpoint host"
+            >
+              <p
+                className="mt-1 truncate font-mono text-sm font-semibold text-sky-200"
+                title={remote.endpointHost || undefined}
+              >
+                {remote.endpointHost || "—"}
+              </p>
+              <p className="mt-1 truncate text-[8px] text-slate-700">
+                {remote.profileName || "Remote Link"} · {remote.status}
+              </p>
+            </RemoteCard>
+
+            <RemoteCard
+              icon={<Cpu className="h-3 w-3" />}
+              title="Local hardware"
+            >
+              <div className="mt-1 space-y-0.5 font-mono text-[9px] text-slate-500">
+                <p className="flex justify-between gap-2">
+                  <span>RAM</span>
+                  <span className="text-slate-400">N/A (Remote)</span>
+                </p>
+                <p className="flex justify-between gap-2">
+                  <span>VRAM</span>
+                  <span className="text-slate-400">N/A (Remote)</span>
+                </p>
+                <p className="flex justify-between gap-2">
+                  <span>Disk</span>
+                  <span className="text-slate-400">N/A (Remote)</span>
+                </p>
+              </div>
+            </RemoteCard>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (collapsed) {
     return (
@@ -142,6 +302,23 @@ export function TelemetryPanel({
           </Button>
         </div>
       </div>
+    </div>
+  );
+}
+
+function RemoteCard({
+  icon,
+  title,
+  children,
+}: {
+  icon: React.ReactNode;
+  title: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="rounded-xl border border-white/5 bg-ink-950/50 px-3 py-2">
+      <CardTitle icon={icon}>{title}</CardTitle>
+      {children}
     </div>
   );
 }

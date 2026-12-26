@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::oneshot;
 
 use crate::{
+    engines::remote::{self, REMOTE_STREAM_IDLE_TIMEOUT_SECS},
     error::{AppError, AppResult},
     mcp::{McpActivityEvent, McpRuntime, McpServerSpec},
     memory::{tool_result_json, MemoryStore},
@@ -593,9 +594,9 @@ impl EngineManager {
         }
     }
 
-    pub async fn stream_chat(
+    pub async fn stream_chat<R: Runtime>(
         &self,
-        app: &AppHandle,
+        app: &AppHandle<R>,
         settings: &AppSettings,
         memory: &MemoryStore,
         knowledge: Arc<KnowledgeStore>,
@@ -668,7 +669,29 @@ impl EngineManager {
             }
         }
 
-        let url = format!("{}/v1/chat/completions", settings.base_url());
+        let remote_endpoint = settings.remote_endpoint.as_ref();
+        let is_remote = remote_endpoint.is_some();
+        let url = match remote_endpoint {
+            Some(remote) => remote::chat_completions_url(&remote.base_url),
+            None => format!("{}/v1/chat/completions", settings.base_url()),
+        };
+        // Remote Link traffic uses its own client so the 10 second connect
+        // timeout, custom headers and self-signed TLS option follow the
+        // profile. Local engines keep the shared loopback client.
+        let http = match remote_endpoint {
+            Some(remote) => remote::build_chat_client(remote)?,
+            None => self.http.clone(),
+        };
+        let first_token_timeout_secs = if is_remote {
+            REMOTE_STREAM_IDLE_TIMEOUT_SECS
+        } else {
+            CHAT_FIRST_TOKEN_TIMEOUT_SECS
+        };
+        let idle_timeout_secs = if is_remote {
+            REMOTE_STREAM_IDLE_TIMEOUT_SECS
+        } else {
+            CHAT_IDLE_TIMEOUT_SECS
+        };
         let cancel = self.register_chat(&request.request_id);
         self.active_chats.fetch_add(1, Ordering::SeqCst);
         let _activity = ChatActivityGuard(&self.active_chats);
@@ -921,7 +944,7 @@ impl EngineManager {
         // forever.
         loop {
             let mut body = serde_json::json!({
-                "model": settings.model_display_name().unwrap_or_else(|| "janas".into()),
+                "model": settings.chat_model_name().unwrap_or_else(|| "janas".into()),
                 "messages": &messages,
                 "temperature": request.temperature.clamp(0.0, 2.0),
                 "top_p": request.top_p.clamp(0.001, 1.0),
@@ -931,27 +954,35 @@ impl EngineManager {
                 "tool_choice": "auto",
                 "parallel_tool_calls": false,
             });
-            if let Some(top_k) = request.top_k {
-                body["top_k"] = serde_json::json!(top_k.clamp(1, 100));
-            }
             if let Some(max_tokens) = request.max_tokens.filter(|value| *value > 0) {
                 body["max_tokens"] = serde_json::json!(max_tokens);
             }
-            if let Some(min_p) = request.min_p.filter(|value| *value > 0.0) {
-                body["min_p"] = serde_json::json!(min_p.clamp(0.0, 1.0));
-            }
-            if let Some(penalty) = request.repeat_penalty.filter(|value| *value > 0.0) {
-                body["repeat_penalty"] = serde_json::json!(penalty.clamp(0.1, 4.0));
+            // `top_k`, `min_p`, `repeat_penalty` and the Jinja template kwarg
+            // are llama.cpp/Janas sampling extensions. Strict OpenAI-compatible
+            // cloud providers reject unknown fields with HTTP 400, so Remote
+            // Link payloads omit them entirely.
+            if !is_remote {
+                if let Some(top_k) = request.top_k {
+                    body["top_k"] = serde_json::json!(top_k.clamp(1, 100));
+                }
+                if let Some(min_p) = request.min_p.filter(|value| *value > 0.0) {
+                    body["min_p"] = serde_json::json!(min_p.clamp(0.0, 1.0));
+                }
+                if let Some(penalty) = request.repeat_penalty.filter(|value| *value > 0.0) {
+                    body["repeat_penalty"] = serde_json::json!(penalty.clamp(0.1, 4.0));
+                }
+                if let Some(thinking) = request.thinking {
+                    body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": thinking });
+                }
             }
             if request.structured {
                 body["response_format"] = serde_json::json!({ "type": "json_object" });
             }
-            if let Some(thinking) = request.thinking {
-                body["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": thinking });
-            }
 
-            let mut builder = self.http.post(&url).json(&body);
-            if !settings.api_key.trim().is_empty() {
+            let mut builder = http.post(&url).json(&body);
+            if let Some(remote) = remote_endpoint {
+                builder = remote::authorize(builder, remote);
+            } else if !settings.api_key.trim().is_empty() {
                 builder = builder.bearer_auth(settings.api_key.trim());
             }
 
@@ -975,15 +1006,22 @@ impl EngineManager {
                             "The inference engine did not respond within {CHAT_RESPONSE_TIMEOUT_SECS}s, so the turn was stopped. Check the engine log or restart the engine."
                         ),
                     );
+                    if is_remote {
+                        notify_remote_lost(app, "The remote endpoint timed out before it answered.").await;
+                    }
                     self.clear_cancelled(&request.request_id);
                     return Ok(());
                 }
                 Err(ChatSendError::Transport(err)) => {
-                    emit_chat_error(
-                        app,
-                        &request.request_id,
-                        format!("Could not reach the local inference server: {err}"),
-                    );
+                    let message = if is_remote {
+                        format!("Could not reach the remote endpoint: {err}")
+                    } else {
+                        format!("Could not reach the local inference server: {err}")
+                    };
+                    emit_chat_error(app, &request.request_id, message);
+                    if is_remote {
+                        notify_remote_lost(app, "The remote endpoint could not be reached.").await;
+                    }
                     self.clear_cancelled(&request.request_id);
                     return Ok(());
                 }
@@ -1044,7 +1082,7 @@ impl EngineManager {
             // Once bytes arrive, a longer silence means the stream stalled
             // rather than the model still thinking.
             let mut stall_at = tokio::time::Instant::now()
-                + Duration::from_secs(CHAT_FIRST_TOKEN_TIMEOUT_SECS);
+                + Duration::from_secs(first_token_timeout_secs);
 
             while !stream_done {
                 let chunk = tokio::select! {
@@ -1058,14 +1096,17 @@ impl EngineManager {
                             &request.request_id,
                             if received_bytes {
                                 format!(
-                                    "The inference stream went silent for {CHAT_IDLE_TIMEOUT_SECS}s, so the turn was stopped. Try a shorter prompt or restart the engine."
+                                    "The inference stream went silent for {idle_timeout_secs}s, so the turn was stopped. Try a shorter prompt or restart the engine."
                                 )
                             } else {
                                 format!(
-                                    "The inference engine did not stream a first token within {CHAT_FIRST_TOKEN_TIMEOUT_SECS}s, so the turn was stopped. The prompt may be too large for this context."
+                                    "The inference engine did not stream a first token within {first_token_timeout_secs}s, so the turn was stopped. The prompt may be too large for this context."
                                 )
                             },
                         );
+                        if is_remote {
+                            notify_remote_lost(app, "The remote stream stalled and was stopped.").await;
+                        }
                         self.clear_cancelled(&request.request_id);
                         return Ok(());
                     }
@@ -1083,7 +1124,7 @@ impl EngineManager {
                 };
                 received_bytes = true;
                 stall_at = tokio::time::Instant::now()
-                    + Duration::from_secs(CHAT_IDLE_TIMEOUT_SECS);
+                    + Duration::from_secs(idle_timeout_secs);
                 if cancel.load(Ordering::Relaxed) {
                     cancelled = true;
                     break;
@@ -1096,6 +1137,9 @@ impl EngineManager {
                             &request.request_id,
                             format!("The inference stream stopped: {err}"),
                         );
+                        if is_remote {
+                            notify_remote_lost(app, "The remote stream disconnected.").await;
+                        }
                         self.clear_cancelled(&request.request_id);
                         return Ok(());
                     }
@@ -1444,7 +1488,16 @@ fn spawn_exit_watcher<R: Runtime>(app: AppHandle<R>, engine: Arc<EngineManager>)
     });
 }
 
-fn emit_chat_error(app: &AppHandle, request_id: &str, message: impl Into<String>) {
+/// Publish a clean `Disconnected` transition when a remote chat stream fails.
+async fn notify_remote_lost<R: Runtime>(app: &AppHandle<R>, detail: &str) {
+    if let Some(supervisor) = crate::engines::supervisor_handle(app) {
+        supervisor
+            .notify_remote_disconnect(app, detail.to_string())
+            .await;
+    }
+}
+
+fn emit_chat_error<R: Runtime>(app: &AppHandle<R>, request_id: &str, message: impl Into<String>) {
     let _ = app.emit(
         "chat://error",
         ChatErrorEvent {
@@ -2278,8 +2331,8 @@ fn error_text(error: &serde_json::Value) -> String {
     truncate_line(&error.to_string(), 800)
 }
 
-fn emit_batch(
-    app: &AppHandle,
+fn emit_batch<R: Runtime>(
+    app: &AppHandle<R>,
     request_id: &str,
     batch: &PayloadBatch,
     saw_output: &mut bool,
@@ -2302,12 +2355,12 @@ fn emit_batch(
     }
 }
 
-fn emit_chat_notice(app: &AppHandle, request_id: &str, message: String) {
+fn emit_chat_notice<R: Runtime>(app: &AppHandle<R>, request_id: &str, message: String) {
     emit_chat_notice_level(app, request_id, message, "error");
 }
 
-fn emit_chat_notice_level(
-    app: &AppHandle,
+fn emit_chat_notice_level<R: Runtime>(
+    app: &AppHandle<R>,
     request_id: &str,
     message: String,
     level: &str,
@@ -2350,9 +2403,9 @@ struct ToolRun {
     messages: Vec<serde_json::Value>,
 }
 
-async fn run_tools(
+async fn run_tools<R: Runtime>(
     engine: &EngineManager,
-    app: &AppHandle,
+    app: &AppHandle<R>,
     memory: &MemoryStore,
     mut mcp: Option<&mut McpRuntime>,
     request_id: &str,

@@ -1,4 +1,4 @@
-export type BenchmarkEngine = "janas" | "llama";
+export type BenchmarkEngine = "janas" | "llama" | "remote";
 
 export type BenchmarkStatus = "completed" | "failed" | "cancelled";
 
@@ -12,6 +12,8 @@ export interface BenchmarkTarget {
   ctx_size: number;
   gpu_layers: number;
   extra_flags: string;
+  remote_profile_id?: string | null;
+  remote_model_id?: string | null;
 }
 
 export interface BenchmarkWorkload {
@@ -42,10 +44,10 @@ export interface BenchmarkRunResult {
   decode_tps: number;
   total_duration_ms: number;
   tokens_generated: number;
-  peak_rss_bytes: number;
-  ssd_bytes_read: number;
-  peak_ssd_mbps: number;
-  peak_iops: number;
+  peak_rss_bytes: number | null;
+  ssd_bytes_read: number | null;
+  peak_ssd_mbps: number | null;
+  peak_iops: number | null;
   adapter_warnings: string[];
   status: BenchmarkStatus;
   error: string | null;

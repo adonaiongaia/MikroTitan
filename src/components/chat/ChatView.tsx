@@ -24,6 +24,7 @@ import { useKeyboardShortcuts } from "../../hooks/useKeyboardShortcuts";
 import { useWorkspaceSymbols } from "../../hooks/useWorkspaceSymbols";
 import { usePersistentState } from "../../hooks/usePersistentState";
 import { usePersonas } from "../../hooks/usePersonas";
+import { useRemoteModels } from "../../hooks/useRemoteModels";
 import { useSettings } from "../../hooks/useSettings";
 import { api } from "../../lib/api";
 import {
@@ -38,7 +39,15 @@ import {
   handoffBannerState,
   isHandoffResumeChat,
 } from "../../lib/handoff";
-import { selectedLaunch } from "../../lib/engine-controller";
+import {
+  engineActionLabel,
+  selectedLaunch,
+} from "../../lib/engine-controller";
+import {
+  activeRemoteProfile,
+  remoteHostLabel,
+  remoteTelemetryMetrics,
+} from "../../lib/remoteLink";
 import {
   artifactGroupFor,
   collectChatArtifacts,
@@ -156,6 +165,11 @@ export function ChatView({
 }: ChatViewProps) {
   const { settings, save, refresh: refreshSettings, adoptSettings } =
     useSettings();
+  const remoteSelected = engine.selected === "remote";
+  const remoteProfile = activeRemoteProfile(settings);
+  const remoteModels = useRemoteModels(
+    remoteSelected ? remoteProfile?.id ?? null : null,
+  );
   const [whisperStatus, setWhisperStatus] = useState<WhisperStatus | null>(null);
   const refreshWhisper = useCallback(async () => {
     try {
@@ -193,8 +207,9 @@ export function ChatView({
   // changes. No profile means no overrides, so the global values apply.
   useEffect(() => {
     const path =
-      (
-        engine.selected === "llama"
+      (engine.selected === "remote"
+        ? ""
+        : engine.selected === "llama"
           ? settings?.llama_model_path
           : settings?.model_path
       )?.trim() ?? "";
@@ -594,13 +609,26 @@ export function ChatView({
 
   const currentModelPath = settings?.model_path ?? "";
   const llamaModelPath = settings?.llama_model_path ?? "";
-  const selectedModelPath =
-    selectedKind === "llama" ? llamaModelPath : currentModelPath;
-  const modelName = selectedModelPath
-    ? basename(selectedModelPath)
+  const isRemote = selectedKind === "remote";
+  const remoteLiveModel =
+    engine.active?.kind === "remote" ? engine.active.model : "";
+  const remoteModelId = (
+    remoteLiveModel ||
+    remoteProfile?.default_model ||
+    ""
+  ).trim();
+  const selectedModelPath = isRemote
+    ? remoteModelId
     : selectedKind === "llama"
-      ? "No GGUF selected"
-      : "No model selected";
+      ? llamaModelPath
+      : currentModelPath;
+  const modelName = isRemote
+    ? remoteModelId || "No model selected"
+    : selectedModelPath
+      ? basename(selectedModelPath)
+      : selectedKind === "llama"
+        ? "No GGUF selected"
+        : "No model selected";
   // The panel samples one launch by pid, so it may only describe a child that
   // belongs to the selected engine: during a switch the target is selected
   // before the old child exits. Stopped, the header falls back to the configured
@@ -612,9 +640,11 @@ export function ChatView({
   );
   // The backend sizes the launch that owns the sampled pid, or this selected
   // path while stopped, so the cards agree with the header and engine card.
-  const telemetryModelName = telemetryLaunch?.model
-    ? basename(telemetryLaunch.model)
-    : modelName;
+  const telemetryModelName = isRemote
+    ? modelName
+    : telemetryLaunch?.model
+      ? basename(telemetryLaunch.model)
+      : modelName;
 
   const loadModels = useCallback(async () => {
     // Both scans walk the same folders. Start them together so the picker is
@@ -660,11 +690,14 @@ export function ChatView({
   // an image is queued instead of letting the request fail on the server.
   const configuredProjector = settings?.llama_mmproj_path.trim() ?? "";
   const launchedProjector = engine.active?.mmproj_path?.trim() ?? "";
-  const visionModelPath =
-    selectedKind === "llama" ? llamaModelPath : currentModelPath;
+  const visionModelPath = isRemote
+    ? ""
+    : selectedKind === "llama"
+      ? llamaModelPath
+      : currentModelPath;
 
   useEffect(() => {
-    if (!images.length || !visionModelPath) {
+    if (isRemote || !images.length || !visionModelPath) {
       setVisionGuard(null);
       setVisionStale(false);
       return;
@@ -700,6 +733,7 @@ export function ChatView({
     };
   }, [
     images.length,
+    isRemote,
     selectedKind,
     visionModelPath,
     settings?.llama_mmproj_path,
@@ -718,7 +752,7 @@ export function ChatView({
         // plain path save would leave the previous model's values in place.
         adoptSettings(await api.activateLocalModel(path));
         await loadModels();
-        if (engine.snapshot.pid !== null) await engine.stop();
+        if (engine.snapshot.status !== "disconnected") await engine.stop();
         await engine.switchTo("janas");
       } catch (err) {
         setModelError(errorMessage(err));
@@ -740,7 +774,7 @@ export function ChatView({
         // launching llama.cpp with another model's companions.
         adoptSettings(await api.chooseLlamaModel(path));
         await loadModels();
-        if (engine.snapshot.pid !== null) await engine.stop();
+        if (engine.snapshot.status !== "disconnected") await engine.stop();
         await engine.switchTo("llama");
       } catch (err) {
         setModelError(errorMessage(err));
@@ -761,6 +795,31 @@ export function ChatView({
       }
     },
     [chooseLlamaModel, chooseModel],
+  );
+
+  const chooseRemoteModel = useCallback(
+    async (modelId: string) => {
+      if (!remoteProfile) return;
+      const next = modelId.trim() || null;
+      if ((remoteProfile.default_model ?? null) === next) return;
+      setSwitchingModel(true);
+      setModelError(null);
+      try {
+        await api.remoteSaveProfile({ ...remoteProfile, default_model: next });
+        await refreshSettings();
+        // A running Link handshakes with the profile default on spawn, so
+        // reconnect to put the selected remote model into effect.
+        if (engine.active?.kind === "remote") {
+          await engine.stop();
+          await engine.switchTo("remote");
+        }
+      } catch (err) {
+        setModelError(errorMessage(err));
+      } finally {
+        setSwitchingModel(false);
+      }
+    },
+    [engine, refreshSettings, remoteProfile],
   );
 
   const attachProject = useCallback(
@@ -971,7 +1030,7 @@ export function ChatView({
       adoptSettings(next);
       setVisionGuard(null);
       setVisionStale(false);
-      if (engine.snapshot.pid !== null) await engine.stop();
+      if (engine.snapshot.status !== "disconnected") await engine.stop();
       await engine.switchTo(janas ? "janas" : "llama");
     } catch (err) {
       chat.setError(errorMessage(err));
@@ -1024,6 +1083,12 @@ export function ChatView({
 
   const switchEngine = useCallback(
     async (kind: EngineKind) => {
+      // A Remote Link has no local model file to activate; the backend
+      // handshakes with the saved profile instead.
+      if (kind === "remote") {
+        await engine.switchTo("remote");
+        return;
+      }
       // Re-apply the target engine's model profile (or the global baseline)
       // before the switch. Otherwise the engine that was running leaves its
       // values behind for the model the other engine loads next.
@@ -1047,14 +1112,17 @@ export function ChatView({
     ],
   );
 
-  const configuredContextMax =
-    selectedKind === "llama"
+  const configuredContextMax = isRemote
+    ? remoteProfile?.context_window_override ?? 16384
+    : selectedKind === "llama"
       ? settings?.llama_ctx_size ?? 16384
       : settings?.ctx_size ?? 16384;
   // Settings can change while the old child is still running. Budget against
-  // the context the active child actually launched with; the settings value
-  // only becomes real after a restart.
-  const contextMax = engine.active?.context_window || configuredContextMax;
+  // the context the active launch actually connected with; the settings value
+  // only becomes real after a restart or reconnect.
+  const contextMax =
+    (engine.active?.kind === selectedKind ? engine.active.context_window : 0) ||
+    configuredContextMax;
   const imageTokens = images.reduce(
     (total, image) => total + image.tokens,
     0,
@@ -1713,6 +1781,31 @@ export function ChatView({
     );
   }, [availableMcpServers, chat, mcpServers]);
 
+  const remoteMetrics = remoteTelemetryMetrics({
+    firstTokenMs: chat.firstTokenMs,
+    elapsedMs: chat.elapsedMs,
+    promptTokens: chat.usage?.prompt_tokens ?? null,
+    completionTokens: chat.usage?.completion_tokens ?? null,
+  });
+  const remoteTelemetry = isRemote
+    ? {
+        connected:
+          engine.snapshot.status !== "disconnected" &&
+          engine.active?.kind === "remote",
+        profileName: remoteProfile?.name ?? null,
+        endpointHost: remoteHostLabel(
+          (engine.active?.kind === "remote" ? engine.active.base_url : null) ??
+            remoteProfile?.base_url ??
+            "",
+        ),
+        modelName: telemetryModelName,
+        latencyMs: remoteMetrics.latencyMs,
+        promptTps: remoteMetrics.promptTps,
+        replyTps: remoteMetrics.replyTps,
+        status: engine.snapshot.status,
+      }
+    : null;
+
   return (
     <div className="flex h-full min-h-0">
       <SessionsRail
@@ -1738,6 +1831,29 @@ export function ChatView({
         <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-white/5 px-4 py-2">
           <div className="flex min-w-0 flex-1 basis-[220px] items-center gap-2 text-[11px] text-slate-500">
             <Cpu className="h-3.5 w-3.5 shrink-0 text-slate-600" />
+            {isRemote ? (
+              <select
+                value={remoteModelId}
+                disabled={switchingModel || engine.busy || !remoteProfile}
+                onChange={(event) =>
+                  void chooseRemoteModel(event.target.value)
+                }
+                aria-label="Remote model"
+                className="min-w-0 max-w-[260px] truncate rounded-lg border border-white/10 bg-ink-900 px-2 py-1 text-[11px] text-slate-300 outline-none transition hover:border-white/20 focus:border-acid-400/40 disabled:opacity-50"
+                title={remoteModelId || "Select a remote model"}
+              >
+                <option value="">Use profile default</option>
+                {remoteModels.map((model) => (
+                  <option key={model.id} value={model.id}>
+                    {model.id}
+                  </option>
+                ))}
+                {remoteModelId &&
+                !remoteModels.some((model) => model.id === remoteModelId) ? (
+                  <option value={remoteModelId}>{remoteModelId} (custom)</option>
+                ) : null}
+              </select>
+            ) : (
             <select
               value={selectedModelPath}
               disabled={switchingModel || engine.busy || !modelsLoaded}
@@ -1774,6 +1890,7 @@ export function ChatView({
                 </option>
               ) : null}
             </select>
+            )}
             <span className="text-slate-700">·</span>
             <span className="shrink-0">
               {chat.messages.filter((message) => message.role === "user").length}{" "}
@@ -1889,9 +2006,11 @@ export function ChatView({
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                 <div className="min-w-0 flex-1">
                   <p className="text-xs font-medium text-amber-200">
-                    {`The ${
-                      selectedKind === "llama" ? "llama.cpp" : "Janas"
-                    } engine is not ready.`}
+                    {isRemote
+                      ? "Remote Link is not connected."
+                      : `The ${
+                          selectedKind === "llama" ? "llama.cpp" : "Janas"
+                        } engine is not ready.`}
                   </p>
                   <p className="mt-0.5 truncate text-[10px] text-amber-200/60">
                     {engine.snapshot.detail}
@@ -1904,7 +2023,7 @@ export function ChatView({
                   onClick={() => void engine.start()}
                   icon={<Play className="h-3 w-3" />}
                 >
-                  Start engine
+                  {engineActionLabel(selectedKind, false)}
                 </Button>
               </div>
             ) : null}
@@ -2015,6 +2134,7 @@ export function ChatView({
           onStop={() => void chat.stop()}
           streaming={chat.busy}
           ready={ready}
+          remote={isRemote}
           contextUsed={contextUsed}
           contextMax={contextMax}
           handoff={showHandoff ? handoffInfo : null}
@@ -2131,6 +2251,7 @@ export function ChatView({
             chat.usage?.completion_tokens ?? Math.round(chat.liveBytes / 4)
           }
           streaming={chat.busy}
+          remote={remoteTelemetry}
         />
       </section>
 
@@ -2160,8 +2281,9 @@ export function ChatView({
         onUpdate={update}
         settings={settings}
         activeEngine={engine.selected}
+        activeInfo={engine.active}
         engineTelemetry={engine.telemetry}
-        engineRunning={engine.snapshot.pid !== null}
+        engineRunning={engine.snapshot.status !== "disconnected"}
         engineBusy={engine.busy}
         engineStatus={engine.snapshot.status}
         janasCalibrationReady={
@@ -2176,6 +2298,7 @@ export function ChatView({
         onOpenEngineSetup={onOpenSettings}
         onOpenModelLibrary={onOpenModelLibrary}
         onSwitchEngine={switchEngine}
+        onStopEngine={engine.stop}
         onApplyEngineSettings={applyEngineSettings}
         onAdoptSettings={adoptSettings}
         samplingOverrides={samplingOverrides}

@@ -271,6 +271,7 @@ impl<R: Runtime> EngineRunner<R> for JanasRunner {
             // Janas owns its own device selection; the GPU ladder is llama-only.
             fallbacks: Vec::new(),
             exit_rx: None,
+            base_url: None,
         };
         write_pidfile(app, &launch);
         Ok(launch)

@@ -183,6 +183,59 @@ async fn mock_runtime_switches_engine_and_streams_logs_and_telemetry() {
     assert_ne!(janas_pid, second_pid, "the Janas process must not be reused");
     wait_until_ready(&supervisor).await;
 
+    // Remote Link is mutually exclusive with local engines too: switching to
+    // Remote stops the running llama.cpp, and switching back to Janas clears
+    // the remote state and starts a fresh local process.
+    let (remote_url, remote_mock) = start_remote_mock().await;
+    settings.remote_profiles.push(crate::settings::RemoteProfile {
+        id: "harness-remote".into(),
+        name: "Harness Remote".into(),
+        base_url: format!("{remote_url}/v1/"),
+        api_key: Some("harness-remote-key".into()),
+        default_model: None,
+        context_window_override: None,
+        tls_insecure_skip_verify: false,
+        custom_headers: None,
+    });
+    settings.active_remote_profile_id = Some("harness-remote".into());
+    let remote = supervisor
+        .switch(&handle, &settings, Some(EngineKind::Remote))
+        .await
+        .expect("switch to mock Remote Link");
+    assert_eq!(remote.status, EngineStatus::Ready);
+    assert_eq!(remote.pid, None, "remote links publish no OS pid");
+    assert!(
+        !engines::pid_alive(second_pid),
+        "llama.cpp must stop before Remote becomes active"
+    );
+    let remote_info = supervisor.active_info().await.expect("remote active info");
+    assert_eq!(remote_info.kind, EngineKind::Remote);
+    assert_eq!(remote_info.base_url.as_deref(), Some(remote_url.as_str()));
+    assert_eq!(remote_info.model, "remote-harness");
+    assert_eq!(remote_info.context_window, 16_384);
+    assert!(supervisor.active_remote().is_some());
+
+    let third = supervisor
+        .switch(&handle, &settings, Some(EngineKind::Janas))
+        .await
+        .expect("switch from Remote back to Janas");
+    let third_pid = third.pid.expect("third Janas pid");
+    cleanup.pid.store(third_pid, Ordering::SeqCst);
+    assert!(
+        supervisor.active_remote().is_none(),
+        "remote state must clear when switching away"
+    );
+    assert!(!engines::pid_alive(second_pid));
+    let third_ready = wait_until_ready(&supervisor).await;
+    assert_eq!(third_ready.status, EngineStatus::Ready);
+    let third_active = supervisor
+        .active_info()
+        .await
+        .expect("Janas active after Remote");
+    assert_eq!(third_active.kind, EngineKind::Janas);
+    assert_eq!(third_active.pid, third_pid);
+    remote_mock.abort();
+
     wait_for_log(&logs, "HARNESS_FAKE_SERVER_STARTED").await;
 
     let active_snapshot = active.lock().expect("active capture lock").clone();
@@ -198,6 +251,10 @@ async fn mock_runtime_switches_engine_and_streams_logs_and_telemetry() {
         active_snapshot.contains(&Some(second_pid as u64)),
         "active event should report the second llama PID: {active_snapshot:?}"
     );
+    assert!(
+        active_snapshot.contains(&Some(0)),
+        "active event should report the remote sentinel pid: {active_snapshot:?}"
+    );
 
     supervisor
         .switch(&handle, &settings, None)
@@ -205,6 +262,65 @@ async fn mock_runtime_switches_engine_and_streams_logs_and_telemetry() {
         .expect("final stop");
     cleanup.pid.store(0, Ordering::SeqCst);
     assert!(!engines::pid_alive(second_pid));
+    assert!(!engines::pid_alive(third_pid));
+    assert!(supervisor.active_info().await.is_none());
+    assert!(supervisor.active_remote().is_none());
+}
+
+async fn start_remote_mock() -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock remote server");
+    let address = listener.local_addr().expect("mock remote address");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Ok(read) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if buffer
+                        .windows(4)
+                        .any(|window| window == b"\r\n\r\n")
+                    {
+                        break;
+                    }
+                }
+                let head = String::from_utf8_lossy(&buffer);
+                let path = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = match path {
+                    "/health" => (200, r#"{"status":"ok"}"#),
+                    "/v1/models" => (
+                        200,
+                        r#"{"data":[{"id":"remote-harness","context_length":16384}]}"#,
+                    ),
+                    _ => (404, r#"{"error":"not found"}"#),
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            });
+        }
+    });
+    (format!("http://{address}"), handle)
 }
 
 /// Manual test against the real managed llama-server and janas-server binaries
@@ -330,6 +446,7 @@ async fn real_engines_fall_back_to_loopback_and_keep_their_launch_key() {
                     "--host 0.0.0.0 --port {managed_port} --api-key injected-key --api-key-file /tmp/mikrotitan-injected.keys --no-gpu"
                 );
             }
+            EngineKind::Remote => unreachable!("local key harness only runs local engines"),
         }
         let no_key_port = engine_port(kind, &no_key);
         let snapshot = match supervisor
@@ -392,6 +509,7 @@ async fn real_engines_fall_back_to_loopback_and_keep_their_launch_key() {
             let env_name = match kind {
                 EngineKind::Llama => "LLAMA_API_KEY",
                 EngineKind::Janas => "JANAS_API_KEY",
+                EngineKind::Remote => unreachable!("local key harness only runs local engines"),
             };
             assert!(
                 process_env(pid, env_name).is_none(),
@@ -445,6 +563,7 @@ async fn real_engines_fall_back_to_loopback_and_keep_their_launch_key() {
         match kind {
             EngineKind::Llama => keyed.llama_extra_args = "--threads 8".into(),
             EngineKind::Janas => keyed.extra_args = "--no-gpu".into(),
+            EngineKind::Remote => unreachable!("local key harness only runs local engines"),
         }
         let keyed_port = engine_port(kind, &keyed);
         let snapshot = match supervisor
@@ -500,6 +619,7 @@ async fn real_engines_fall_back_to_loopback_and_keep_their_launch_key() {
             let env_name = match kind {
                 EngineKind::Llama => "LLAMA_API_KEY",
                 EngineKind::Janas => "JANAS_API_KEY",
+                EngineKind::Remote => unreachable!("local key harness only runs local engines"),
             };
             let value = process_env(pid, env_name).expect("launch key environment variable");
             assert!(
@@ -716,6 +836,7 @@ fn engine_port(kind: EngineKind, settings: &AppSettings) -> u16 {
     match kind {
         EngineKind::Llama => settings.llama_port,
         EngineKind::Janas => settings.port,
+        EngineKind::Remote => 0,
     }
 }
 

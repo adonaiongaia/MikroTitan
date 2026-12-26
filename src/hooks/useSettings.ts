@@ -10,6 +10,10 @@ export interface EngineSelection {
   llamaPort: number;
   janasModel: string;
   janasPort: number;
+  remoteProfileId: string | null;
+  remoteProfileName: string;
+  remoteBaseUrl: string;
+  remoteModel: string;
 }
 
 const INITIAL_SELECTION: EngineSelection = {
@@ -17,6 +21,10 @@ const INITIAL_SELECTION: EngineSelection = {
   llamaPort: 8081,
   janasModel: "",
   janasPort: 8080,
+  remoteProfileId: null,
+  remoteProfileName: "",
+  remoteBaseUrl: "",
+  remoteModel: "",
 };
 
 let selection = INITIAL_SELECTION;
@@ -29,17 +37,28 @@ const selectionListeners = new Set<() => void>();
  * into one shared snapshot instead of fetching them a second time.
  */
 function publishSelection(settings: AppSettings) {
+  const activeRemote = (settings.remote_profiles ?? []).find(
+    (profile) => profile.id === settings.active_remote_profile_id,
+  );
   const next: EngineSelection = {
     llamaModel: settings.llama_model_path,
     llamaPort: settings.llama_port,
     janasModel: settings.model_path,
     janasPort: settings.port,
+    remoteProfileId: activeRemote?.id ?? null,
+    remoteProfileName: activeRemote?.name ?? "",
+    remoteBaseUrl: activeRemote?.base_url ?? "",
+    remoteModel: activeRemote?.default_model ?? "",
   };
   if (
     next.llamaModel === selection.llamaModel &&
     next.llamaPort === selection.llamaPort &&
     next.janasModel === selection.janasModel &&
-    next.janasPort === selection.janasPort
+    next.janasPort === selection.janasPort &&
+    next.remoteProfileId === selection.remoteProfileId &&
+    next.remoteProfileName === selection.remoteProfileName &&
+    next.remoteBaseUrl === selection.remoteBaseUrl &&
+    next.remoteModel === selection.remoteModel
   ) {
     return;
   }

@@ -1,3 +1,4 @@
+import { normalizeRemoteProfile } from "./remoteLink";
 import type {
   AdapterWarningEvent,
   AppSettings,
@@ -21,8 +22,57 @@ export function normalizeLlamaUpdateChannel(value: unknown): LlamaUpdateChannel 
 export function normalizeSettings(next: AppSettings): AppSettings {
   const raw = next as AppSettings & { llama_update_channel?: unknown };
   const channel = normalizeLlamaUpdateChannel(raw.llama_update_channel);
-  if (raw.llama_update_channel === channel) return next;
-  return { ...next, llama_update_channel: channel };
+  const hasRemoteFields =
+    raw.remote_profiles !== undefined ||
+    raw.active_remote_profile_id !== undefined ||
+    raw.auto_connect_remote_on_startup !== undefined;
+  let remoteChanged = false;
+  let remoteProfiles: AppSettings["remote_profiles"] | undefined;
+  let activeId: string | null | undefined;
+  let autoConnect: boolean | undefined;
+  if (hasRemoteFields) {
+    const inputProfiles = Array.isArray(raw.remote_profiles)
+      ? raw.remote_profiles
+      : [];
+    const normalized = inputProfiles.map(normalizeRemoteProfile);
+    remoteChanged =
+      raw.remote_profiles === undefined ||
+      normalized.length !== inputProfiles.length ||
+      normalized.some(
+        (profile, index) =>
+          JSON.stringify(profile) !== JSON.stringify(inputProfiles[index]),
+      );
+    remoteProfiles = remoteChanged ? normalized : inputProfiles;
+    const rawActive =
+      typeof raw.active_remote_profile_id === "string"
+        ? raw.active_remote_profile_id
+        : null;
+    activeId = remoteProfiles.some((profile) => profile.id === rawActive)
+      ? rawActive
+      : null;
+    if (rawActive !== activeId) remoteChanged = true;
+    autoConnect = raw.auto_connect_remote_on_startup === true;
+    if (raw.auto_connect_remote_on_startup !== autoConnect) remoteChanged = true;
+    if (
+      raw.remote_profiles === undefined ||
+      raw.active_remote_profile_id === undefined ||
+      raw.auto_connect_remote_on_startup === undefined
+    ) {
+      remoteChanged = true;
+    }
+  }
+  if (raw.llama_update_channel === channel && !remoteChanged) return next;
+  return {
+    ...next,
+    llama_update_channel: channel,
+    ...(hasRemoteFields
+      ? {
+          remote_profiles: remoteProfiles!,
+          active_remote_profile_id: activeId!,
+          auto_connect_remote_on_startup: autoConnect!,
+        }
+      : {}),
+  };
 }
 
 /**

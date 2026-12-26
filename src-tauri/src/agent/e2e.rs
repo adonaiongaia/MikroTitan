@@ -22,6 +22,7 @@ use super::*;
 struct FakeEngine {
     base_url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    heads: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -34,19 +35,24 @@ impl FakeEngine {
             .set_nonblocking(true)
             .expect("nonblocking fake engine");
         let requests = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let responder = Arc::new(responder);
         let captured = requests.clone();
+        let captured_heads = heads.clone();
         let flag = stop.clone();
         let handle = thread::spawn(move || {
             while !flag.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let response = match read_json_request(&mut stream) {
-                            Some(request) => {
+                            Some((head, request)) => {
                                 let body = responder(&request);
                                 if let Ok(mut guard) = captured.lock() {
                                     guard.push(request);
+                                }
+                                if let Ok(mut guard) = captured_heads.lock() {
+                                    guard.push(head);
                                 }
                                 body
                             }
@@ -64,6 +70,7 @@ impl FakeEngine {
         Self {
             base_url: format!("http://{address}"),
             requests,
+            heads,
             stop,
             handle: Some(handle),
         }
@@ -79,6 +86,13 @@ impl FakeEngine {
             .map(|guard| guard.clone())
             .unwrap_or_default()
     }
+
+    fn heads(&self) -> Vec<String> {
+        self.heads
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for FakeEngine {
@@ -90,7 +104,7 @@ impl Drop for FakeEngine {
     }
 }
 
-fn read_json_request(stream: &mut std::net::TcpStream) -> Option<Value> {
+fn read_json_request(stream: &mut std::net::TcpStream) -> Option<(String, Value)> {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .ok()?;
@@ -117,7 +131,8 @@ fn read_json_request(stream: &mut std::net::TcpStream) -> Option<Value> {
             .unwrap_or(0);
         let body_start = header_end + 4;
         if buffer.len() >= body_start + length {
-            return serde_json::from_slice(&buffer[body_start..body_start + length]).ok();
+            let body = serde_json::from_slice(&buffer[body_start..body_start + length]).ok()?;
+            return Some((head.to_string(), body));
         }
     }
 }
@@ -248,10 +263,59 @@ fn execute_headless(
     )
 }
 
+fn execute_headless_remote(
+    request: AgentRequest,
+    base_url: String,
+    api_key: &str,
+    context_window: usize,
+    control: Arc<RunControl>,
+    events: AgentEvents,
+    journal: &RunJournal,
+) -> Result<AgentFinish, AgentFailure> {
+    execute_headless_with_mode(
+        request,
+        base_url,
+        api_key.to_string(),
+        "remote-model".into(),
+        context_window,
+        true,
+        control,
+        events,
+        journal,
+        None,
+    )
+}
+
 fn execute_headless_with_recorder(
     request: AgentRequest,
     base_url: String,
     context_window: usize,
+    control: Arc<RunControl>,
+    events: AgentEvents,
+    journal: &RunJournal,
+    recorder: Option<Arc<RunRecorder>>,
+) -> Result<AgentFinish, AgentFailure> {
+    execute_headless_with_mode(
+        request,
+        base_url,
+        String::new(),
+        "fake-model".into(),
+        context_window,
+        false,
+        control,
+        events,
+        journal,
+        recorder,
+    )
+}
+
+fn execute_headless_with_mode(
+    request: AgentRequest,
+    base_url: String,
+    api_key: String,
+    model: String,
+    context_window: usize,
+    remote: bool,
     control: Arc<RunControl>,
     events: AgentEvents,
     journal: &RunJournal,
@@ -264,9 +328,12 @@ fn execute_headless_with_recorder(
     let http = reqwest::Client::new();
     let config = AgentRuntimeConfig {
         base_url,
-        api_key: String::new(),
-        model: "fake-model".into(),
+        api_key,
+        model,
         context_window,
+        remote,
+        custom_headers: Vec::new(),
+        tls_insecure_skip_verify: false,
         sandbox: SandboxMode::Off,
         max_new_files_per_run: 25,
         max_mutations_per_run: 60,
@@ -2383,5 +2450,95 @@ fn shell_modified_file_must_be_read_again_before_edit() {
                 .unwrap_or_default()
                 .starts_with("POLICY: You must call read_file on 'notes.txt' before editing or overwriting it.")
     }));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remote_agent_runs_read_and_edit_file_locally_and_omits_local_sampling_fields() {
+    let root = workspace("remote-local-tools");
+    std::fs::write(root.join("notes.txt"), "before\n").expect("write notes");
+    let counter = Arc::new(AtomicUsize::new(0));
+    let engine = FakeEngine::start(move |_request| match counter.fetch_add(1, Ordering::SeqCst) {
+        0 => sse_tool("read_file", r#"{"path":"notes.txt"}"#, "remote_read_1"),
+        1 => sse_tool(
+            "edit_file",
+            r#"{"path":"notes.txt","old_text":"before","new_text":"after"}"#,
+            "remote_edit_1",
+        ),
+        _ => sse_text("Done."),
+    });
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 8;
+    request.top_k = Some(40);
+    request.min_p = Some(0.05);
+    request.repeat_penalty = Some(1.1);
+    request.thinking = Some(true);
+
+    let finish = execute_headless_remote(
+        request,
+        engine.base_url(),
+        "sk-agent-remote",
+        16_384,
+        control,
+        events.clone(),
+        &journal,
+    )
+    .expect("remote agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).expect("read notes"),
+        "after\n",
+        "edit_file must run locally inside the pinned workspace"
+    );
+    let captured = events.captured();
+    assert!(
+        captured.iter().any(|event| {
+            event.name == "agent:tool_result"
+                && event.payload["tool"] == "read_file"
+                && event.payload["blocked"] != true
+        }),
+        "read_file did not execute locally: {captured:?}"
+    );
+    assert!(
+        captured.iter().any(|event| {
+            event.name == "agent:tool_result"
+                && event.payload["tool"] == "edit_file"
+                && event.payload["blocked"] != true
+        }),
+        "edit_file did not execute locally: {captured:?}"
+    );
+
+    let requests = engine.requests();
+    assert!(requests.len() >= 3, "expected 3 remote turns, got {}", requests.len());
+    for request in &requests {
+        assert_eq!(request["model"], "remote-model");
+        assert!(request.get("top_k").is_none(), "remote payload leaked top_k");
+        assert!(request.get("min_p").is_none(), "remote payload leaked min_p");
+        assert!(
+            request.get("repeat_penalty").is_none(),
+            "remote payload leaked repeat_penalty"
+        );
+        assert!(
+            request.get("chat_template_kwargs").is_none(),
+            "remote payload leaked chat_template_kwargs"
+        );
+    }
+    let heads = engine.heads();
+    assert_eq!(heads.len(), requests.len());
+    for head in &heads {
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with("POST /v1/chat/completions "),
+            "remote agent used unexpected path: {head}"
+        );
+        assert!(
+            lower.contains("authorization: bearer sk-agent-remote"),
+            "remote agent did not send bearer auth: {head}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&root);
 }

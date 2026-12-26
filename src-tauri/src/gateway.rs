@@ -141,6 +141,7 @@ impl GatewayModel {
         match self.engine {
             EngineKind::Llama => "llama.cpp",
             EngineKind::Janas => "janas-llm",
+            EngineKind::Remote => "remote",
         }
     }
 }
@@ -150,12 +151,19 @@ impl GatewayModel {
 pub struct GatewayBackend {
     pub host: String,
     pub port: u16,
+    /// Canonical upstream base URL. Local engines use `http://host:port`; a
+    /// Remote Link uses its normalized remote base URL.
+    pub base_url: String,
     pub engine: EngineKind,
     pub model: Option<String>,
     pub context_window: u32,
     /// Key the running child was launched with. It authenticates the gateway's
     /// upstream request; external clients use the saved Local API key instead.
     pub api_key: String,
+    /// Extra headers from the active Remote Link profile. Values are never
+    /// logged or included in Debug output.
+    pub headers: Vec<(String, String)>,
+    pub tls_insecure_skip_verify: bool,
 }
 
 impl std::fmt::Debug for GatewayBackend {
@@ -164,7 +172,13 @@ impl std::fmt::Debug for GatewayBackend {
             .debug_struct("GatewayBackend")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("base_url", &self.base_url)
             .field("engine", &self.engine)
+            .field(
+                "headers",
+                &self.headers.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            )
+            .field("tls_insecure_skip_verify", &self.tls_insecure_skip_verify)
             .field("model", &self.model)
             .field("context_window", &self.context_window)
             .field(
@@ -186,20 +200,43 @@ impl GatewayBackend {
         backend.api_key = api_key;
         backend
     }
+
+    /// Attach the running Remote Link's custom headers and TLS option.
+    pub fn with_remote_runtime(mut self, runtime: Option<crate::engines::remote::RemoteRuntime>) -> Self {
+        if let Some(runtime) = runtime {
+            self.base_url = runtime.base_url;
+            self.headers = runtime.headers;
+            self.tls_insecure_skip_verify = runtime.tls_insecure_skip_verify;
+        }
+        self
+    }
 }
 
 impl From<&ActiveEngineInfo> for GatewayBackend {
     fn from(info: &ActiveEngineInfo) -> Self {
-        Self {
-            host: info.host.clone(),
-            port: info.port,
-            engine: info.kind,
+        let model = if info.kind == EngineKind::Remote {
+            // A remote model id is used verbatim; stripping it as a file path
+            // would corrupt names such as `meta-llama/Llama-3-8B-Instruct`.
+            Some(info.model.trim().to_string()).filter(|model| !model.is_empty())
+        } else {
             // llama-server reports the model as the full path it was launched
             // with. Clients and the health payload expect the library id, and
             // the request matcher needs it in the same shape.
-            model: Some(model_display_name(&info.model)).filter(|model| !model.is_empty()),
+            Some(model_display_name(&info.model)).filter(|model| !model.is_empty())
+        };
+        Self {
+            host: info.host.clone(),
+            port: info.port,
+            base_url: info
+                .base_url
+                .clone()
+                .unwrap_or_else(|| format!("http://{}:{}", info.host, info.port)),
+            engine: info.kind,
+            model,
             context_window: info.context_window,
             api_key: String::new(),
+            headers: Vec::new(),
+            tls_insecure_skip_verify: false,
         }
     }
 }
@@ -1010,27 +1047,70 @@ async fn send_upstream(
     payload: &mut Value,
     max_tokens: Option<u32>,
 ) -> Result<Upstream, GatewayFailure> {
-    let url = format!(
-        "http://{}:{}/v1/chat/completions",
-        backend.host, backend.port
-    );
+    let url = crate::engines::remote::api_url(&backend.base_url, "chat/completions");
+    let is_remote = backend.engine == EngineKind::Remote;
+    let remote_runtime = if is_remote {
+        Some(crate::engines::remote::RemoteRuntime {
+            profile_id: String::new(),
+            profile_name: String::new(),
+            base_url: backend.base_url.clone(),
+            api_key: backend.api_key.clone(),
+            headers: backend.headers.clone(),
+            tls_insecure_skip_verify: backend.tls_insecure_skip_verify,
+        })
+    } else {
+        None
+    };
+    let remote_client = match remote_runtime.as_ref() {
+        Some(runtime) => Some(
+            crate::engines::remote::build_client_with_connect_timeout(
+                runtime,
+                Duration::from_secs(crate::engines::remote::REMOTE_CONNECT_TIMEOUT_SECS),
+            )
+            .map_err(|err| GatewayFailure::bad_gateway(err.to_string()))?,
+        ),
+        None => None,
+    };
+    let client = remote_client.as_ref().unwrap_or(&state.http);
+
+    if is_remote {
+        // Strict OpenAI-compatible providers reject local-only sampling
+        // extensions with HTTP 400, and the upstream expects its own model id.
+        if let Some(object) = payload.as_object_mut() {
+            for key in ["top_k", "min_p", "repeat_penalty", "chat_template_kwargs"] {
+                object.remove(key);
+            }
+        }
+        if let Some(model) = backend.model.as_deref().filter(|value| !value.is_empty()) {
+            payload["model"] = Value::String(model.to_string());
+        }
+    }
+
     let mut retried = false;
     loop {
-        let mut builder = state
-            .http
+        let mut builder = client
             .post(&url)
             .timeout(FORWARD_TIMEOUT)
             .json(&*payload);
-        if !backend.api_key.trim().is_empty() {
+        if let Some(runtime) = remote_runtime.as_ref() {
+            builder = crate::engines::remote::authorize(builder, runtime);
+        } else if !backend.api_key.trim().is_empty() {
             builder = builder.bearer_auth(backend.api_key.trim());
         }
         let response = builder.send().await.map_err(|err| {
-            GatewayFailure::bad_gateway(format!(
-                "Could not reach the {} engine at {}:{}: {err}. Start an engine in MikroTitan and retry.",
-                backend.engine.label(),
-                backend.host,
-                backend.port
-            ))
+            if is_remote {
+                GatewayFailure::bad_gateway(format!(
+                    "Could not reach the remote endpoint at {}: {err}. Check the Remote Link connection and retry.",
+                    backend.base_url
+                ))
+            } else {
+                GatewayFailure::bad_gateway(format!(
+                    "Could not reach the {} engine at {}:{}: {err}. Start an engine in MikroTitan and retry.",
+                    backend.engine.label(),
+                    backend.host,
+                    backend.port
+                ))
+            }
         })?;
 
         let status = response.status();
@@ -1244,6 +1324,15 @@ impl AppHost {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
+
+    async fn backend_for(&self, info: &ActiveEngineInfo, api_key: String) -> GatewayBackend {
+        let runtime = if info.kind == EngineKind::Remote {
+            self.supervisor.active_remote()
+        } else {
+            None
+        };
+        GatewayBackend::from_active(info, api_key).with_remote_runtime(runtime)
+    }
 }
 
 #[async_trait]
@@ -1281,10 +1370,10 @@ impl GatewayHost for AppHost {
     }
 
     async fn backend(&self) -> Option<GatewayBackend> {
-        self.supervisor
-            .active_connection()
-            .await
-            .map(|(info, api_key)| GatewayBackend::from_active(&info, api_key))
+        match self.supervisor.active_connection().await {
+            Some((info, api_key)) => Some(self.backend_for(&info, api_key).await),
+            None => None,
+        }
     }
 
     async fn ensure_model(&self, requested: &str) -> Result<GatewayBackend, GatewayFailure> {
@@ -1293,19 +1382,18 @@ impl GatewayHost for AppHost {
         let active = self.supervisor.active_connection().await;
 
         if is_default {
-            return active
-                .map(|(info, api_key)| GatewayBackend::from_active(&info, api_key))
-                .ok_or_else(|| {
-                    GatewayFailure::service_unavailable(
-                        "No model is loaded. Send a local model id from GET /v1/models in the \"model\" field, start an engine in MikroTitan, or enable auto-switch.",
-                    )
-                });
+            return match active {
+                Some((info, api_key)) => Ok(self.backend_for(&info, api_key).await),
+                None => Err(GatewayFailure::service_unavailable(
+                    "No model is loaded. Send a local model id from GET /v1/models in the \"model\" field, start an engine in MikroTitan, or enable auto-switch.",
+                )),
+            };
         }
 
         let target = self.find_model(requested);
         if let (Some((info, api_key)), Some(target)) = (active.as_ref(), target.as_ref()) {
             if active_is_target(info, target) {
-                return Ok(GatewayBackend::from_active(info, api_key.clone()));
+                return Ok(self.backend_for(info, api_key.clone()).await);
             }
         }
 
@@ -1314,7 +1402,7 @@ impl GatewayHost for AppHost {
             // name. With an engine already running, forward to it instead of
             // failing the request.
             if let Some((info, api_key)) = active.as_ref() {
-                return Ok(GatewayBackend::from_active(info, api_key.clone()));
+                return Ok(self.backend_for(info, api_key.clone()).await);
             }
             return Err(GatewayFailure::service_unavailable(format!(
                 "No engine is running and \"{requested}\" does not match a local .gguf or .jns model. Call GET /v1/models for the local ids, or start a model in MikroTitan."
@@ -1323,7 +1411,7 @@ impl GatewayHost for AppHost {
 
         if !self.options_from().auto_switch_models {
             if let Some((info, api_key)) = active.as_ref() {
-                return Ok(GatewayBackend::from_active(info, api_key.clone()));
+                return Ok(self.backend_for(info, api_key.clone()).await);
             }
             return Err(GatewayFailure::service_unavailable(format!(
                 "Auto-switch models on request is disabled and no engine is running. Enable it under Settings → Local API Gateway, start \"{requested}\" in MikroTitan, or choose a loaded model."
@@ -1337,7 +1425,7 @@ impl GatewayHost for AppHost {
         let active = self.supervisor.active_connection().await;
         if let Some((info, api_key)) = active.as_ref() {
             if active_is_target(info, &target) {
-                return Ok(GatewayBackend::from_active(info, api_key.clone()));
+                return Ok(self.backend_for(info, api_key.clone()).await);
             }
         }
 
@@ -1362,6 +1450,11 @@ impl GatewayHost for AppHost {
                         target.id
                     ))
                 })?
+            }
+            EngineKind::Remote => {
+                return Err(GatewayFailure::bad_gateway(
+                    "Remote Link endpoints are not local models and cannot be auto-switched from the library.",
+                ));
             }
         }
         crate::settings::emit_profile_notices(&self.app, &profile_warnings);
@@ -1395,15 +1488,12 @@ impl GatewayHost for AppHost {
                 ))
             })?;
         self.wait_ready().await?;
-        self.supervisor
-            .active_connection()
-            .await
-            .map(|(info, api_key)| GatewayBackend::from_active(&info, api_key))
-            .ok_or_else(|| {
-                GatewayFailure::bad_gateway(
-                    "The engine reported ready but is no longer running. Check the engine log.",
-                )
-            })
+        match self.supervisor.active_connection().await {
+            Some((info, api_key)) => Ok(self.backend_for(&info, api_key).await),
+            None => Err(GatewayFailure::bad_gateway(
+                "The engine reported ready but is no longer running. Check the engine log.",
+            )),
+        }
     }
 
     async fn retrieve(
@@ -1565,10 +1655,13 @@ mod tests {
         GatewayBackend {
             host: "127.0.0.1".into(),
             port: 1,
+            base_url: "http://127.0.0.1:1".into(),
             engine: EngineKind::Llama,
             model: Some("mock-model".into()),
             context_window,
             api_key: String::new(),
+            headers: Vec::new(),
+            tls_insecure_skip_verify: false,
         }
     }
 
@@ -1743,10 +1836,13 @@ mod tests {
         let backend = GatewayBackend {
             host: "127.0.0.1".into(),
             port: 8080,
+            base_url: "http://127.0.0.1:8080".into(),
             engine: EngineKind::Llama,
             model: Some("mock-model".into()),
             context_window: 4096,
             api_key: "launch-secret".into(),
+            headers: Vec::new(),
+            tls_insecure_skip_verify: false,
         };
         let debug = format!("{backend:?}");
         assert!(!debug.contains("launch-secret"));
@@ -1790,10 +1886,13 @@ mod tests {
             backend: GatewayBackend {
                 host: "127.0.0.1".into(),
                 port: backend.port(),
+                base_url: format!("http://127.0.0.1:{}", backend.port()),
                 engine: EngineKind::Llama,
                 model: Some("mock-model".into()),
                 context_window: 16_384,
                 api_key: launch_key.to_string(),
+                headers: Vec::new(),
+                tls_insecure_skip_verify: false,
             },
             models: vec![GatewayModel {
                 id: "mock-model".into(),
@@ -1817,10 +1916,13 @@ mod tests {
                 backend: GatewayBackend {
                     host: "127.0.0.1".into(),
                     port: 1,
+                    base_url: "http://127.0.0.1:1".into(),
                     engine: EngineKind::Llama,
                     model: None,
                     context_window: 2_048,
                     api_key: String::new(),
+                    headers: Vec::new(),
+                    tls_insecure_skip_verify: false,
                 },
                 models: Vec::new(),
                 options: GatewayOptions::default(),
@@ -2063,10 +2165,13 @@ mod tests {
             backend: GatewayBackend {
                 host: "127.0.0.1".into(),
                 port: backend.port(),
+                base_url: format!("http://127.0.0.1:{}", backend.port()),
                 engine: EngineKind::Llama,
                 model: Some("mock-model".into()),
                 context_window: 16_384,
                 api_key: String::new(),
+                headers: Vec::new(),
+                tls_insecure_skip_verify: false,
             },
             models: Vec::new(),
             options: GatewayOptions {
@@ -2141,6 +2246,7 @@ mod tests {
             warning: None,
             started_at_ms: 0,
             calibration_supported: false,
+            base_url: None,
         };
         let backend = GatewayBackend::from(&info);
         assert_eq!(backend.model.as_deref(), Some("qwen"));

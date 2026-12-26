@@ -70,4 +70,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   gateway_auto_switch_models: true,
   gateway_inject_memory: false,
   gateway_default_rag_collections: [],
+  remote_profiles: [],
+  active_remote_profile_id: null,
+  auto_connect_remote_on_startup: false,
 };

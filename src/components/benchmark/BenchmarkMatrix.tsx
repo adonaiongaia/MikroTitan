@@ -69,12 +69,20 @@ function tps(value: number): string {
   return `${value.toFixed(1)} tok/s`;
 }
 
+function engineLabel(engine: BenchmarkRunResult["engine"]): string {
+  return engine === "janas"
+    ? "Janas"
+    : engine === "llama"
+      ? "llama.cpp"
+      : "Remote Link";
+}
+
 function bytes(value: number): string {
   if (value <= 0) return "0 B";
   return formatBytes(value);
 }
 
-function metricValue(result: BenchmarkRunResult, key: MetricKey): number {
+function metricValue(result: BenchmarkRunResult, key: MetricKey): number | null {
   switch (key) {
     case "ttft":
       return result.ttft_ms;
@@ -105,7 +113,7 @@ function bestIndices(
   results.forEach((result, index) => {
     if (result.status !== "completed") return;
     const value = metricValue(result, key);
-    if (!Number.isFinite(value)) return;
+    if (value === null || !Number.isFinite(value)) return;
     if (best === null || (lower ? value < best - 1e-9 : value > best + 1e-9)) {
       best = value;
       winners.length = 0;
@@ -118,11 +126,11 @@ function bestIndices(
 }
 
 function deltaLabel(
-  value: number,
+  value: number | null,
   best: number,
   lower: boolean,
 ): string | null {
-  if (!Number.isFinite(value) || !Number.isFinite(best) || best <= 0) {
+  if (value === null || !Number.isFinite(value) || !Number.isFinite(best) || best <= 0) {
     return null;
   }
   if (Math.abs(value - best) < 1e-9) return "best";
@@ -138,6 +146,28 @@ const STATUS_STYLE: Record<BenchmarkStatus, string> = {
   failed: "border-rose-400/25 bg-rose-400/10 text-rose-300",
   cancelled: "border-amber-400/25 bg-amber-400/10 text-amber-200",
 };
+
+function ResultRow({
+  label,
+  value,
+  hint,
+  hintClass,
+}: {
+  label: string;
+  value: string;
+  hint?: string;
+  hintClass?: string;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-2 text-[10px]">
+      <span className="min-w-0 truncate text-slate-500">{label}</span>
+      <span className="shrink-0 font-mono text-slate-400">
+        {value}
+        {hint ? <span className={cn("ml-2", hintClass)}>{hint}</span> : null}
+      </span>
+    </div>
+  );
+}
 
 export function BenchmarkMatrix({
   suite,
@@ -272,9 +302,20 @@ export function BenchmarkMatrix({
                 <span className="text-[9px] text-slate-600">{card.note}</span>
               </div>
               {winner === null || bestValue === null ? (
-                <p className="mt-4 text-[11px] text-slate-600">
-                  No completed target.
-                </p>
+                <div className="mt-3 space-y-1">
+                  <p className="text-[11px] text-slate-600">
+                    {completed.length > 0
+                      ? "Not measured for these targets."
+                      : "No completed target."}
+                  </p>
+                  {completed.map((result) => (
+                    <ResultRow
+                      key={result.target_id}
+                      label={result.target_label}
+                      value="N/A"
+                    />
+                  ))}
+                </div>
               ) : (
                 <>
                   <p className="mt-3 flex items-center gap-1.5 truncate text-[12px] font-medium text-slate-200">
@@ -289,30 +330,20 @@ export function BenchmarkMatrix({
                       const value = metricValue(result, card.key);
                       const delta = deltaLabel(value, bestValue, card.lower);
                       const isTied =
-                        tied && Math.abs(value - bestValue) <= 1e-9;
-                      const label = isTied ? "tie" : delta;
+                        value !== null && tied && Math.abs(value - bestValue) <= 1e-9;
+                      const hint = (isTied ? "tie" : delta) ?? undefined;
                       return (
-                        <div
+                        <ResultRow
                           key={result.target_id}
-                          className="flex items-center justify-between gap-2 text-[10px]"
-                        >
-                          <span className="min-w-0 truncate text-slate-500">
-                            {result.target_label}
-                          </span>
-                          <span className="shrink-0 font-mono text-slate-400">
-                            {card.format(value)}
-                            <span
-                              className={cn(
-                                "ml-2",
-                                label === "best" || label === "tie"
-                                  ? "text-acid-300"
-                                  : "text-amber-300/70",
-                              )}
-                            >
-                              {label}
-                            </span>
-                          </span>
-                        </div>
+                          label={result.target_label}
+                          value={value === null ? "N/A" : card.format(value)}
+                          hint={hint}
+                          hintClass={
+                            hint === "best" || hint === "tie"
+                              ? "text-acid-300"
+                              : "text-amber-300/70"
+                          }
+                        />
                       );
                     })}
                   </div>
@@ -342,7 +373,7 @@ export function BenchmarkMatrix({
                   >
                     <span className="block truncate">{result.target_label}</span>
                     <span className="block text-[9px] font-normal uppercase tracking-[0.1em] text-slate-600">
-                      {result.engine === "janas" ? "Janas" : "llama.cpp"}
+                      {engineLabel(result.engine)}
                     </span>
                   </th>
                 ))}
@@ -375,7 +406,11 @@ export function BenchmarkMatrix({
                                 : "text-slate-300",
                           )}
                         >
-                          {result.status === "completed" ? row.format(value) : "—"}
+                          {result.status === "completed"
+                            ? value === null
+                              ? "N/A"
+                              : row.format(value)
+                            : "—"}
                           {isWinner ? (
                             <span className="ml-2 rounded bg-acid-400/15 px-1 py-0.5 text-[8px] uppercase tracking-wide text-acid-300">
                               {tied ? "tie" : "best"}
@@ -434,7 +469,7 @@ export function BenchmarkMatrix({
                     {result.target_label}
                   </p>
                   <p className="mt-0.5 text-[10px] text-slate-600">
-                    {result.engine === "janas" ? "Janas" : "llama.cpp"}
+                    {engineLabel(result.engine)}
                     {result.adapter ? ` · ${result.adapter}` : ""}
                     {result.engine_version ? ` · ${result.engine_version}` : ""}
                   </p>
@@ -453,13 +488,17 @@ export function BenchmarkMatrix({
                 <p className="text-slate-500">
                   Context{" "}
                   <span className="font-mono text-slate-300">
-                    {target?.ctx_size.toLocaleString() ?? "—"}
+                    {target?.engine === "remote"
+                      ? target.ctx_size >= 512
+                        ? target.ctx_size.toLocaleString()
+                        : "profile default"
+                      : (target?.ctx_size.toLocaleString() ?? "—")}
                   </span>
                 </p>
                 <p className="text-slate-500">
                   GPU layers{" "}
                   <span className="font-mono text-slate-300">
-                    {result.engine === "janas"
+                    {result.engine === "janas" || result.engine === "remote"
                       ? "n/a"
                       : (target?.gpu_layers ?? 0) < 0
                         ? "auto"
@@ -469,7 +508,9 @@ export function BenchmarkMatrix({
                 <p className="col-span-2 truncate text-slate-500">
                   Flags{" "}
                   <span className="font-mono text-slate-400">
-                    {target?.extra_flags || "none"}
+                    {target?.engine === "remote"
+                      ? "n/a (remote endpoint)"
+                      : target?.extra_flags || "none"}
                   </span>
                 </p>
               </div>

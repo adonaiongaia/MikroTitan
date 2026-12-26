@@ -83,6 +83,8 @@ interface ComposerProps {
   onStop: () => void;
   streaming: boolean;
   ready: boolean;
+  /** Link mode talks to a remote endpoint rather than a local engine. */
+  remote?: boolean;
   contextUsed: number;
   contextMax: number;
   /** A handoff checkpoint found in a fresh chat's pinned workspace. */
@@ -160,6 +162,7 @@ export function Composer({
   onStop,
   streaming,
   ready,
+  remote = false,
   contextUsed,
   contextMax,
   handoff,
@@ -748,8 +751,12 @@ export function Composer({
                   ? "Assign a task to your local agent…"
                   : internet
                     ? "Ask the model, and it will read the web first…"
-                    : "Message your local model…"
-                : "Start an engine to begin chatting"
+                    : remote
+                      ? "Message the remote model…"
+                      : "Message your local model…"
+                : remote
+                  ? "Connect a Remote Link to begin chatting"
+                  : "Start an engine to begin chatting"
             }
             className="max-h-[220px] min-h-[52px] w-full resize-none bg-transparent px-3 py-2.5 text-[13.5px] leading-6 text-slate-100 outline-none placeholder:text-slate-600 disabled:cursor-not-allowed"
           />
@@ -1030,7 +1037,13 @@ export function Composer({
             Shift + Enter for a new line
             {voice.enabled ? " · Ctrl + Space dictation" : ""} ·{" "}
             <span className="text-acid-500/80">
-              {agentMode ? "agent workspace" : ready ? "local engine" : "engine offline"}
+              {agentMode
+                ? "agent workspace"
+                : ready
+                  ? remote
+                    ? "Remote Link"
+                    : "local engine"
+                  : "engine offline"}
             </span>
           </span>
           <span className="font-mono">

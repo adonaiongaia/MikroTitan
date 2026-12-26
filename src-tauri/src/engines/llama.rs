@@ -576,6 +576,7 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             api_key,
             fallbacks,
             exit_rx: Some(exit_rx),
+            base_url: None,
         };
         write_pidfile(app, &launch);
 

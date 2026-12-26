@@ -34,7 +34,8 @@ use tauri::{AppHandle, Emitter, Runtime, State};
 use tokio::{sync::Mutex, task::JoinHandle};
 
 use crate::{
-    engines::{pid_alive, process_counters, EngineKind, EngineSupervisor},
+    engine::EngineStatus,
+    engines::{pid_alive, process_counters, remote, EngineKind, EngineSupervisor},
     error::{AppError, AppResult},
     settings::{expand_home, AppSettings, SettingsStore, AUTO_GPU_LAYERS},
     system::{hardware_summary, HardwareSummary},
@@ -68,6 +69,12 @@ pub struct BenchmarkTarget {
     /// Shell-style extra arguments plus `KEY=value` environment overrides,
     /// for example `--cpu-moe` or `JANAS_ATTN=int16 JANAS_KV=8`.
     pub extra_flags: String,
+    /// Remote Link profile id when `engine` is `remote`.
+    #[serde(default)]
+    pub remote_profile_id: Option<String>,
+    /// Remote model id override. `None` uses the profile's default model.
+    #[serde(default)]
+    pub remote_model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,15 +129,22 @@ pub struct BenchmarkRunResult {
     pub total_duration_ms: u64,
     pub tokens_generated: u64,
     /// Peak resident set size of the engine process during the measured pass.
-    pub peak_rss_bytes: u64,
+    /// `None` for Remote Link targets, which have no local process.
+    #[serde(default)]
+    pub peak_rss_bytes: Option<u64>,
     /// Block-device bytes read during the measured pass. Model loading is
-    /// outside this window.
-    pub ssd_bytes_read: u64,
-    /// Peak block-device read throughput during the measured pass.
-    pub peak_ssd_mbps: f64,
+    /// outside this window. `None` for Remote Link targets.
+    #[serde(default)]
+    pub ssd_bytes_read: Option<u64>,
+    /// Peak block-device read throughput during the measured pass. `None` for
+    /// Remote Link targets.
+    #[serde(default)]
+    pub peak_ssd_mbps: Option<f64>,
     /// Peak read syscalls/s from `/proc/<pid>/io` (`syscr`). This includes
-    /// page-cache hits, so it is not device IOPS.
-    pub peak_iops: f64,
+    /// page-cache hits, so it is not device IOPS. `None` for Remote Link
+    /// targets.
+    #[serde(default)]
+    pub peak_iops: Option<f64>,
     #[serde(default)]
     pub adapter_warnings: Vec<String>,
     pub status: BenchmarkStatus,
@@ -519,6 +533,28 @@ pub async fn start_benchmark_suite(
     workload: BenchmarkWorkload,
     warmup: bool,
 ) -> AppResult<String> {
+    start_benchmark_suite_core(
+        app,
+        runner.inner().clone(),
+        supervisor.inner().clone(),
+        store.inner().clone(),
+        targets,
+        workload,
+        warmup,
+    )
+    .await
+}
+
+/// Shared benchmark entry used by the command and the live smoke harness.
+pub(crate) async fn start_benchmark_suite_core<R: Runtime>(
+    app: AppHandle<R>,
+    runner: Arc<BenchmarkRunner>,
+    supervisor: Arc<EngineSupervisor<R>>,
+    store: Arc<SettingsStore>,
+    targets: Vec<BenchmarkTarget>,
+    workload: BenchmarkWorkload,
+    warmup: bool,
+) -> AppResult<String> {
     if !(2..=4).contains(&targets.len()) {
         return Err(AppError::message(
             "Choose between two and four targets for a side-by-side benchmark.",
@@ -533,6 +569,19 @@ pub async fn start_benchmark_suite(
             )));
         }
         validate_target(target)?;
+        if target.engine == EngineKind::Remote {
+            let profile_id = target
+                .remote_profile_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            if store.get().remote_profile(profile_id).is_none() {
+                return Err(AppError::message(format!(
+                    "Target \"{}\" uses Remote Link but its profile \"{profile_id}\" does not exist. Save the profile in Settings first.",
+                    target.label
+                )));
+            }
+        }
     }
 
     let prompt = workload.prompt.trim().to_string();
@@ -565,11 +614,8 @@ pub async fn start_benchmark_suite(
     }
 
     let suite_id = uuid::Uuid::new_v4().to_string();
-    let cancel = runner.inner().begin(&suite_id).await?;
-
-    let runner = runner.inner().clone();
-    let supervisor = supervisor.inner().clone();
-    let base_settings = store.inner().get();
+    let cancel = runner.begin(&suite_id).await?;
+    let base_settings = store.get();
     let app_for_run = app.clone();
     let id_for_run = suite_id.clone();
 
@@ -640,6 +686,28 @@ fn validate_target(target: &BenchmarkTarget) -> AppResult<()> {
     if target.id.trim().is_empty() {
         return Err(AppError::message("Every benchmark target needs an id."));
     }
+    if target.engine == EngineKind::Remote {
+        let profile_id = target
+            .remote_profile_id
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        if profile_id.is_empty() {
+            return Err(AppError::message(format!(
+                "Target \"{}\" uses Remote Link but has no Remote Link profile selected.",
+                target.label
+            )));
+        }
+        // 0 means "use the profile's context window override".
+        if target.ctx_size != 0 && !(512..=1_048_576).contains(&target.ctx_size) {
+            return Err(AppError::message(format!(
+                "Target \"{}\" has a context window outside 512–1048576 tokens.",
+                target.label
+            )));
+        }
+        let _ = split_extra_flags(&target.extra_flags)?;
+        return Ok(());
+    }
     let path = expand_home(target.model_path.trim());
     if target.model_path.trim().is_empty() {
         return Err(AppError::message(format!(
@@ -673,6 +741,7 @@ fn validate_target(target: &BenchmarkTarget) -> AppResult<()> {
                 path.display()
             )))
         }
+        EngineKind::Remote => {}
         _ => {}
     }
     if !(512..=1_048_576).contains(&target.ctx_size) {
@@ -788,6 +857,58 @@ fn target_launch_settings(
             settings.llama_loras.clear();
             settings.llama_mtp_mode = "off".into();
             settings.llama_direct_cpu_moe = false;
+        }
+        EngineKind::Remote => {
+            let profile_id = target
+                .remote_profile_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .or_else(|| base.active_remote_profile_id.as_deref())
+                .ok_or_else(|| {
+                    AppError::message(format!(
+                        "Target \"{}\" has no Remote Link profile selected.",
+                        target.label
+                    ))
+                })?;
+            let mut profile = base.remote_profile(profile_id).cloned().ok_or_else(|| {
+                AppError::message(format!(
+                    "The Remote Link profile \"{profile_id}\" for target \"{}\" does not exist.",
+                    target.label
+                ))
+            })?;
+            if let Some(model) = target
+                .remote_model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                profile.default_model = Some(model.to_string());
+            }
+            if target.ctx_size >= 512 {
+                profile.context_window_override = Some(target.ctx_size.clamp(512, 1_048_576));
+            }
+            match settings
+                .remote_profiles
+                .iter_mut()
+                .find(|existing| existing.id == profile.id)
+            {
+                Some(existing) => *existing = profile.clone(),
+                None => settings.remote_profiles.push(profile.clone()),
+            }
+            settings.active_remote_profile_id = Some(profile.id.clone());
+            if !arguments.is_empty() {
+                warnings.push(
+                    "Extra flags apply only to local engines; this Remote Link target ignores them."
+                        .into(),
+                );
+            }
+            if target.gpu_layers > 0 {
+                warnings.push(
+                    "GPU layers apply only to llama.cpp targets; this Remote Link target ignores them."
+                        .into(),
+                );
+            }
         }
     }
     Ok((settings, warnings))
@@ -914,10 +1035,10 @@ async fn run_target<R: Runtime>(
         decode_tps: 0.0,
         total_duration_ms: 0,
         tokens_generated: 0,
-        peak_rss_bytes: 0,
-        ssd_bytes_read: 0,
-        peak_ssd_mbps: 0.0,
-        peak_iops: 0.0,
+        peak_rss_bytes: None,
+        ssd_bytes_read: None,
+        peak_ssd_mbps: None,
+        peak_iops: None,
         adapter_warnings: Vec::new(),
         status: BenchmarkStatus::Completed,
         error: None,
@@ -1038,7 +1159,67 @@ async fn run_target<R: Runtime>(
         warnings.push(warning.to_string());
     }
     let pid = active.pid;
-    let url = format!("http://{}:{}/v1/chat/completions", active.host, active.port);
+    let is_remote = active.kind == EngineKind::Remote;
+    let remote_runtime = if is_remote {
+        supervisor.active_remote()
+    } else {
+        None
+    };
+    let remote_client = match remote_runtime.as_ref() {
+        Some(runtime) => match remote::build_chat_client(runtime) {
+            Ok(client) => Some(client),
+            Err(err) => {
+                return finish_result(
+                    result,
+                    warnings,
+                    BenchmarkStatus::Failed,
+                    Some(err.to_string()),
+                )
+            }
+        },
+        None => None,
+    };
+    let client = remote_client.as_ref().unwrap_or(client);
+    let url = if is_remote {
+        remote::chat_completions_url(
+            active
+                .base_url
+                .as_deref()
+                .or_else(|| remote_runtime.as_ref().map(|runtime| runtime.base_url.as_str()))
+                .unwrap_or_default(),
+        )
+    } else {
+        format!("http://{}:{}/v1/chat/completions", active.host, active.port)
+    };
+    let custom_auth = remote_runtime
+        .as_ref()
+        .map(|runtime| {
+            runtime
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        })
+        .unwrap_or(false);
+    let backend_key = if is_remote {
+        if custom_auth {
+            String::new()
+        } else {
+            remote_runtime
+                .as_ref()
+                .map(|runtime| runtime.api_key.clone())
+                .unwrap_or_else(|| settings.api_key.clone())
+        }
+    } else {
+        settings.api_key.clone()
+    };
+    // For Remote Link targets the resolved model id is authoritative; a cloud
+    // provider rejects a local file stem or an arbitrary placeholder.
+    let mut bench_target = target.clone();
+    if is_remote {
+        bench_target.remote_model_id = Some(active.model.clone());
+        bench_target.model_path = active.model.clone();
+    }
+    let target = &bench_target;
 
     if warmup {
         progress.emit(
@@ -1062,7 +1243,7 @@ async fn run_target<R: Runtime>(
         let (outcome, _warmup_telemetry) = stream_with_telemetry(
             client,
             &url,
-            &settings.api_key,
+            &backend_key,
             target,
             &warmup_workload,
             pid,
@@ -1122,7 +1303,7 @@ async fn run_target<R: Runtime>(
     let (outcome, telemetry) = stream_with_telemetry(
         client,
         &url,
-        &settings.api_key,
+        &backend_key,
         target,
         workload,
         pid,
@@ -1131,15 +1312,24 @@ async fn run_target<R: Runtime>(
         BenchmarkPhase::Measuring,
     )
     .await;
-    result.peak_rss_bytes = telemetry.peak_rss_bytes;
-    result.ssd_bytes_read = telemetry.ssd_bytes_read;
-    result.peak_ssd_mbps = round2(telemetry.peak_ssd_mbps);
-    result.peak_iops = round2(telemetry.peak_iops);
-    if !telemetry.io_available {
-        warnings.push(
-            "Process I/O counters were unavailable, so SSD bytes, SSD throughput and read-call rates were not measured. Their zero values are not results."
-                .into(),
-        );
+    if is_remote {
+        // Remote Link targets have no local process: RSS and SSD metrics do not
+        // apply and stay `None` in the stored result.
+        result.peak_rss_bytes = None;
+        result.ssd_bytes_read = None;
+        result.peak_ssd_mbps = None;
+        result.peak_iops = None;
+    } else {
+        result.peak_rss_bytes = Some(telemetry.peak_rss_bytes);
+        result.ssd_bytes_read = Some(telemetry.ssd_bytes_read);
+        result.peak_ssd_mbps = Some(round2(telemetry.peak_ssd_mbps));
+        result.peak_iops = Some(round2(telemetry.peak_iops));
+        if !telemetry.io_available {
+            warnings.push(
+                "Process I/O counters were unavailable, so SSD bytes, SSD throughput and read-call rates were not measured. Their zero values are not results."
+                    .into(),
+            );
+        }
     }
 
     match outcome {
@@ -1227,6 +1417,38 @@ async fn wait_for_ready<R: Runtime>(
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(BenchFailure::Cancelled);
+        }
+        if kind == EngineKind::Remote {
+            match supervisor.active_info().await {
+                Some(info) if info.kind == EngineKind::Remote => {
+                    absent_since = None;
+                    if supervisor.snapshot().await.status == EngineStatus::Ready {
+                        return Ok(info);
+                    }
+                }
+                Some(info) => {
+                    return Err(BenchFailure::Failed(format!(
+                        "The supervisor started {} instead of Remote. Stop the other engine and retry.",
+                        info.kind.label()
+                    )))
+                }
+                None => {
+                    let since = *absent_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(5) {
+                        return Err(BenchFailure::Failed(
+                            "The Remote Link stopped before it was ready. Check the profile and retry."
+                                .into(),
+                        ));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(BenchFailure::Failed(format!(
+                    "Remote did not become ready within {HEALTH_TIMEOUT_SECONDS} seconds."
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
         }
         match supervisor.active_info().await {
             Some(info) if info.kind == kind => {
@@ -1399,11 +1621,25 @@ fn token_budget_warning(tokens_generated: u64, max_tokens: u32) -> Option<String
 }
 
 fn request_body(target: &BenchmarkTarget, workload: &BenchmarkWorkload) -> Value {
-    let model = Path::new(target.model_path.trim())
-        .file_stem()
-        .map(|value| value.to_string_lossy().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "benchmark".into());
+    let model = if target.engine == EngineKind::Remote {
+        target
+            .remote_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let raw = target.model_path.trim();
+                (!raw.is_empty()).then(|| raw.to_string())
+            })
+            .unwrap_or_else(|| "benchmark".into())
+    } else {
+        Path::new(target.model_path.trim())
+            .file_stem()
+            .map(|value| value.to_string_lossy().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "benchmark".into())
+    };
     let mut body = json!({
         "model": model,
         "messages": [{ "role": "user", "content": workload.prompt }],
@@ -1411,14 +1647,18 @@ fn request_body(target: &BenchmarkTarget, workload: &BenchmarkWorkload) -> Value
         "top_p": 1.0,
         "seed": workload.seed,
         "max_tokens": workload.max_tokens,
-        // Janas caps `max_tokens` on visible content only; a reasoning model
-        // can emit hundreds of hidden tokens beyond it. Disabling thinking at
-        // the template level makes the token budget and wall clock comparable
-        // across engines. llama-server honours the same Jinja kwarg.
-        "chat_template_kwargs": { "enable_thinking": false },
         "stream": true,
         "stream_options": { "include_usage": true },
     });
+    if target.engine != EngineKind::Remote {
+        // Janas caps `max_tokens` on visible content only; a reasoning model
+        // can emit hundreds of hidden tokens beyond it. Disabling thinking at
+        // the template level makes the token budget and wall clock comparable
+        // across engines. llama-server honours the same Jinja kwarg. Strict
+        // OpenAI-compatible cloud providers reject this non-standard field, so
+        // Remote Link targets omit it.
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
     if workload.structured {
         body["response_format"] = json!({ "type": "json_object" });
     }
@@ -1913,10 +2153,13 @@ async fn stream_with_telemetry<R: Runtime>(
     progress: &ProgressContext<R>,
     phase: BenchmarkPhase,
 ) -> (Result<StreamOutcome, BenchFailure>, TelemetrySummary) {
+    let is_remote = target.engine == EngineKind::Remote;
     let live = Arc::new(Mutex::new(LiveCounters::default()));
-    let accum = Arc::new(StdMutex::new(TelemetryAccum::new(pid)));
+    // Remote Link targets have no local process to sample. They still get the
+    // progress ticker so live tokens and throughput update during generation.
+    let accum = (!is_remote).then(|| Arc::new(StdMutex::new(TelemetryAccum::new(pid))));
     let stop = Arc::new(AtomicBool::new(false));
-    let sampler = spawn_sampler(
+    let ticker = spawn_progress_ticker(
         progress.clone(),
         live.clone(),
         accum.clone(),
@@ -1935,25 +2178,37 @@ async fn stream_with_telemetry<R: Runtime>(
     .await;
 
     stop.store(true, Ordering::Relaxed);
-    sampler.abort();
-    let _ = sampler.await;
-    let telemetry = {
-        let mut guard = lock_accum(&accum);
-        // The final sample closes the gap between the last 200 ms tick and the
-        // end of the stream, so the totals are not rounded down by a tick.
-        guard.observe();
-        guard.summary()
+    ticker.abort();
+    let _ = ticker.await;
+    let telemetry = match accum {
+        Some(accum) => {
+            let mut guard = lock_accum(&accum);
+            // The final sample closes the gap between the last 200 ms tick and the
+            // end of the stream, so the totals are not rounded down by a tick.
+            guard.observe();
+            guard.summary()
+        }
+        // No local process exists: RSS and SSD metrics are absent for Remote
+        // Link targets and stay `None` in the stored result.
+        None => TelemetrySummary {
+            io_available: true,
+            peak_rss_bytes: 0,
+            ssd_bytes_read: 0,
+            peak_ssd_mbps: 0.0,
+            peak_iops: 0.0,
+        },
     };
     (outcome, telemetry)
 }
 
-fn spawn_sampler<R: Runtime>(
+fn spawn_progress_ticker<R: Runtime>(
     progress: ProgressContext<R>,
     live: Arc<Mutex<LiveCounters>>,
-    accum: Arc<StdMutex<TelemetryAccum>>,
+    accum: Option<Arc<StdMutex<TelemetryAccum>>>,
     stop: Arc<AtomicBool>,
     phase: BenchmarkPhase,
 ) -> JoinHandle<()> {
+    let local_process = accum.is_some();
     let started = Instant::now();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(SAMPLE_INTERVAL_MS));
@@ -1963,14 +2218,17 @@ fn spawn_sampler<R: Runtime>(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            let (rss_bytes, read_bytes_per_sec, read_ops_per_sec) = {
-                let mut guard = lock_accum(&accum);
-                guard.observe();
-                (
-                    guard.peak_rss_bytes,
-                    guard.last_ssd_mbps * 1024.0 * 1024.0,
-                    guard.last_iops,
-                )
+            let (rss_bytes, read_bytes_per_sec, read_ops_per_sec) = match accum.as_ref() {
+                Some(accum) => {
+                    let mut guard = lock_accum(accum);
+                    guard.observe();
+                    (
+                        guard.peak_rss_bytes,
+                        guard.last_ssd_mbps * 1024.0 * 1024.0,
+                        guard.last_iops,
+                    )
+                }
+                None => (0, 0.0, 0.0),
             };
             let (tokens, tps) = {
                 let guard = live.lock().await;
@@ -1984,8 +2242,9 @@ fn spawn_sampler<R: Runtime>(
                 rss_bytes,
                 read_bytes_per_sec,
                 read_ops_per_sec,
-                match phase {
-                    BenchmarkPhase::Warmup => "Warming up the page cache",
+                match (phase, local_process) {
+                    (BenchmarkPhase::Warmup, true) => "Warming up the page cache",
+                    (BenchmarkPhase::Warmup, false) => "Warming up the remote model",
                     _ => "Measuring",
                 },
             );
@@ -2100,6 +2359,8 @@ mod real_suite {
                 ctx_size: 4_096,
                 gpu_layers: 0,
                 extra_flags: "JANAS_ATTN=int16 JANAS_KV=8".into(),
+                remote_profile_id: None,
+                remote_model_id: None,
             },
             BenchmarkTarget {
                 id: "real-llama".into(),
@@ -2109,6 +2370,8 @@ mod real_suite {
                 ctx_size: 4_096,
                 gpu_layers: 0,
                 extra_flags: "--threads 8".into(),
+                remote_profile_id: None,
+                remote_model_id: None,
             },
         ];
         let mut workload = preset_workload("short-reasoning").expect("preset");
@@ -2334,10 +2597,10 @@ fn value_for(result: &BenchmarkRunResult, metric: &str) -> Option<f64> {
         "prefill" => result.prefill_tps,
         "decode" => result.decode_tps,
         "duration" => result.total_duration_ms as f64,
-        "rss" => result.peak_rss_bytes as f64,
-        "ssd_bytes" => result.ssd_bytes_read as f64,
-        "ssd_mbps" => result.peak_ssd_mbps,
-        "iops" => result.peak_iops,
+        "rss" => result.peak_rss_bytes.map(|value| value as f64)?,
+        "ssd_bytes" => result.ssd_bytes_read.map(|value| value as f64)?,
+        "ssd_mbps" => result.peak_ssd_mbps?,
+        "iops" => result.peak_iops?,
         _ => return None,
     };
     value.is_finite().then_some(value)
@@ -2371,15 +2634,35 @@ fn metric_cell(metric: &str, result: &BenchmarkRunResult) -> String {
     if result.status != BenchmarkStatus::Completed {
         return "—".into();
     }
+    let remote = result.engine == EngineKind::Remote;
+    let missing = || {
+        if remote {
+            "N/A (Remote)".to_string()
+        } else {
+            "—".to_string()
+        }
+    };
     match metric {
         "ttft" => fmt_ms(result.ttft_ms),
         "prefill" => format!("{} tok/s", fmt_number(result.prefill_tps)),
         "decode" => format!("{} tok/s", fmt_number(result.decode_tps)),
         "duration" => fmt_ms(result.total_duration_ms),
-        "rss" => fmt_bytes(result.peak_rss_bytes),
-        "ssd_bytes" => fmt_bytes(result.ssd_bytes_read),
-        "ssd_mbps" => format!("{} MB/s", fmt_number(result.peak_ssd_mbps)),
-        "iops" => format!("{} read calls/s", fmt_number(result.peak_iops)),
+        "rss" => result
+            .peak_rss_bytes
+            .map(fmt_bytes)
+            .unwrap_or_else(missing),
+        "ssd_bytes" => result
+            .ssd_bytes_read
+            .map(fmt_bytes)
+            .unwrap_or_else(missing),
+        "ssd_mbps" => result
+            .peak_ssd_mbps
+            .map(|value| format!("{} MB/s", fmt_number(value)))
+            .unwrap_or_else(missing),
+        "iops" => result
+            .peak_iops
+            .map(|value| format!("{} read calls/s", fmt_number(value)))
+            .unwrap_or_else(missing),
         _ => "—".into(),
     }
 }
@@ -2645,6 +2928,8 @@ mod tests {
             ctx_size: 8192,
             gpu_layers: 0,
             extra_flags: String::new(),
+            remote_profile_id: None,
+            remote_model_id: None,
         };
         let result = |label: &str, engine: EngineKind, decode: f64| BenchmarkRunResult {
             target_id: label.to_lowercase(),
@@ -2655,10 +2940,10 @@ mod tests {
             decode_tps: decode,
             total_duration_ms: 2_000,
             tokens_generated: 128,
-            peak_rss_bytes: 2 * 1024 * 1024 * 1024,
-            ssd_bytes_read: 1024 * 1024 * 1024,
-            peak_ssd_mbps: 900.0,
-            peak_iops: 4_000.0,
+            peak_rss_bytes: Some(2 * 1024 * 1024 * 1024),
+            ssd_bytes_read: Some(1024 * 1024 * 1024),
+            peak_ssd_mbps: Some(900.0),
+            peak_iops: Some(4_000.0),
             adapter_warnings: Vec::new(),
             status: BenchmarkStatus::Completed,
             error: None,
@@ -2791,6 +3076,8 @@ mod tests {
             ctx_size: 4096,
             gpu_layers: 0,
             extra_flags: String::new(),
+            remote_profile_id: None,
+            remote_model_id: None,
         };
         let body = request_body(&target, &workload);
         assert_eq!(body["max_tokens"], 32);
@@ -2807,6 +3094,20 @@ mod tests {
         let body = request_body(&llama, &workload);
         assert_eq!(body["timings_per_token"], true);
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+
+        // Remote Link payloads omit llama.cpp/Janas sampling extensions and
+        // use the resolved remote model id verbatim.
+        let remote = BenchmarkTarget {
+            engine: EngineKind::Remote,
+            model_path: String::new(),
+            remote_profile_id: Some("p".into()),
+            remote_model_id: Some("meta-llama/Llama-3-8B".into()),
+            ..llama
+        };
+        let body = request_body(&remote, &workload);
+        assert_eq!(body["model"], "meta-llama/Llama-3-8B");
+        assert!(body.get("chat_template_kwargs").is_none());
+        assert!(body.get("timings_per_token").is_none());
     }
 
     #[test]
@@ -2862,6 +3163,8 @@ mod tests {
             ctx_size: 4096,
             gpu_layers: 12,
             extra_flags: "JANAS_ATTN=float --cpu-moe".into(),
+            remote_profile_id: None,
+            remote_model_id: None,
         };
         let (settings, _) = target_launch_settings(&base, &target).expect("settings");
         assert_eq!(settings.llama_ctx_size, 4096);
@@ -2884,6 +3187,8 @@ mod tests {
             ctx_size: 4096,
             gpu_layers: AUTO_GPU_LAYERS,
             extra_flags: String::new(),
+            remote_profile_id: None,
+            remote_model_id: None,
         };
         let (settings, _) = target_launch_settings(&base, &target).expect("settings");
         // Auto must survive as Auto: clamping it to 0 pins the CPU and is the
@@ -2916,12 +3221,12 @@ mod tests {
     #[test]
     fn more_ssd_streaming_wins_the_io_rows() {
         let mut suite = sample_suite(40.0, 25.0);
-        suite.results[0].ssd_bytes_read = 3 * 1024 * 1024 * 1024;
-        suite.results[0].peak_ssd_mbps = 1_250.0;
-        suite.results[0].peak_iops = 9_000.0;
-        suite.results[1].ssd_bytes_read = 1024 * 1024 * 1024;
-        suite.results[1].peak_ssd_mbps = 900.0;
-        suite.results[1].peak_iops = 4_000.0;
+        suite.results[0].ssd_bytes_read = Some(3 * 1024 * 1024 * 1024);
+        suite.results[0].peak_ssd_mbps = Some(1_250.0);
+        suite.results[0].peak_iops = Some(9_000.0);
+        suite.results[1].ssd_bytes_read = Some(1024 * 1024 * 1024);
+        suite.results[1].peak_ssd_mbps = Some(900.0);
+        suite.results[1].peak_iops = Some(4_000.0);
 
         let markdown = render_markdown(&suite);
         assert!(markdown.contains("**3.00 GiB** (best)"));

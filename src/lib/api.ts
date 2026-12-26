@@ -15,6 +15,9 @@ import type {
   AgentRunRequest,
   AgentUndoResult,
   AppSettings,
+  RemoteModelInfo,
+  RemoteProfile,
+  RemoteTestResult,
   BackendCapabilities,
   BinaryInstallResult,
   BinaryProbe,
@@ -166,6 +169,27 @@ export const api = {
   stopEngine: () => invoke<void>("stop_engine"),
   switchEngine: (engine: EngineKind | "none") =>
     invoke<EngineSnapshot>("switch_engine", { engine }),
+  remoteListProfiles: () =>
+    invoke<RemoteProfile[]>("remote_list_profiles"),
+  remoteSaveProfile: (profile: RemoteProfile) =>
+    invoke<RemoteProfile>("remote_save_profile", { profile }),
+  remoteDeleteProfile: (profileId: string) =>
+    invoke<RemoteProfile[]>("remote_delete_profile", { profile_id: profileId }),
+  remoteTestConnection: async (profile: RemoteProfile) => {
+    const startedAt = performance.now();
+    const result = await invoke<RemoteTestResult>("remote_test_connection", {
+      profile,
+    });
+    return {
+      ...result,
+      latency_ms:
+        typeof result.latency_ms === "number"
+          ? result.latency_ms
+          : Math.max(0, Math.round(performance.now() - startedAt)),
+    };
+  },
+  remoteListModels: (profileId: string) =>
+    invoke<RemoteModelInfo[]>("remote_list_models", { profile_id: profileId }),
   downloadAndExtractBinary: (engineType: EngineKind, downloadUrl: string) =>
     invoke<BinaryInstallResult>("download_and_extract_binary", {
       engine_type: engineType,
