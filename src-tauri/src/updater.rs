@@ -28,7 +28,6 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -63,6 +62,7 @@ pub const UPDATE_AVAILABLE_EVENT: &str = "app://update-available";
 pub(crate) static INSTALL_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub mod backups;
+mod relaunch;
 
 // ---------------------------------------------------------------------------
 // Versions
@@ -802,7 +802,9 @@ fn install_file_name(asset_name: &str) -> Option<String> {
 
 /// Restarts the app after stopping every child process it owns. Engines,
 /// the loopback gateway and an active conversion hold ports, VRAM or a child
-/// process, so they must not survive into the new process image.
+/// process, so they must not survive into the new process image. An AppImage
+/// relaunch uses a cleaned child environment, a safe working directory and
+/// close-on-exec descriptors so the new AppRun starts outside the old mount.
 #[tauri::command]
 pub async fn restart_app(app: AppHandle, state: State<'_, Arc<UpdaterState>>) -> AppResult<()> {
     let restart_path = state.restart_path();
@@ -816,19 +818,14 @@ pub async fn restart_app(app: AppHandle, state: State<'_, Arc<UpdaterState>>) ->
     }
     let handle = app.clone();
     let _ = tauri::async_runtime::spawn_blocking(move || shutdown_children(&handle)).await;
-    if let Some(path) = restart_path {
-        let mut command = std::process::Command::new(&path);
-        command
-            .env("APPIMAGE", &path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(parent) = path.parent() {
-            command.current_dir(parent);
-        }
-        command.spawn().map_err(|err| {
+    // Prefer the installed target recorded by an update. A restart without a
+    // pending path still relaunches the running AppImage through the same
+    // clean helper; only a source run uses Tauri's generic restart.
+    let target = restart_path.or_else(appimage_path);
+    if let Some(path) = target {
+        relaunch::spawn(&path).map_err(|err| {
             AppError::message(format!(
-                "Could not launch the updated AppImage {}: {err}. Open it manually.",
+                "Could not launch the new AppImage {}: {err}. Open it manually.",
                 path.display()
             ))
         })?;

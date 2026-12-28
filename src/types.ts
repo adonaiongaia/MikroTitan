@@ -182,6 +182,11 @@ export interface AppUpdateInstallResult {
   message: string;
 }
 
+/** Event emitted when the tray menu asks the webview to flush and quit. */
+export interface AppQuitRequestedEvent {
+  source: "tray";
+}
+
 export interface AppUpdateBackup {
   file_name: string;
   kind: "backup" | "park";

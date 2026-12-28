@@ -39,7 +39,8 @@ MikroTitan is a local AI studio with **agent mode**, **live artifacts**, a side-
 - **Model cards before download** — a **Details** button on every Hugging Face result opens the repository's README with the description, licence, languages, base model, datasets, tags, downloads and best build. The card is fetched only when you open it, and raw HTML is not rendered.
 - **Gated models** — an optional Hugging Face access token unlocks gated and private repositories without affecting public downloads.
 - **Crash-safe history** — one JSON file per chat, schema v2, atomic writes, automatic previous-version backups, image assets on disk, and export/import/restore.
-- **In-app updates** — checks published GitHub releases at startup and in **Settings → Updates**, downloads the unsigned AppImage with progress, verifies its SHA-256 digest against the GitHub release asset and checks for a non-empty ELF, installs the versioned file beside the running one, and keeps the previous copy as a managed hidden `.bak`. AppImage runs restart into the new build; source runs open the release page instead. **Settings → Recovery and shortcuts** can revert to the previous build, clean old backups, and repair or create desktop launchers.
+- **In-app updates** — checks published GitHub releases at startup and in **Settings → Updates**, downloads the unsigned AppImage with progress, verifies its SHA-256 digest against the GitHub release asset and checks for a non-empty ELF, installs the versioned file beside the running one, and keeps the previous copy as a managed hidden `.bak`. AppImage runs relaunch into the new build with a cleaned environment, a safe working directory and close-on-exec descriptors so the new AppRun starts outside the old mount; source runs open the release page instead. **Settings → Recovery and shortcuts** can revert to the previous build, clean old backups, and repair or create desktop launchers.
+- **System tray** — closing the main window hides it to the tray and keeps engines, downloads and schedules running. The tray menu has **Show MikroTitan**, **Hide MikroTitan** and **Quit MikroTitan**; Quit flushes dirty chats and stops engines, the gateway, MCP servers and converters before exit. The AppImage bundles `libayatana-appindicator3`; on Linux the AppIndicator menu is the supported control because click events are not sent.
 - **MCP scope controls** — a Tools badge, All/None controls, per-chat server selection, and automatic reconciliation when servers are removed or re-created.
 - **Three themes** — Acid, Ember and Tide.
 
@@ -75,7 +76,7 @@ All six images were captured from the 0.2.7 debug build on Linux x86-64 with pla
 
 ## Quickstart (AppImage)
 
-1. **Launch it.** `chmod +x "MikroTitan_0.3.8_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`.
+1. **Launch it.** `chmod +x "MikroTitan_0.3.9_amd64.AppImage"`, then run it. The build is unsigned, and it needs FUSE 2: install `libfuse2` if mounting fails, or start it with `APPIMAGE_EXTRACT_AND_RUN=1`. Closing the window hides it to the tray; choose **Quit MikroTitan** in the tray menu to exit.
 2. **Let first-run setup finish.** The window opens immediately while the backend detects the CPU/GPU and downloads `llama-server` plus the current Janas release's `janas-server`, `janas-chat`, `gguf2jns`, `janas-mcp`, `janas-get`, `hf2jns_mtp` and the other managed model tools into its managed `bin` folder. Progress, installed versions and warnings are in **Settings → Automatic engine setup**; **Retry setup** runs it again. **Settings → GPU doctor** checks the resulting GPU path and tells you which piece to repair. The first run needs network access for both engines; later launches reuse the managed tools.
 3. **Get a model.** Open **Models**, search Hugging Face, or pick a **janas-get** id from the catalog strip. **Details** shows the model card, licence and languages before you choose. A pre-converted `.jns` build downloads ready to load; a `.gguf` is converted in **Compiler**. Pick a quantization and download it. If the repository lists a detached MTP head, download that file too and use **Convert MTP head** in the tray. The main file lands in your models folder and appears in **Library**. If it is already in LM Studio or Ollama, use **Library → Import models** instead; the dialog links it into the same folder and leaves the original in place.
 4. **Load it.** Press **Use** in **Library**, or pick the file in the model selector at the top of the chat. A `.gguf` loads with llama.cpp; a `.jns` loads with Janas. To run a GGUF on Janas, compile it first in the **Compiler**; the pre-flight names a missing shard, unsupported architecture, MTP block and disk requirement before the job starts. If the `.jns` has a detached MTP head, **Pair MTP** in **Library** builds `<model>-mtp.jns` beside it. The Janas / llama.cpp switch and runtime flags live in **Engine Settings** on the right.
@@ -83,7 +84,7 @@ All six images were captured from the 0.2.7 debug build on Linux x86-64 with pla
 6. **Optional: set up voice input.** In **Settings → Voice**, install the managed `whisper-cli`, download a speech model, and turn on **Enable voice input in the composer** (the voice toggles save the moment you click them). The mic button then records the system-default input; `Ctrl + Space` toggles dictation from the chat view.
 7. **Optional: compare models in Bench.** **Bench** runs two to four library models through one workload, handing the single engine slot between them, and reports time to first token, prefill and decode tokens per second, peak RSS and SSD reads. A finished suite is kept in the app data folder and copies as Markdown.
 8. **Optional: use the gateway from another tool.** **Settings → Local API Gateway** starts an OpenAI-compatible endpoint on `http://127.0.0.1:11435/v1` that follows whichever engine is running, with ready-made Cline/Continue/Cursor and OpenAI SDK snippets. Leave **Allow other computers on this network** off unless you trust the network.
-9. **Optional: update.** **Settings → Updates** shows the latest published release. **Download & install** writes the versioned release AppImage beside the running one and **Restart now** launches it; the previous copy is kept as a managed hidden `.bak`. **Recovery and shortcuts** can revert to it, remove redundant backups, and repair shortcuts that still point at an older filename.
+9. **Optional: update.** **Settings → Updates** shows the latest published release. **Download & install** writes the versioned release AppImage beside the running one and **Restart now** launches it in a clean environment; the previous copy is kept as a managed hidden `.bak`. If you update from 0.3.8 to 0.3.9 and the window closes without reopening, start 0.3.9 once from the menu; later updates relaunch automatically. **Recovery and shortcuts** can revert to it, remove redundant backups, and repair shortcuts that still point at an older filename.
 10. **Optional: schedule an agent wakeup timer.** Open **Schedules** in the left rail and choose **New timer**. Give it a name and prompt, pick an interval, a daily time with optional weekdays, or a one-time local date and time, then choose the engine and model, workspace, allowed MCP tools, unattended policy, step and timeout limits, and whether the model unloads after the run. **Run Now** queues a run at once; each run starts a new `[Auto]` chat you can open from the card.
 11. **Optional: connect a remote model in Link mode.** In **Engine Settings** choose **Link**, add a profile (pick a provider preset or enter a base URL and optional API key), press **Test & Fetch Models**, then **Connect**. The header pill and status card show `Linked: <Profile> • <Host>`.
 
@@ -244,16 +245,22 @@ The config path stays unsuffixed; Tauri selects the file matching the build targ
 
 MikroTitan updates itself from its own GitHub Releases. It does not use the Tauri updater plugin: there is no signing key, no `latest.json` manifest and no update server. The updater is a small Rust module plus the **Settings → Updates** card.
 
-- **Check:** at startup in the background, and whenever **Check for updates** is pressed, the backend reads `https://api.github.com/repos/adonaiongaia/MikroTitan/releases`, skips drafts and pre-releases, and compares the newest version with `env!("CARGO_PKG_VERSION")`. A semantic `tag_name` (`v0.3.8`) supplies the version; for the rolling `MikroTitan` tag it is parsed from the `MikroTitan_<version>_amd64.AppImage` asset name. The asset filename must carry that exact version, an x86-64 build is required, and the asset must carry a valid `digest` field (`sha256:...`); a mismatched, ARM-only or digest-less asset is not offered for in-place installation.
+- **Check:** at startup in the background, and whenever **Check for updates** is pressed, the backend reads `https://api.github.com/repos/adonaiongaia/MikroTitan/releases`, skips drafts and pre-releases, and compares the newest version with `env!("CARGO_PKG_VERSION")`. A semantic `tag_name` (`v0.3.9`) supplies the version; for the rolling `MikroTitan` tag it is parsed from the `MikroTitan_<version>_amd64.AppImage` asset name. The asset filename must carry that exact version, an x86-64 build is required, and the asset must carry a valid `digest` field (`sha256:...`); a mismatched, ARM-only or digest-less asset is not offered for in-place installation.
 - **Notify once:** a startup hit emits `app://update-available` and queues the notice in Rust until the webview listener is attached, so a check that finishes before the first render is not lost. The mount and the event share a drained queue, and one version is toasted at most once per mount.
 - **Download and verify:** only `https://` assets are accepted. The file streams to a hidden `.<name>.update` beside `$APPIMAGE` with `app://update-progress` events. Before anything is replaced it must be non-empty, start with `\x7fELF`, and match the release asset's SHA-256 `digest` field; a missing, malformed or mismatched digest stops the install and removes the staged file. It is then marked `0o755`.
 - **Swap:** the running AppImage is never moved. It is copied or hard-linked to `.<name>.bak` (the managed backup slot for that versioned filename, replaced each time), then the verified staged file is installed under the release asset's versioned filename on the same filesystem. A new versioned filename gets its own `.bak`, so older backups can remain. If installing the staged file fails, the provisional `.bak` is removed and the running AppImage is unchanged. The old path is removed only after desktop entries are retargeted and managed entries are synced; if that fails, the old path is kept so existing launchers still work. The running process keeps the old inode until it restarts.
 - **Desktop label and launchers:** the installed filename is also the label a desktop shows. A startup migration renames an AppImage left under an older version by the previous in-place updater to `MikroTitan_<running version>_amd64.AppImage`, so the first update to 0.2.4 fixes an old 0.2.0 label. It deliberately skips a symlinked AppImage or an already-taken destination. Install also retargets existing `Exec`/`TryExec` entries that pointed at the old file, and synchronizes the entry marked `X-MikroTitan-Managed=true`; **Repair shortcuts** is the strict fallback for entries named MikroTitan that still point at an older AppImage beside the current one.
 - **Recovery:** managed backups are discovered only as regular, non-symlink `.MikroTitan_<major>.<minor>.<patch>_(amd64|x86_64).AppImage.bak` files beside the running AppImage. **Revert** parks the current build as `.<current>.park` (or the next free numbered park), moves the selected older backup back to its normal filename, records it as the restart target, retargets shortcuts, and removes the newer AppImage. **Clean up** keeps up to two valid backups, newest first and preferring ones older than the installed build, and removes the rest plus invalid regular managed backups and parked builds; the confirmation names every kept recovery point. The same two-backup cap is enforced automatically after an install (invalid files and parked builds wait for the explicit action). Parked builds are listed so they are visible after a revert and can be restored when they are newer than the installed build; they are never offered as revert targets. Reverting is refused for a backup that is not older than the installed version.
 - **Shortcut creation:** **Create app menu shortcut** writes `mikrotitan.desktop` with `X-MikroTitan-Managed=true`; later syncs only update entries carrying that marker. It never overwrites an unmanaged entry at the same path. The create action is idempotent when the managed entry is already current.
-- **Restart:** **Restart now** stops the gateway, the active engine, an in-flight converter and every live MCP stdio server, then launches the installed versioned AppImage and exits the old process. When there is no pending versioned path, it falls back to `app.restart()`. A normal quit uses the same shutdown helper.
+- **Restart:** **Restart now** stops the gateway, the active engine, an in-flight converter and every live MCP stdio server, then launches the installed versioned AppImage and exits the old process. The relaunch strips AppImage runtime variables (`APPDIR`, `APPIMAGE`, `ARGV0`, `OWD`, `PWD`, `OLDPWD`), removes old `/tmp/.mount_*` and `/tmp/appimage_extracted_*` entries from path-list variables, drops scalar variables that point into the mount, starts in a working directory outside the mount, marks inherited file descriptors close-on-exec, and puts the child in its own process group. This keeps old bundled libraries such as `libsystemd.so.0` out of the new AppRun and lets the old mount release. When there is no pending versioned path, it relaunches the running `$APPIMAGE` through the same helper; only source runs fall back to `app.restart()`. The tray Quit action and a normal app exit use the same `RunEvent::Exit` shutdown helper. The first update from 0.3.8 to 0.3.9 still runs 0.3.8's old relaunch code, so if the window does not reopen, launch 0.3.9 once from the menu; updates from 0.3.9 onward relaunch automatically.
 - **No AppImage:** under `npm run tauri dev` or another source run, `$APPIMAGE` is unset. In-place installation is disabled and **Open release page** opens the GitHub release instead.
 - **Trust boundary:** the build is unsigned. HTTPS to GitHub, the ELF check and the GitHub release asset SHA-256 digest are the guards; there is no cryptographic signature.
+
+### System tray
+
+MikroTitan keeps a tray icon while it runs. Closing the window with the window button or the window-manager shortcut hides it to the tray instead of exiting; engines, downloads, schedules and agent runs continue. The menu has **Show MikroTitan** (unminimize, show and focus), **Hide MikroTitan** and **Quit MikroTitan**. On desktop environments that support tray click events, a left click shows the window; on Linux the AppIndicator menu is the supported control.
+
+**Quit MikroTitan** is the real exit. The tray emits `app://quit-requested` with `{ "source": "tray" }`, the webview flushes dirty chat sessions with a 1.5 second cap and calls `quit_app`, and Rust exits through `RunEvent::Exit` so scheduled timers, engines, the gateway, converters and MCP servers stop. If the webview does not answer, a 3 second fallback timer exits anyway. Helper logic lives in `src-tauri/src/tray.rs`; the tray is created during startup setup, so a missing runtime library fails startup with an error instead of leaving a hidden window with no tray. On Linux the icon needs an AppIndicator/StatusNotifier panel host; GNOME needs an AppIndicator extension. The AppImage build requires `libayatana-appindicator3-dev` and checks that the payload carries the library.
 
 ### Agent mode
 
@@ -453,7 +460,7 @@ MCP servers run as local stdio processes. The app does not proxy their traffic, 
 
 ```bash
 sudo apt install build-essential pkg-config file libwebkit2gtk-4.1-dev \
-  libgtk-3-dev librsvg2-dev patchelf libfuse2 \
+  libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev patchelf libfuse2 \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-alsa gstreamer1.0-pipewire
 ```
@@ -461,6 +468,11 @@ sudo apt install build-essential pkg-config file libwebkit2gtk-4.1-dev \
 The GStreamer runtime set covers PulseAudio/PipeWire/ALSA capture and the
 WAV/MP3/OGG/FLAC decoders used for audio attachments. The bundler copies the
 plugins installed on the build host; `-dev` packages are not needed for them.
+
+`libayatana-appindicator3-dev` provides the AppIndicator library that the
+tray icon loads at runtime and that the AppImage build packages. A Linux
+desktop panel with StatusNotifier/AppIndicator support is required to display
+the icon; GNOME needs an AppIndicator extension.
 
 - A local Janas build is optional: startup setup downloads the current release. For a manual install, upstream's release tarball provides `janas-server`, `janas-chat`, `gguf2jns`, `janas-mcp`, `jns_planes` and the shared libraries:
 
@@ -493,10 +505,10 @@ The build ends with `scripts/check-appimage-glibc.sh`, which extracts the AppIma
 The artifact is written to:
 
 ```text
-src-tauri/target/release/bundle/appimage/MikroTitan_0.3.8_amd64.AppImage
+src-tauri/target/release/bundle/appimage/MikroTitan_0.3.9_amd64.AppImage
 ```
 
-Run it with `chmod +x` and execute directly. The image bundles its WebKitGTK/GTK runtime libraries (verified with `ldd` on the extracted payload); a graphical Linux session with working display and GPU drivers is still required.
+Run it with `chmod +x` and execute directly. The image bundles its WebKitGTK/GTK runtime libraries (verified with `ldd` on the extracted payload); a graphical Linux session with working display and GPU drivers is still required. The build script also extracts the finished payload and fails if `libayatana-appindicator3` is missing, because the tray loads it at runtime.
 
 For releases, open **Actions → Build AppImage → Run workflow**, choose the branch with the release (or `main` after merging), and set the release tag (for example `MikroTitan`) to replace that release's AppImage asset with the Ubuntu 22.04 build. Leave the tag empty to only download a workflow artifact. The workflow is manual (`workflow_dispatch`); pushing or merging does not start it, and the tag must already have a GitHub Release because the workflow uploads with `gh release upload`.
 
@@ -508,7 +520,7 @@ If Docker is installed but the host is not Ubuntu 22.04, build the release artif
 npm run appimage:docker
 ```
 
-This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.3.8_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs `scripts/check-appimage-glibc.sh` before the artifact leaves the build stage, and the wrapper checks the extracted file again on the host.
+This uses `Dockerfile.appimage` and writes `release/MikroTitan_0.3.9_amd64.AppImage`. The first run installs the toolchain and compiles the Rust dependencies; later runs reuse the BuildKit Cargo cache. On a small Docker Desktop VM, run `CARGO_BUILD_JOBS=2 npm run appimage:docker`; the script passes the limit into the build. The container uses the same dependency set as the **Build AppImage** workflow, runs both `scripts/check-appimage-glibc.sh` and the tray library presence check before the artifact leaves the build stage, and the wrapper checks glibc again on the host.
 
 ### Publishing an update
 
@@ -520,12 +532,12 @@ The updater compares the release with the version compiled into the app, so **a 
 4. Run **Actions → Build AppImage** on the release branch (or `main` after merging) with the release tag (`MikroTitan`), or build with Docker and upload it yourself.
 5. Confirm the release is published — not a draft or pre-release — and its asset name carries the new version.
 
-With the rolling `MikroTitan` tag there is no semantic version in the tag, so the updater reads it from the asset filename. A release tag such as `v0.3.8` supplies the version directly. The workflow replaces an asset on an existing release; create the GitHub Release once if it does not exist yet. No manifest or signing step is involved. Older AppImage assets may stay on the rolling release; the updater only offers an x86-64 asset whose filename matches the release version.
+With the rolling `MikroTitan` tag there is no semantic version in the tag, so the updater reads it from the asset filename. A release tag such as `v0.3.9` supplies the version directly. The workflow replaces an asset on an existing release; create the GitHub Release once if it does not exist yet. No manifest or signing step is involved. Older AppImage assets may stay on the rolling release; the updater only offers an x86-64 asset whose filename matches the release version.
 
 Upload a local Docker build with the GitHub UI (**Releases → the release → Edit → Attach binaries**) or:
 
 ```bash
-gh release upload MikroTitan release/MikroTitan_0.3.8_amd64.AppImage --clobber
+gh release upload MikroTitan release/MikroTitan_0.3.9_amd64.AppImage --clobber
 ```
 
 Older builds see the release on their next startup check. The artifact details in the [Verification summary](#verification-summary) describe the historical local Docker build that was inspected; an Actions rebuild uses the same base image but is not byte-identical, so compare the published asset's SHA-256 if you want the README to name it exactly.
@@ -594,7 +606,9 @@ src-tauri/src/
   chat_store.rs            schema-v2 chat sessions, assets, backups, export/import
   mcp.rs                   stdio MCP client/runtime and probes
   provision.rs             startup hardware detection and engine provisioning
+  tray.rs                  system tray menu, show/hide window and quit handshake
   updater.rs               GitHub release checks, AppImage staging/swap and restart cleanup
+  updater/relaunch.rs      clean AppImage child environment, working directory and close-on-exec
   companions.rs            GGUF header inspector, projector/draft pairing, saved bundles
   converter.rs             janas-convert job runner and output checks
   conversion_plan.rs       pure GGUF → JNS pre-flight: architecture, shards, MTP and space
@@ -667,6 +681,7 @@ Voice capture lives in `hooks/useVoiceRecorder.ts`. On Linux it delegates to the
 | `rerun_engine_setup` | re-run detection and provisioning (forced update/retry) |
 | `check_app_update`, `install_app_update` | check published GitHub releases and download, verify and swap in a newer AppImage |
 | `restart_app`, `take_app_update_notice` | restart into the installed AppImage after stopping children; drain the queued startup update notice |
+| `quit_app` | exit after the tray Quit handshake has flushed dirty chat sessions |
 | `get_whisper_status`, `install_whisper_binary`, `download_whisper_model`, `cancel_whisper_download` | Whisper runtime/model management and progress |
 | `start_native_capture`, `stop_native_capture`, `cancel_native_capture`, `native_capture_level` | Linux default-source microphone capture and live meter |
 | `chat_sessions_list`, `chat_session_save`, `chat_session_delete`, `chat_asset_data_url` | schema-v2 session store and image assets |
@@ -710,6 +725,7 @@ Voice capture lives in `hooks/useVoiceRecorder.ts`. On Linux it delegates to the
 | `setup://status` | Current `SetupReport` during startup or a manual retry |
 | `app://update-available` | `UpdateInfo` for a newer published release found at startup |
 | `app://update-progress` | update download, verify and install phase, bytes and percentage |
+| `app://quit-requested` | tray Quit request with `source: "tray"`; the webview flushes and calls `quit_app` |
 | `chat://delta` / `chat://done` / `chat://error` | streaming reply lifecycle |
 | `memory://changed` | the full memory list after a model or user write |
 | `convert://log` / `convert://progress` / `convert://finished` | build console |
@@ -734,6 +750,8 @@ The OpenAI-compatible `/v1/chat/completions` SSE proxy is reused for both engine
 ## Notes, limitations and verification
 
 ### Verification summary
+
+The **0.3.9** build repeated the Ubuntu 22.04 Docker path on 2026-12-28 with the AppImage restart relaunch fix, the system tray and the real Quit action. The version guard reported `0.3.9` for all six manifest entries, the glibc 2.35 check passed in the container and on the host, `npm run check`, `npm test` (37 files, 317 tests), `cargo check --manifest-path src-tauri/Cargo.toml`, `cargo test --manifest-path src-tauri/Cargo.toml` (711 passed, 4 ignored) and `./scripts/run-dual-engine-harness.sh` passed. The local artifact is `release/MikroTitan_0.3.9_amd64.AppImage` (97,221,112 bytes; SHA-256 `372c3866dbd12c60102e31d190aa16316367c3c3435d464afbe271404ed8f54f`). Payload checks found `usr/lib/libayatana-appindicator3.so.1` with its bundled `$ORIGIN` dependencies (`libayatana-indicator3.so.7`, `libdbusmenu-gtk3.so.4`, `libdbusmenu-glib.so.4` and the GTK/GLib set), `MikroTitan 0.3.9` and `MikroTitan/0.3.9` in the binary, the `quit_app`, `app://quit-requested`, tray menu label and `Could not launch the new AppImage` strings, matching LICENSE and THIRD_PARTY_NOTICES files, only `janas-studio` in `usr/bin` and no `fake-llama-server`. The bundled `libsystemd.so.0` stays in the payload; a control launch with that payload directory in `LD_LIBRARY_PATH` failed with `LIBSYSTEMD_254 not found`, while clean-environment launches of the extracted `AppRun` and the full AppImage reached GTK initialization and stopped only at the deliberately invalid test display. Rust tests in `src-tauri/src/updater/relaunch.rs` cover runtime-variable and stale-mount cleanup, safe working-directory choice, command environment and working directory, and close-on-exec behavior. The tray menu, close-to-tray hiding and Quit handshake were typechecked and bundled, but were not clicked through in a live session, and the one-time 0.3.8 → 0.3.9 relaunch was not exercised.
 
 The **0.3.6** build repeated the Ubuntu 22.04 Docker path on 2026-12-19 with the explicit Janas machine calibration action and the local tree-sitter codebase symbol index. The version reported `0.3.6`, the glibc 2.35 check passed in the container and on the host, `cargo check --all-targets`, `npm run check`, `npm test` (31 files, 275 tests), `cargo test` (659 passed, 3 ignored) and the dual-engine harness passed. The local artifact is `release/MikroTitan_0.3.6_amd64.AppImage` (96,905,720 bytes; SHA-256 `43c6778d1d50fb4934240d5444ac6657de1cdba8c365085a22be64543457fd11`). Calibration state parsing and clamping, action methods and routes, HTTP error mapping and the status, pass, duration and primary-action helpers are covered by Rust and Vitest tests. Symbol extraction for every grammar, export ranking, strict token budgets, cache persistence and corruption recovery, progress phases, symlink rejection, native watcher refresh for external edits and deletes with unchanged-content skipping, ignored-path filtering, active-workspace watcher switching and stop, and unwatch after workspace folder deletion, tool policy, on-demand indexing, edit refresh and repo-map dropping are covered by Rust tests; focused Vitest tests cover the Symbols pill, the drawer's search, preview, insert, outline, error, refresh and automatic index-reload states, the composer pill, the `Mod + Shift + O` binding and the workspace-symbol hook's watcher unwatch cleanup, listener cleanup, event filtering and index-version increment. The Machine calibration card and the Symbols pill and drawer were typechecked, bundled and unit-tested, but they were not clicked through in a window, and no live janas-server calibration run was available in this pass.
 
@@ -791,6 +809,7 @@ The **0.3.0** build repeated the Ubuntu 22.04 Docker path on 2026-12-09. The ver
 - Voice input is opt-in. The managed `whisper-cli` runtime and curated models are downloaded on demand; on Linux the microphone is the Pulse/PipeWire system default (there is no per-app input picker), and capture needs at least one of `parec` or `pw-record`. Recordings are not persisted as audio; only the resulting transcript is inserted into the draft or chat.
 - The AppImage bundles WebKitGTK's media framework so microphone capture works in the packaged app; this is the main reason the artifact is larger than earlier builds.
 - The AppImage is unsigned. The in-app updater accepts only `https://` GitHub assets, checks for a non-empty ELF header and verifies the download against the GitHub release asset's SHA-256 digest; it does not verify a cryptographic signature, so trust still comes from HTTPS and the project's published release.
+- Closing the main window hides it to the tray; choose **Quit MikroTitan** in the tray menu to exit. Linux AppIndicator panels show the menu but do not send tray click events, and a StatusNotifier/AppIndicator host is required to see the icon (GNOME needs an AppIndicator extension). The app has no single-instance lock, so launching the AppImage again opens another window.
 - In-place updates need an AppImage run with a writable `$APPIMAGE` folder. The updater stages `.<current-file>.update`, keeps a previous copy as `.<current-file>.bak`, and installs the release under its versioned filename. Because backups are named from the current file, each versioned update can leave its own old `.bak`. A source run has no `$APPIMAGE`, so Settings offers the release page instead.
 - The startup update check is one anonymous GitHub API request and is subject to its rate limit. A failed check stays silent and can be retried from Settings.
 

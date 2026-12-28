@@ -108,6 +108,21 @@ if [[ -e "$APPDIR/usr/bin/fake-llama-server" ]]; then
   exit 1
 fi
 
+# The tray loads libappindicator at runtime. A build host without the
+# AppIndicator library still links, so check the finished payload explicitly.
+TRAY_CHECK="$(mktemp -d)"
+(
+  cd "$TRAY_CHECK"
+  "$ARTIFACT" --appimage-extract >/dev/null
+)
+if ! find "$TRAY_CHECK/squashfs-root" -type f \
+    -name 'lib*appindicator3.so*' -print -quit | grep -q .; then
+  rm -rf "$TRAY_CHECK"
+  echo "AppImage is missing the AppIndicator tray library (libayatana-appindicator3). Install libayatana-appindicator3-dev before building." >&2
+  exit 1
+fi
+rm -rf "$TRAY_CHECK"
+
 # A build on a newer distribution raises the AppImage's glibc requirement,
 # which makes it unusable on older supported systems. Refuse to hand back an
 # artifact that cannot run on the Ubuntu 22.04 baseline.

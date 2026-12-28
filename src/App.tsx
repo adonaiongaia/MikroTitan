@@ -27,7 +27,14 @@ import { api, Events } from "./lib/api";
 import { engineActionLabel, engineLabel } from "./lib/engine-controller";
 import { activeRemoteProfile, linkedStatusText } from "./lib/remoteLink";
 import { errorMessage } from "./lib/format";
-import type { AppUpdateInfo, ScheduleRunEvent, ViewId } from "./types";
+import type {
+  AppQuitRequestedEvent,
+  AppUpdateInfo,
+  ScheduleRunEvent,
+  ViewId,
+} from "./types";
+
+const FLUSH_TIMEOUT_MS = 1_500;
 
 const HEADINGS: Record<ViewId, { title: string; subtitle: string }> = {
   chat: {
@@ -95,7 +102,8 @@ export default function App() {
   // The rail clears the request after focusing so remounting Chat cannot
   // replay an old Mod+K and steal focus.
   const consumeSearchFocus = useCallback(() => setFocusSearchSignal(0), []);
-  const closing = useRef(false);
+  const hiding = useRef(false);
+  const quitting = useRef(false);
 
   // App-wide shortcuts. ChatView owns the rail, panel and composer bindings;
   // these also work from every other view.
@@ -148,28 +156,71 @@ export default function App() {
       .then(({ getCurrentWindow }) => {
         const window = getCurrentWindow();
         return window.onCloseRequested(async (event) => {
-          if (closing.current) return;
-          closing.current = true;
+          // Close hides to the tray; only the tray Quit item exits. Give dirty
+          // chats a short flush budget, then hide so a save problem cannot
+          // trap the window open.
           event.preventDefault();
+          if (hiding.current) return;
+          hiding.current = true;
           try {
-            // close() can re-enter this listener on some Linux window
-            // managers. Give the flush a short budget, then destroy the
-            // window so a failed save can never trap the app open.
-            await Promise.race([
-              chat.flushAll(),
-              new Promise<void>((resolve) =>
-                globalThis.setTimeout(resolve, 1_500),
-              ),
-            ]);
-          } finally {
             try {
-              await window.destroy();
-            } catch {
-              await window.close();
+              await Promise.race([
+                chat.flushAll(),
+                new Promise<void>((resolve) =>
+                  globalThis.setTimeout(resolve, FLUSH_TIMEOUT_MS),
+                ),
+              ]);
+            } catch (err) {
+              setToast(errorMessage(err));
             }
+            try {
+              await window.hide();
+            } catch (err) {
+              setToast(errorMessage(err));
+            }
+          } finally {
+            hiding.current = false;
           }
         });
       })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [chat.flushAll]);
+
+  // The tray's Quit item asks the webview to flush first. Rust exits on its own
+  // fallback timer when the webview is gone or wedged.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<AppQuitRequestedEvent>(Events.appQuitRequested, () => {
+      if (quitting.current) return;
+      quitting.current = true;
+      void (async () => {
+        try {
+          await Promise.race([
+            chat.flushAll(),
+            new Promise<void>((resolve) =>
+              globalThis.setTimeout(resolve, FLUSH_TIMEOUT_MS),
+            ),
+          ]);
+        } catch {
+          // A failed save must not block Quit; Rust also exits on its timer.
+        }
+        try {
+          await api.quitApp();
+        } catch (err) {
+          quitting.current = false;
+          setToast(errorMessage(err));
+        }
+      })();
+    })
       .then((stop) => {
         if (disposed) stop();
         else unlisten = stop;

@@ -38,6 +38,7 @@ mod schedules;
 mod settings;
 mod symbols;
 mod system;
+mod tray;
 mod updater;
 mod util;
 mod whisper;
@@ -898,6 +899,10 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") {
                 linux_media::enable_media_capture(window.as_ref());
             }
+            // Build the tray before any close-to-tray path can hide the window.
+            // A failed tray build aborts startup instead of leaving a hidden
+            // window with no icon to restore it.
+            tray::setup(app)?;
             app.manage(artifact_frame::ArtifactFrames::default());
             let port = store.get().port;
             let memory = Arc::new(MemoryStore::load(data_dir.join("memory.json")));
@@ -1197,6 +1202,7 @@ fn main() {
             updater::check_app_update,
             updater::install_app_update,
             updater::restart_app,
+            tray::quit_app,
             updater::take_app_update_notice,
             updater::backups::list_update_backups,
             updater::backups::preview_update_cleanup,

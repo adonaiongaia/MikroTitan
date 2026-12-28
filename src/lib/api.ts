@@ -131,6 +131,7 @@ export const Events = {
   chatRagSources: "chat://rag-sources",
   appUpdateProgress: "app://update-progress",
   appUpdateAvailable: "app://update-available",
+  appQuitRequested: "app://quit-requested",
   modelImportProgress: "model-import://progress",
   modelProfileNotice: "model://profile-notice",
   scheduleRunQueued: "schedule://run-queued",
@@ -212,6 +213,8 @@ export const api = {
   installAppUpdate: () =>
     invoke<AppUpdateInstallResult>("install_app_update"),
   restartApp: () => invoke<void>("restart_app"),
+  /** Flush finished; exit through Rust's normal shutdown path. */
+  quitApp: () => invoke<void>("quit_app"),
   /** Drain a startup notice queued before the UI listener existed. */
   takeAppUpdateNotice: () =>
     invoke<AppUpdateInfo | null>("take_app_update_notice"),
