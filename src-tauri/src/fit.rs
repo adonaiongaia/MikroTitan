@@ -169,6 +169,17 @@ pub struct AutoTuneResult {
     pub requires_engine_switch: bool,
 }
 
+/// What Auto-Tune should do about Direct CPU MoE Compute for one GGUF.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MoeTunePlan {
+    /// True when the model should run with `--cpu-moe`.
+    pub direct_cpu_moe: bool,
+    /// The `--threads` value for the CPU experts: physical P-cores.
+    pub threads: Option<u32>,
+    /// Short sentence about the MoE model and where its experts run.
+    pub note: String,
+}
+
 // ---------------------------------------------------------------------------
 // Estimation
 // ---------------------------------------------------------------------------
@@ -386,6 +397,73 @@ fn gb(bytes: u64) -> String {
     }
 }
 
+fn describe_moe(
+    architecture: Option<&str>,
+    expert_count: Option<u32>,
+    expert_used_count: Option<u32>,
+) -> String {
+    let experts = match (expert_count, expert_used_count) {
+        (Some(total), Some(active)) => format!("{total} experts, {active} active"),
+        (Some(total), None) => format!("{total} experts"),
+        _ => "expert weights detected".to_string(),
+    };
+    match architecture.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(architecture) => format!("MoE model {architecture} ({experts})"),
+        None => format!("MoE model ({experts})"),
+    }
+}
+
+/// Decide the Direct CPU MoE settings for one GGUF model.
+///
+/// Direct CPU MoE only helps when the file really is MoE and its weights do
+/// not fit in VRAM: llama.cpp then keeps the experts in RAM on the CPU and
+/// leaves attention and shared layers on the GPU, instead of splitting whole
+/// layers between GPU and CPU. The CPU expert threads use the physical
+/// P-cores only, because SMT siblings and efficiency cores slow the GEMMs
+/// down. A dense model, a MoE model that fits in VRAM and a CPU-only launch
+/// keep the normal llama.cpp path.
+pub fn plan_moe_tune(
+    is_moe: bool,
+    architecture: Option<&str>,
+    expert_count: Option<u32>,
+    expert_used_count: Option<u32>,
+    tier: FitTier,
+    vram_budget_bytes: u64,
+    performance_cores: u32,
+) -> MoeTunePlan {
+    if !is_moe {
+        return MoeTunePlan::default();
+    }
+    let description = describe_moe(architecture, expert_count, expert_used_count);
+    match tier {
+        FitTier::FitsVram => MoeTunePlan {
+            direct_cpu_moe: false,
+            threads: None,
+            note: format!("{description} fits in VRAM, so the experts stay on the GPU."),
+        },
+        FitTier::RamGpuSplit if vram_budget_bytes > 0 => {
+            let threads = performance_cores.clamp(1, 256);
+            MoeTunePlan {
+                direct_cpu_moe: true,
+                threads: Some(threads),
+                note: format!(
+                    "{description} does not fit in VRAM; Direct CPU MoE keeps the experts in RAM on {threads} physical P-cores and avoids generic layer splitting."
+                ),
+            }
+        }
+        FitTier::RamGpuSplit => MoeTunePlan {
+            direct_cpu_moe: false,
+            threads: None,
+            note: format!("{description}; CPU-only launch, so no Direct CPU MoE split is needed."),
+        },
+        FitTier::RequiresSsdStreaming | FitTier::TightOrSlow => MoeTunePlan {
+            direct_cpu_moe: false,
+            threads: None,
+            note: format!("{description}."),
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Detection
 // ---------------------------------------------------------------------------
@@ -566,8 +644,13 @@ pub async fn auto_tune_for_model(
     };
 
     let display = path.to_string_lossy().to_string();
+    let gguf_info = if is_gguf {
+        crate::gguf::inspect(&display).ok()
+    } else {
+        None
+    };
     let (layer_count, trained_context) = if is_gguf {
-        let layers = crate::gguf::layer_count(&display);
+        let layers = gguf_info.as_ref().and_then(|info| info.layer_count);
         let trained = crate::companions::inspect_gguf_metadata(&display)
             .ok()
             .and_then(|info| info.context_length)
@@ -578,7 +661,7 @@ pub async fn auto_tune_for_model(
         (None, None)
     };
 
-    let estimate = tauri::async_runtime::spawn_blocking(move || {
+    let (estimate, vram_budget) = tauri::async_runtime::spawn_blocking(move || {
         let requested_ctx = if is_gguf {
             settings.llama_ctx_size
         } else {
@@ -588,7 +671,11 @@ pub async fn auto_tune_for_model(
             .map(|trained| requested_ctx.min(trained))
             .unwrap_or(requested_ctx);
         let profile = hardware_profile();
-        estimate_model_fit(size_bytes, layer_count, context, &profile)
+        let vram_budget = profile.vram_budget();
+        (
+            estimate_model_fit(size_bytes, layer_count, context, &profile),
+            vram_budget,
+        )
     })
     .await
     .map_err(|err| AppError::message(format!("The Auto-Tune task failed: {err}")))?;
@@ -598,6 +685,7 @@ pub async fn auto_tune_for_model(
     // them into per-model values for every other untuned model.
     let before_tune = next.clone();
     let mut changed: Vec<String> = Vec::new();
+    let mut moe_note: Option<String> = None;
 
     // A GGUF above RAM has nothing to tune: llama.cpp cannot load it, and a
     // `.jns` build is the only path that can stream it.
@@ -620,6 +708,40 @@ pub async fn auto_tune_for_model(
             next.llama_flash_attn = "on".into();
             changed.push("Flash Attention → on".into());
         }
+        // Only a readable header may decide MoE placement. A malformed file
+        // keeps whatever the user set instead of guessing dense.
+        if let Some(info) = &gguf_info {
+            let cores = crate::system::physical_performance_cores();
+            let plan = plan_moe_tune(
+                info.moe,
+                info.architecture.as_deref(),
+                info.expert_count,
+                info.expert_used_count,
+                estimate.tier,
+                vram_budget,
+                cores,
+            );
+            if !plan.note.is_empty() {
+                moe_note = Some(plan.note);
+            }
+            if plan.direct_cpu_moe {
+                if !next.llama_direct_cpu_moe {
+                    next.llama_direct_cpu_moe = true;
+                    changed.push("Direct CPU MoE → on".into());
+                }
+                if let Some(threads) = plan.threads {
+                    if next.llama_cpu_threads != threads {
+                        next.llama_cpu_threads = threads;
+                        changed.push(format!(
+                            "CPU MoE threads → {threads} (physical P-cores)"
+                        ));
+                    }
+                }
+            } else if next.llama_direct_cpu_moe {
+                next.llama_direct_cpu_moe = false;
+                changed.push("Direct CPU MoE → off".into());
+            }
+        }
     } else {
         if next.ctx_size != estimate.recommended_ctx_size {
             next.ctx_size = estimate.recommended_ctx_size;
@@ -629,28 +751,31 @@ pub async fn auto_tune_for_model(
 
     // A GGUF cannot stream until it is compiled, so the raw tier sentence
     // must not claim the streaming path is available today.
+    let mut reason = estimate.reason.clone();
+    if let Some(note) = &moe_note {
+        if !reason.is_empty() {
+            reason.push(' ');
+        }
+        reason.push_str(note);
+    }
     let notice = if estimate.uses_ssd_streaming && is_gguf {
-        let reason = estimate
-            .reason
-            .replace(
-                "SSD streaming will be I/O-bound",
-                "expect the slow drive to bottleneck .jns streaming",
-            );
+        let reason = reason.replace(
+            "SSD streaming will be I/O-bound",
+            "expect the slow drive to bottleneck .jns streaming",
+        );
         format!(
             "{reason} llama.cpp cannot hold this model in RAM. Compile it to .jns in the Compiler tab, switch to Janas, then Auto-Tune again."
         )
     } else if changed.is_empty() {
-        format!("Nothing to change. {}", estimate.reason)
+        format!("Nothing to change. {reason}")
     } else if is_gguf {
         format!(
-            "{} Applied: {}. Restart the engine to use them.",
-            estimate.reason,
+            "{reason} Applied: {}. Restart the engine to use them.",
             changed.join(", ")
         )
     } else {
         format!(
-            "{} Applied: {}. Restart the engine to use it.",
-            estimate.reason,
+            "{reason} Applied: {}. Restart the engine to use it.",
             changed.join(", ")
         )
     };
@@ -795,6 +920,97 @@ mod tests {
 
         assert_eq!(estimate.tier, FitTier::RamGpuSplit);
         assert!(estimate.reason.contains("could not be measured"));
+    }
+
+    #[test]
+    fn a_moe_model_larger_than_vram_uses_cpu_moe_on_p_cores() {
+        let plan = plan_moe_tune(
+            true,
+            Some("qwen3moe"),
+            Some(128),
+            Some(8),
+            FitTier::RamGpuSplit,
+            8 * GIB,
+            6,
+        );
+
+        assert!(plan.direct_cpu_moe);
+        assert_eq!(plan.threads, Some(6));
+        assert!(plan.note.contains("qwen3moe"), "{}", plan.note);
+        assert!(plan.note.contains("128 experts, 8 active"), "{}", plan.note);
+        assert!(plan.note.contains("6 physical P-cores"), "{}", plan.note);
+        assert!(
+            plan.note.contains("avoids generic layer splitting"),
+            "{}",
+            plan.note
+        );
+    }
+
+    #[test]
+    fn a_moe_model_that_fits_vram_keeps_its_experts_on_the_gpu() {
+        let plan = plan_moe_tune(
+            true,
+            Some("qwen3moe"),
+            Some(8),
+            Some(2),
+            FitTier::FitsVram,
+            24 * GIB,
+            8,
+        );
+
+        assert!(!plan.direct_cpu_moe);
+        assert_eq!(plan.threads, None);
+        assert!(plan.note.contains("stay on the GPU"), "{}", plan.note);
+    }
+
+    #[test]
+    fn cpu_only_and_dense_models_do_not_get_cpu_moe() {
+        let cpu_only = plan_moe_tune(
+            true,
+            Some("mixtral"),
+            Some(8),
+            Some(2),
+            FitTier::RamGpuSplit,
+            0,
+            8,
+        );
+        assert!(!cpu_only.direct_cpu_moe);
+        assert_eq!(cpu_only.threads, None);
+        assert!(cpu_only.note.contains("CPU-only"), "{}", cpu_only.note);
+
+        let dense = plan_moe_tune(
+            false,
+            Some("llama"),
+            None,
+            None,
+            FitTier::RamGpuSplit,
+            8 * GIB,
+            8,
+        );
+        assert_eq!(dense, MoeTunePlan::default());
+    }
+
+    #[test]
+    fn cpu_moe_threads_stay_in_range_and_describe_missing_counts() {
+        let low = plan_moe_tune(true, None, None, None, FitTier::RamGpuSplit, GIB, 0);
+        assert_eq!(low.threads, Some(1));
+        assert!(
+            low.note.contains("expert weights detected"),
+            "{}",
+            low.note
+        );
+
+        let high = plan_moe_tune(
+            true,
+            Some("qwen3moe"),
+            Some(64),
+            None,
+            FitTier::RamGpuSplit,
+            GIB,
+            999,
+        );
+        assert_eq!(high.threads, Some(256));
+        assert!(high.note.contains("64 experts"), "{}", high.note);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Boxes,
   Check,
   Download,
   Eye,
@@ -29,6 +30,7 @@ import type {
   ModelBundle,
 } from "../../types";
 import { Button } from "../ui/Button";
+import { MoeBadge } from "./MoeBadge";
 
 interface CompanionDrawerProps {
   pairing: CompanionPairing;
@@ -190,6 +192,9 @@ export function CompanionDrawer({
             vocab_size: candidate.vocab_size,
             context_length: null,
             projection_dim: null,
+            moe: false,
+            expert_count: null,
+            expert_used_count: null,
             parameter_estimate: candidate.parameter_estimate,
             byte_size: candidate.size_bytes,
             quant: candidate.quant,
@@ -507,6 +512,11 @@ export function CompanionDrawer({
                   {pairing.main.architecture}
                 </span>
               ) : null}
+              <MoeBadge
+                moe={pairing.main.moe}
+                expertCount={pairing.main.expert_count}
+                expertUsedCount={pairing.main.expert_used_count}
+              />
               {pairing.main.vocab_size ? (
                 <span className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-[8px] text-slate-400">
                   {pairing.main.vocab_size.toLocaleString()} vocab
@@ -540,6 +550,25 @@ export function CompanionDrawer({
           {downloadNote ? (
             <p className="rounded-xl border border-sky-400/20 bg-sky-400/5 px-3 py-2 text-[10px] leading-4 text-sky-200/80">
               {downloadNote}
+            </p>
+          ) : null}
+
+          {pairing.main.moe ? (
+            <p className="flex items-start gap-2 rounded-xl border border-cyan-400/20 bg-cyan-400/5 px-3 py-2 text-[10px] leading-4 text-cyan-100/80">
+              <Boxes className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                Mixture-of-Experts
+                {pairing.main.expert_count
+                  ? ` with ${pairing.main.expert_count} routed experts`
+                  : ""}
+                {pairing.main.expert_count && pairing.main.expert_used_count
+                  ? ` and ${pairing.main.expert_used_count} active per token`
+                  : pairing.main.expert_used_count
+                    ? ` with ${pairing.main.expert_used_count} active per token`
+                    : ""}
+                . Auto-Tune turns on Direct CPU MoE when this model needs a RAM
+                + GPU split.
+              </span>
             </p>
           ) : null}
 

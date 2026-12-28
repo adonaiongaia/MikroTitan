@@ -748,8 +748,10 @@ export function EnginePanel({
   /**
    * One click: measure the active model against this machine and set the
    * context, Flash Attention and GPU offload it can actually sustain. Offload
-   * stays on Auto so llama.cpp's own fitting is not disabled. A model above
-   * system RAM is left untouched and the notice offers Janas instead.
+   * stays on Auto so llama.cpp's own fitting is not disabled. A MoE GGUF that
+   * does not fit in VRAM gets Direct CPU MoE with its threads set to the
+   * physical P-cores. A model above system RAM is left untouched and the
+   * notice offers Janas instead.
    */
   const autoTune = async () => {
     if (!settings || tuning) return;
@@ -2108,7 +2110,7 @@ function LlamaEngineSection({
               type="button"
               onClick={onAutoTune}
               disabled={tuning || !canTune}
-              title="Set GPU layers, context size and Flash Attention from this machine's RAM and VRAM"
+              title="Set GPU layers, context size, Flash Attention and, for MoE models larger than VRAM, Direct CPU MoE on physical P-cores"
               className="inline-flex items-center gap-1 rounded-lg border border-acid-400/30 bg-acid-400/10 px-2 py-1 text-[9.5px] font-medium text-acid-200 transition hover:bg-acid-400/20 disabled:opacity-40"
             >
               {tuning ? (
@@ -2123,8 +2125,10 @@ function LlamaEngineSection({
             Reads RAM, VRAM and the active model header, then sets the context,
             Flash Attention and GPU offload to{" "}
             <span className="font-mono">Auto</span> so llama.cpp fits the
-            remaining layers to this machine. A model larger than RAM is left
-            alone so Janas can stream it.
+            remaining layers to this machine. A Mixture-of-Experts model that
+            is larger than VRAM gets Direct CPU MoE with its threads set to the
+            physical P-cores. A model larger than RAM is left alone so Janas
+            can stream it.
           </p>
           {tuneNotice ? (
             <div className="mt-2 rounded-lg border border-white/5 bg-ink-950/50 px-2 py-1.5">
@@ -2229,8 +2233,10 @@ function LlamaEngineSection({
           </label>
         ) : null}
         <p className="text-[9px] leading-4 text-slate-600">
-          Sets a 2 GiB MoE cache and keeps expert weights in system RAM. Use 0
-          for llama.cpp's thread default; override the cache with{" "}
+          Sets a 2 GiB MoE cache and keeps expert weights in system RAM. The
+          cache flags are skipped when the GPU has less free VRAM than the
+          cache or the launch is pinned to the CPU. Use 0 for llama.cpp's
+          thread default; override the cache with{" "}
           <span className="font-mono text-slate-500">--moe-cache-mib</span> in
           Extra llama arguments.
         </p>

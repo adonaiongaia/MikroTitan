@@ -693,6 +693,14 @@ export interface GgufModelInfo {
   path: string;
   architecture: string | null;
   layer_count: number | null;
+  sliding_window: boolean;
+  hybrid_attention: boolean;
+  /** `<architecture>.expert_count`, when the model is MoE. */
+  expert_count: number | null;
+  /** `<architecture>.expert_used_count`: the experts chosen per token. */
+  expert_used_count: number | null;
+  /** The header declares experts or the tensor table has expert weights. */
+  moe: boolean;
 }
 
 export interface ChatUsage {
@@ -1435,6 +1443,12 @@ export interface LibraryModel {
   lora: boolean;
   /** A vision projector (`--mmproj`), never a chat model. */
   mmproj: boolean;
+  /** MoE GGUF from the header (or expert tensors): Auto-Tune enables Direct CPU MoE when it does not fit VRAM. */
+  moe: boolean;
+  /** `<architecture>.expert_count`: routed experts, when declared. */
+  expert_count: number | null;
+  /** `<architecture>.expert_used_count`: active experts per token. */
+  expert_used_count: number | null;
   /** A `<model>-mtp.jns` companion. The Library hides it from the list. */
   mtp_sidecar: boolean;
   /** A downloaded detached MTP head (.gguf or .jns). Hidden from the list. */
@@ -1476,6 +1490,12 @@ export interface GgufCompanionInfo {
   context_length: number | null;
   /** A projector's output width; must match the main model's hidden size. */
   projection_dim: number | null;
+  /** Mixture-of-Experts from the header or expert tensors. */
+  moe: boolean;
+  /** `<architecture>.expert_count`: routed experts, when declared. */
+  expert_count: number | null;
+  /** `<architecture>.expert_used_count`: active experts per token. */
+  expert_used_count: number | null;
   parameter_estimate: number | null;
   byte_size: number;
   quant: string;

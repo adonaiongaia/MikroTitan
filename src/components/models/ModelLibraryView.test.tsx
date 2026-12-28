@@ -10,8 +10,10 @@ import type {
 import {
   CompanionRowBadges,
   isLibraryModelVisible,
+  modelSearchText,
 } from "./ModelLibraryView";
 import { CompanionDrawer } from "./CompanionDrawer";
+import { MoeBadge } from "./MoeBadge";
 
 vi.mock("../../lib/api", () => ({ api: {} }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({
@@ -54,6 +56,9 @@ function model(overrides: Partial<LibraryModel> = {}): LibraryModel {
     fit,
     lora: false,
     mmproj: false,
+    moe: false,
+    expert_count: null,
+    expert_used_count: null,
     mtp_sidecar: false,
     mtp_head: false,
     mtp_configured: false,
@@ -76,6 +81,9 @@ function companionInfo(
     vocab_size: null,
     context_length: null,
     projection_dim: null,
+    moe: false,
+    expert_count: null,
+    expert_used_count: null,
     parameter_estimate: null,
     byte_size: 1_000_000,
     quant: "Q4_K_M",
@@ -290,6 +298,56 @@ describe("Library companion rows", () => {
   });
 });
 
+describe("MoE badge", () => {
+  it("shows expert counts and explains Direct CPU MoE Auto-Tune", () => {
+    const html = renderToStaticMarkup(
+      <MoeBadge moe expertCount={64} expertUsedCount={4} />,
+    );
+    expect(html).toContain("MoE");
+    expect(html).toContain("64 experts");
+    expect(html).toContain("4 active");
+    expect(html).toContain("Direct CPU MoE");
+  });
+
+  it("marks an MoE whose header has no expert counts", () => {
+    const html = renderToStaticMarkup(
+      <MoeBadge moe expertCount={null} expertUsedCount={null} />,
+    );
+    expect(html).toContain("MoE");
+    expect(html).toContain("expert weights");
+  });
+
+  it("renders nothing for a dense model", () => {
+    expect(
+      renderToStaticMarkup(
+        <MoeBadge moe={false} expertCount={null} expertUsedCount={null} />,
+      ),
+    ).toBe("");
+  });
+
+  it("matches MoE search terms including counts and Auto-Tune", () => {
+    const moe = model({
+      moe: true,
+      expert_count: 64,
+      expert_used_count: 4,
+    });
+    const text = modelSearchText(moe);
+    for (const term of [
+      "moe",
+      "mixture of experts",
+      "64 experts",
+      "4 active",
+      "direct cpu moe",
+      "auto-tune",
+    ]) {
+      expect(text).toContain(term);
+    }
+    const weightsOnly = modelSearchText(model({ moe: true }));
+    expect(weightsOnly).toContain("expert weights");
+    expect(modelSearchText(model())).not.toContain("moe");
+  });
+});
+
 describe("shared CompanionDrawer", () => {
   const renderDrawer = (value: CompanionPairing) =>
     renderToStaticMarkup(
@@ -332,6 +390,19 @@ describe("shared CompanionDrawer", () => {
     expect(html).toContain("Use bundle");
     expect(html).not.toContain("Speculative draft model");
     expect(html).not.toContain("LoRA adapters");
+  });
+
+  it("surfaces MoE expert counts and Direct CPU MoE Auto-Tune in the header", () => {
+    const info = companionInfo("/models/lfm2.5-24b-a2b.gguf", {
+      moe: true,
+      expert_count: 64,
+      expert_used_count: 4,
+    });
+    const html = renderDrawer(pairing("llama", { main: info, repo: null }));
+    expect(html).toContain("MoE");
+    expect(html).toContain("64 experts");
+    expect(html).toContain("4 active");
+    expect(html).toContain("Direct CPU MoE");
   });
 
   it("keeps draft and LoRA sections for a GGUF bundle", () => {

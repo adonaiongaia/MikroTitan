@@ -26,7 +26,7 @@ use tauri::{
 use crate::{
     engine::{EngineManager, EngineSnapshot, EngineStatus},
     engines::{self, set_test_bin_dir, EngineKind, EngineSupervisor},
-    settings::AppSettings,
+    settings::{AppSettings, SettingsStore},
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -765,6 +765,313 @@ async fn real_engines_fall_back_to_loopback_and_keep_their_launch_key() {
         );
     }
     drop(captured);
+    drop(cleanup);
+}
+
+/// Manual live check of Auto-Tune on a real MoE GGUF.
+///
+/// It runs the real `auto_tune_for_model` command against a temporary
+/// SettingsStore (the user's settings.json is never touched), then launches
+/// the managed llama-server through the real supervisor and checks that the
+/// child process received `--cpu-moe` and `--threads <physical P-cores>`.
+///
+/// Run with:
+/// `MIKROTITAN_REAL_MOE_GGUF=/path/moe.gguf cargo test --manifest-path src-tauri/Cargo.toml \
+///     auto_tune_real_moe_model_uses_cpu_moe_and_p_core_threads -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs Auto-Tune and real llama-server against a local MoE GGUF"]
+async fn auto_tune_real_moe_model_uses_cpu_moe_and_p_core_threads() {
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
+    let data_dir = std::env::var_os("MIKROTITAN_REAL_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share/dev.mikrotitan.studio"));
+    let source_bin = std::env::var_os("MIKROTITAN_REAL_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("bin"));
+    assert!(
+        source_bin.join("llama-server").is_file(),
+        "missing llama-server in {}",
+        source_bin.display()
+    );
+    let gguf = std::env::var_os("MIKROTITAN_REAL_MOE_GGUF")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let path = data_dir.join(
+                "models/AtomicChat/LFM2.5-24B-A2B-Uncensored-GGUF/LFM2.5-24B-A2B-Uncensored-AD-Q4_K_M.gguf",
+            );
+            path.is_file().then_some(path)
+        })
+        .expect("no MoE GGUF: set MIKROTITAN_REAL_MOE_GGUF");
+    assert!(gguf.is_file(), "missing MoE GGUF at {}", gguf.display());
+
+    let root = std::env::temp_dir().join(format!(
+        "mikrotitan-live-auto-tune-{}",
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&root).expect("create live auto-tune test root");
+    let cleanup = Cleanup {
+        root: root.clone(),
+        pid: Arc::new(AtomicU32::new(0)),
+    };
+
+    // A temporary settings store keeps the live check away from the user's
+    // real settings.json and model profiles.
+    let store = Arc::new(
+        SettingsStore::load(root.join("config"), root.join("data"), None)
+            .expect("load temporary settings store"),
+    );
+    let mut initial = store.get();
+    initial.host = "127.0.0.1".into();
+    initial.llama_model_path = gguf.to_string_lossy().to_string();
+    initial.llama_port = free_port();
+    initial.llama_ctx_size = 16_384;
+    initial.llama_flash_attn = "auto".into();
+    initial.llama_direct_cpu_moe = false;
+    initial.llama_cpu_threads = 0;
+    initial.llama_mtp_mode = "off".into();
+    initial.llama_mtp_path.clear();
+    initial.llama_draft_path.clear();
+    initial.llama_mmproj_path.clear();
+    initial.llama_loras.clear();
+    initial.llama_extra_args.clear();
+    store.save(initial).expect("save temporary settings");
+
+    let staged_bin = stage_real_bin_dir(&source_bin, &root);
+    set_test_bin_dir(staged_bin);
+
+    let app = mock_app();
+    let handle = app.handle().clone();
+    app.manage(store.clone());
+
+    let result = crate::fit::auto_tune_for_model(
+        app.state::<Arc<SettingsStore>>(),
+        Some(gguf.to_string_lossy().to_string()),
+    )
+    .await
+    .expect("auto-tune the real MoE model");
+    println!("Auto-Tune notice: {}", result.notice);
+    println!(
+        "Auto-Tune values: direct_cpu_moe={} llama_cpu_threads={} llama_ctx_size={} llama_flash_attn={} llama_gpu_layers={}",
+        result.settings.llama_direct_cpu_moe,
+        result.settings.llama_cpu_threads,
+        result.settings.llama_ctx_size,
+        result.settings.llama_flash_attn,
+        result.settings.llama_gpu_layers,
+    );
+    let expected_cores = crate::system::physical_performance_cores();
+    assert!(
+        result.settings.llama_direct_cpu_moe,
+        "Auto-Tune did not enable Direct CPU MoE: {}",
+        result.notice
+    );
+    assert_eq!(
+        result.settings.llama_cpu_threads, expected_cores,
+        "Auto-Tune did not set --threads to the physical P-cores"
+    );
+    assert!(
+        result.notice.contains("experts"),
+        "notice does not name the experts: {}",
+        result.notice
+    );
+    assert!(
+        result.notice.contains("physical P-cores"),
+        "notice does not name the physical P-cores: {}",
+        result.notice
+    );
+    assert!(!result.requires_engine_switch);
+
+    let logs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let logs_for_listener = logs.clone();
+    let _log_listener = app.listen("engine://log", move |event| {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(event.payload()) {
+            let stream = value
+                .get("stream")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown");
+            let line = value
+                .get("line")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            logs_for_listener
+                .lock()
+                .expect("log capture lock")
+                .push((stream.to_string(), line.to_string()));
+        }
+    });
+
+    let manager = Arc::new(EngineManager::new(free_port()));
+    app.manage(manager.clone());
+    let supervisor = Arc::new(EngineSupervisor::<MockRuntime>::new_mock(manager));
+    app.manage(supervisor.clone());
+
+    let mut launch_settings = store.get();
+    launch_settings.llama_port = free_port();
+    launch_settings.host = "127.0.0.1".into();
+    let snapshot = match supervisor
+        .switch(&handle, &launch_settings, Some(EngineKind::Llama))
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(err) => panic!(
+            "llama-server failed to start with the Auto-Tune settings: {err}; logs: {:?}",
+            log_tail(&logs)
+        ),
+    };
+    if let Some(pid) = snapshot.pid {
+        cleanup.pid.store(pid, Ordering::SeqCst);
+    }
+    let ready = wait_until_ready_real(&supervisor, EngineKind::Llama, &logs).await;
+    let pid = ready.pid.expect("ready llama-server pid");
+    cleanup.pid.store(pid, Ordering::SeqCst);
+    println!("llama-server pid {pid} is ready");
+
+    let args = process_args(pid).expect("read llama-server /proc/<pid>/cmdline");
+    println!("llama-server args: {}", args.join(" "));
+    assert!(
+        args.iter().any(|arg| arg == "--cpu-moe"),
+        "llama-server started without --cpu-moe: {}",
+        args.join(" ")
+    );
+    assert!(
+        follows(&args, "--threads", &expected_cores.to_string()),
+        "llama-server started without --threads {expected_cores}: {}",
+        args.join(" ")
+    );
+    let hardware = crate::fit::hardware_profile();
+    let vram_budget = if hardware.vram_free_bytes > 0 {
+        hardware.vram_free_bytes
+    } else {
+        hardware.vram_total_bytes
+    };
+    if vram_budget < 2048 * 1024 * 1024 {
+        // The adapter must drop the 2 GiB GPU cache when the GPU cannot hold
+        // it; llama-server otherwise loses the Vulkan device at load.
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--moe-cache-mib" || arg == "--moe-cache-cpu-share"),
+            "low-VRAM GPU kept the 2 GiB MoE cache flags: {}",
+            args.join(" ")
+        );
+    } else {
+        assert!(
+            follows(&args, "--moe-cache-mib", "2048"),
+            "llama-server started without the MoE cache: {}",
+            args.join(" ")
+        );
+        assert!(
+            follows(&args, "--moe-cache-cpu-share", "1.0"),
+            "llama-server started without the MoE CPU share: {}",
+            args.join(" ")
+        );
+    }
+
+    let interesting: Vec<String> = logs
+        .lock()
+        .expect("log capture lock")
+        .iter()
+        .map(|(_, line)| line.clone())
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("moe")
+                || lower.contains("expert")
+                || lower.contains("thread")
+                || lower.contains("offload")
+                || lower.contains("cpu")
+        })
+        .take(30)
+        .collect();
+    println!("llama-server MoE/thread logs:\n{}", interesting.join("\n"));
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(120))
+        .no_proxy()
+        .build()
+        .expect("build live auto-tune HTTP client");
+    let active = supervisor.active_info().await.expect("active llama info");
+    let model_name = launch_settings
+        .model_display_name()
+        .unwrap_or_else(|| "local".into());
+    let (status, body) = chat_status(
+        &client,
+        &format!("http://{}:{}", active.host, active.port),
+        None,
+        &model_name,
+    )
+    .await;
+    println!("chat status {status}: {body}");
+    assert_eq!(status, 200, "llama-server did not answer a chat request: {body}");
+
+    supervisor
+        .switch(&handle, &launch_settings, None)
+        .await
+        .expect("stop live llama-server");
+    cleanup.pid.store(0, Ordering::SeqCst);
+
+    // The same Auto-Tune settings with an explicit CPU-only layer count must
+    // start too: `--device none` conflicts with the MoE GPU cache, so the
+    // adapter has to drop the cache flags while keeping --cpu-moe and
+    // --threads.
+    let mut pinned = launch_settings.clone();
+    pinned.llama_gpu_layers = 0;
+    pinned.llama_port = free_port();
+    let snapshot = match supervisor
+        .switch(&handle, &pinned, Some(EngineKind::Llama))
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(err) => panic!(
+            "CPU-pinned llama-server failed to start with Direct CPU MoE: {err}; logs: {:?}",
+            log_tail(&logs)
+        ),
+    };
+    if let Some(pid) = snapshot.pid {
+        cleanup.pid.store(pid, Ordering::SeqCst);
+    }
+    let ready = wait_until_ready_real(&supervisor, EngineKind::Llama, &logs).await;
+    let pid = ready.pid.expect("ready CPU-pinned llama-server pid");
+    cleanup.pid.store(pid, Ordering::SeqCst);
+    let args = process_args(pid).expect("read CPU-pinned llama-server cmdline");
+    println!("CPU-pinned llama-server args: {}", args.join(" "));
+    assert!(
+        follows(&args, "--device", "none"),
+        "CPU-only launch was not pinned with --device none: {}",
+        args.join(" ")
+    );
+    assert!(args.iter().any(|arg| arg == "--cpu-moe"), "{}", args.join(" "));
+    assert!(
+        follows(&args, "--threads", &expected_cores.to_string()),
+        "CPU-only launch lost --threads {expected_cores}: {}",
+        args.join(" ")
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg == "--moe-cache-mib" || arg == "--moe-cache-cpu-share"),
+        "CPU-pinned launch kept the GPU-only MoE cache flags: {}",
+        args.join(" ")
+    );
+    let active = supervisor.active_info().await.expect("active CPU-pinned info");
+    println!("CPU-pinned adapter warning: {:?}", active.warning);
+    let (status, body) = chat_status(
+        &client,
+        &format!("http://{}:{}", active.host, active.port),
+        None,
+        &model_name,
+    )
+    .await;
+    println!("CPU-pinned chat status {status}: {body}");
+    assert_eq!(
+        status, 200,
+        "CPU-pinned llama-server did not answer a chat request: {body}"
+    );
+
+    supervisor
+        .switch(&handle, &pinned, None)
+        .await
+        .expect("stop CPU-pinned llama-server");
+    cleanup.pid.store(0, Ordering::SeqCst);
     drop(cleanup);
 }
 

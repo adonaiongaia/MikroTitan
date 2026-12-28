@@ -483,17 +483,21 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             pinned_to_cpu = pins_cpu(&args);
             build_warnings.push(warning);
         }
+        let hardware = crate::fit::hardware_profile();
         if let Some(warning) = guard_integrated_gpu_memory(
             &mut args,
             settings,
             &layout,
             &output,
-            &crate::fit::hardware_profile(),
+            &hardware,
         ) {
             pinned_to_cpu = true;
             build_warnings.push(warning);
         }
         apply_launch_step(&mut args, &effective, &layout);
+        if let Some(warning) = guard_moe_cache(&mut args, &effective, &hardware) {
+            build_warnings.push(warning);
+        }
         // An offloaded projector aborts the Vulkan vision warmup even when the
         // model itself fits the GPU, so keep the projector on the CPU on every
         // Vulkan launch, not only the CPU-pinned ones.
@@ -989,6 +993,86 @@ fn guard_integrated_gpu_memory(
         estimate.total_needed_bytes as f64 / GIB,
         ram_budget as f64 / GIB,
     ))
+}
+
+/// Direct CPU MoE's GPU expert cache (`--moe-cache-mib` plus
+/// `--moe-cache-cpu-share`) is optional: `--cpu-moe` keeps the experts in RAM
+/// without it. The cache breaks two launches an Auto-Tune user can hit:
+///
+/// * A launch pinned to the CPU (`--device none`, from a zero layer count, the
+///   integrated-GPU guard or the CPU fallback rung) exits at load with
+///   "MoE cache requires a GPU backend".
+/// * A GPU with less free memory than the adapter's 2 GiB cache request can
+///   lose its Vulkan device at load (`radv/amdgpu: Not enough memory for
+///   command submission`, as seen on a 512 MB iGPU).
+///
+/// Drop the adapter's cache flags in both cases and keep the expert and
+/// thread flags. Flags the user wrote in Extra llama arguments are left alone.
+fn guard_moe_cache(
+    args: &mut Vec<String>,
+    settings: &AppSettings,
+    hardware: &crate::fit::HardwareProfile,
+) -> Option<String> {
+    const MOE_CACHE_MIB: u64 = 2048;
+    if !settings.llama_direct_cpu_moe {
+        return None;
+    }
+    let cpu_pinned = pins_cpu(args);
+    let vram_budget = if hardware.vram_free_bytes > 0 {
+        hardware.vram_free_bytes
+    } else {
+        hardware.vram_total_bytes
+    };
+    let cache_bytes = MOE_CACHE_MIB * 1024 * 1024;
+    if !cpu_pinned && vram_budget >= cache_bytes {
+        return None;
+    }
+    let extra = &settings.llama_extra_args;
+    let mut removed = false;
+    for flag in ["--moe-cache-mib", "--moe-cache-cpu-share"] {
+        if sets_extra_flag(extra, &[flag]) {
+            continue;
+        }
+        removed |= strip_flag_with_value(args, flag);
+    }
+    if !removed {
+        return None;
+    }
+    let warning = if cpu_pinned {
+        "Direct CPU MoE's GPU cache flags were omitted because this launch is pinned to the CPU (`--device none`); the experts still run on the CPU with `--cpu-moe` and the configured threads. Add `--moe-cache-mib` to Extra llama arguments to force the cache."
+            .to_string()
+    } else {
+        format!(
+            "Direct CPU MoE's {MOE_CACHE_MIB} MiB GPU cache needs more free VRAM than this GPU has ({} MiB). The cache flags were omitted; the experts still run in RAM with `--cpu-moe` and the configured threads.",
+            vram_budget / (1024 * 1024)
+        )
+    };
+    Some(warning)
+}
+
+/// Remove every `flag value` and `flag=value` spelling from the argument list.
+fn strip_flag_with_value(args: &mut Vec<String>, flag: &str) -> bool {
+    let before = args.len();
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].clone();
+        if argument == flag {
+            args.remove(index);
+            if index < args.len() && !args[index].starts_with('-') {
+                args.remove(index);
+            }
+            continue;
+        }
+        if argument
+            .strip_prefix(flag)
+            .is_some_and(|rest| rest.starts_with('='))
+        {
+            args.remove(index);
+            continue;
+        }
+        index += 1;
+    }
+    args.len() != before
 }
 
 /// Keep the multimodal projector on the CPU on Vulkan, even when the model
@@ -3516,6 +3600,97 @@ mod tests {
         assert!(joined.contains("--moe-cache-mib 4096"));
         assert!(joined.contains("--threads 3"));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn direct_cpu_moe_cache_is_omitted_on_a_cpu_pinned_launch() {
+        let mut settings = AppSettings::default();
+        settings.llama_direct_cpu_moe = true;
+        let mut hardware = crate::fit::HardwareProfile::default();
+        hardware.vram_total_bytes = 8 * 1024 * 1024 * 1024;
+        hardware.vram_free_bytes = hardware.vram_total_bytes;
+        let mut args: Vec<String> = [
+            "--cpu-moe",
+            "--moe-cache-mib",
+            "2048",
+            "--moe-cache-cpu-share=1.0",
+            "--device",
+            "none",
+            "--threads",
+            "6",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let warning = guard_moe_cache(&mut args, &settings, &hardware)
+            .expect("CPU-pinned Direct CPU MoE needs a warning");
+        assert!(warning.contains("--device none"), "{warning}");
+        assert_eq!(
+            args,
+            vec![
+                "--cpu-moe".to_string(),
+                "--device".to_string(),
+                "none".to_string(),
+                "--threads".to_string(),
+                "6".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_cpu_moe_cache_is_omitted_when_free_vram_cannot_hold_it() {
+        let mut settings = AppSettings::default();
+        settings.llama_direct_cpu_moe = true;
+        let mut args: Vec<String> = [
+            "--n-gpu-layers",
+            "auto",
+            "--cpu-moe",
+            "--moe-cache-mib",
+            "2048",
+            "--moe-cache-cpu-share",
+            "1.0",
+            "--threads",
+            "6",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let mut small = crate::fit::HardwareProfile::default();
+        small.vram_total_bytes = 512 * 1024 * 1024;
+        small.vram_free_bytes = 54 * 1024 * 1024;
+        let warning = guard_moe_cache(&mut args, &settings, &small)
+            .expect("a 54 MB GPU cannot hold the 2 GiB cache");
+        assert!(warning.contains("2048 MiB"), "{warning}");
+        assert!(args.iter().any(|argument| argument == "--cpu-moe"));
+        assert_eq!(
+            args.iter()
+                .filter(|argument| *argument == "--moe-cache-mib" || *argument == "--moe-cache-cpu-share")
+                .count(),
+            0
+        );
+        assert!(args.windows(2).any(|pair| pair[0] == "--threads" && pair[1] == "6"));
+
+        // A discrete GPU with room keeps the cache flags untouched.
+        let mut args: Vec<String> = ["--cpu-moe", "--moe-cache-mib", "2048"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut large = crate::fit::HardwareProfile::default();
+        large.vram_total_bytes = 12 * 1024 * 1024 * 1024;
+        large.vram_free_bytes = 10 * 1024 * 1024 * 1024;
+        assert!(guard_moe_cache(&mut args, &settings, &large).is_none());
+        assert_eq!(args.len(), 3);
+
+        // Explicit Extra llama arguments still win.
+        settings.llama_extra_args = "--moe-cache-mib 1024".into();
+        let mut args: Vec<String> = ["--cpu-moe", "--moe-cache-mib", "1024"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert!(guard_moe_cache(&mut args, &settings, &small).is_none());
+        assert_eq!(args.len(), 3);
     }
 
     #[test]

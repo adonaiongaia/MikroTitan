@@ -41,6 +41,7 @@ import { Button } from "../ui/Button";
 import { CompanionDrawer } from "./CompanionDrawer";
 import { FitBadge } from "./FitBadge";
 import { ModelImportDialog } from "./ModelImportDialog";
+import { MoeBadge, moeBadgeCopy } from "./MoeBadge";
 
 interface ModelLibraryViewProps {
   onUseModel: (path: string) => Promise<void>;
@@ -64,6 +65,30 @@ export function isLibraryModelVisible(model: LibraryModel): boolean {
     !model.mtp_head &&
     !(model.format === "JNS" && model.mmproj)
   );
+}
+
+/** Lowercase text matched by the Library filter for one model. */
+export function modelSearchText(model: LibraryModel): string {
+  const moe = moeBadgeCopy(
+    model.moe,
+    model.expert_count,
+    model.expert_used_count,
+  );
+  return [
+    model.name,
+    model.architecture,
+    model.quant,
+    model.publisher,
+    model.repo ?? "",
+    model.fit.label,
+    model.thinking ? "thinking reasoning" : "",
+    model.tools ? "tools tool calling" : "",
+    moe
+      ? `moe mixture of experts direct cpu moe auto-tune ${moe.detail}`
+      : "",
+  ]
+    .join(" ")
+    .toLowerCase();
 }
 
 export function ModelLibraryView({
@@ -288,13 +313,7 @@ export function ModelLibraryView({
     const needle = query.trim().toLowerCase();
     if (!needle) return visibleModels;
     return visibleModels.filter((model) =>
-      `${model.name} ${model.architecture} ${model.quant} ${model.publisher} ${
-        model.repo ?? ""
-      } ${model.fit.label} ${model.thinking ? "thinking reasoning" : ""} ${
-        model.tools ? "tools tool calling" : ""
-      }`
-        .toLowerCase()
-        .includes(needle),
+      modelSearchText(model).includes(needle),
     );
   }, [visibleModels, query]);
 
@@ -351,8 +370,13 @@ export function ModelLibraryView({
             <span className="inline-flex items-center gap-1 text-emerald-300/80">
               <Wrench className="h-2.5 w-2.5" /> tools
             </span>
+            <span className="inline-flex items-center gap-1 text-cyan-300/80">
+              <Boxes className="h-2.5 w-2.5" /> MoE
+            </span>
             <span className="text-slate-700">·</span>
-            <span>Architecture and capabilities use metadata and filenames.</span>
+            <span>
+              Architecture, capabilities and MoE use metadata and filenames.
+            </span>
           </span>
         </div>
       </div>
@@ -443,6 +467,11 @@ export function ModelLibraryView({
                     </p>
                     <div className="mt-1.5 flex flex-wrap items-center gap-1">
                       <FitBadge fit={model.fit} format={model.format} />
+                      <MoeBadge
+                        moe={model.moe}
+                        expertCount={model.expert_count}
+                        expertUsedCount={model.expert_used_count}
+                      />
                     </div>
                     {model.thinking || model.tools ? (
                       <div className="mt-1 flex flex-wrap items-center gap-1">

@@ -139,6 +139,130 @@ pub fn hardware_summary() -> HardwareSummary {
     }
 }
 
+// ---------------------------------------------------------------------------
+// CPU topology
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct CpuSlot {
+    package: u32,
+    core: u32,
+    capacity: Option<u32>,
+}
+
+/// Count physical performance cores: one thread per physical core, and on a
+/// hybrid CPU (Intel P/E cores or Apple Silicon) only the fast cores. SMT
+/// hyperthreads and efficiency cores make llama.cpp's CPU MoE compute slower
+/// than one thread per P-core, so Auto-Tune passes this count to `--threads`.
+/// Falls back to the logical CPU count when the topology cannot be read.
+pub fn physical_performance_cores() -> u32 {
+    #[cfg(target_os = "linux")]
+    if let Some(count) =
+        linux_performance_cores(Path::new("/sys/devices/system/cpu"))
+    {
+        if count > 0 {
+            return count.clamp(1, 256);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(count) = macos_performance_cores() {
+        if count > 0 {
+            return count.clamp(1, 256);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|value| value.get() as u32)
+        .unwrap_or(1)
+        .clamp(1, 256)
+}
+
+#[cfg(target_os = "linux")]
+fn read_u32_file(path: &Path) -> Option<u32> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+}
+
+/// Read the sysfs CPU topology. Online CPUs are grouped by (package, core id)
+/// so SMT siblings count once. When `cpu_capacity` exposes heterogeneous cores
+/// (P-cores high, E-cores low), only the fastest capacity group is kept.
+#[cfg(target_os = "linux")]
+fn linux_performance_cores(root: &Path) -> Option<u32> {
+    let entries = fs::read_dir(root).ok()?;
+    let mut cpus: Vec<CpuSlot> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name
+            .strip_prefix("cpu")
+            .and_then(|rest| rest.parse::<u32>().ok())
+            .is_none()
+        {
+            continue;
+        }
+        let dir = entry.path();
+        // cpu0 has no `online` file and is always online.
+        if let Ok(online) = fs::read_to_string(dir.join("online")) {
+            if online.trim() == "0" {
+                continue;
+            }
+        }
+        let Some(core) = read_u32_file(&dir.join("topology/core_id")) else {
+            continue;
+        };
+        let package = read_u32_file(&dir.join("topology/physical_package_id")).unwrap_or(0);
+        let capacity = read_u32_file(&dir.join("cpu_capacity"));
+        cpus.push(CpuSlot {
+            package,
+            core,
+            capacity,
+        });
+    }
+    if cpus.is_empty() {
+        return None;
+    }
+    let max_capacity = cpus.iter().filter_map(|cpu| cpu.capacity).max();
+    let heterogeneous = max_capacity
+        .map(|max| {
+            max > 0
+                && cpus
+                    .iter()
+                    .any(|cpu| cpu.capacity.map(|capacity| capacity < max).unwrap_or(false))
+        })
+        .unwrap_or(false);
+    let mut cores = std::collections::BTreeSet::new();
+    for cpu in &cpus {
+        if heterogeneous && cpu.capacity != max_capacity {
+            continue;
+        }
+        cores.insert((cpu.package, cpu.core));
+    }
+    if cores.is_empty() {
+        return None;
+    }
+    Some(cores.len() as u32)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_performance_cores() -> Option<u32> {
+    for key in ["hw.perflevel0.physicalcpu", "hw.physicalcpu"] {
+        let output = Command::new("sysctl").args(["-n", key]).output().ok()?;
+        if output.status.success() {
+            if let Ok(value) = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u32>()
+            {
+                if value > 0 {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Telemetry {
     pub pid: Option<u32>,
@@ -1691,6 +1815,13 @@ pub struct LibraryModel {
     /// A vision projector (`--mmproj`). It is never a chat model, but the
     /// Library keeps its row so it can be paired and deleted.
     pub mmproj: bool,
+    /// A Mixture-of-Experts GGUF: the header names experts or expert weights.
+    /// Auto-Tune turns on Direct CPU MoE when this model does not fit VRAM.
+    pub moe: bool,
+    /// `<architecture>.expert_count`: routed experts, when the header has it.
+    pub expert_count: Option<u32>,
+    /// `<architecture>.expert_used_count`: active experts per token.
+    pub expert_used_count: Option<u32>,
     /// A `<model>-mtp.jns` companion. The Library hides it from the model
     /// list; it belongs to its main model.
     pub mtp_sidecar: bool,
@@ -2122,6 +2253,10 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
                 .unwrap_or_else(|| name.clone());
             let (thinking, tools, capabilities_source) =
                 detect_capabilities(features.as_ref(), &haystack);
+            let (moe, expert_count, expert_used_count) = features
+                .as_ref()
+                .map(|value| (value.moe, value.expert_count, value.expert_used_count))
+                .unwrap_or((false, None, None));
             let size_bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
             // The manifest only names a quantization for files this app
             // downloaded, and the repository name often omits it. A GGUF
@@ -2149,6 +2284,14 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
                             crate::jns::is_vision_jns_name(&name.to_string_lossy())
                         })
                         .unwrap_or(false));
+            // Expert tensors also name LoRA targets and CLIP layers; only a
+            // runnable main model carries the MoE badge.
+            let moe = moe && !lora && !mmproj;
+            let (expert_count, expert_used_count) = if moe {
+                (expert_count, expert_used_count)
+            } else {
+                (None, None)
+            };
             let inferred =
                 infer_quant(&format!("{} {} {}", name, haystack, path.to_string_lossy()));
             let quant = choose_quant(
@@ -2188,6 +2331,9 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
                 fit,
                 lora,
                 mmproj,
+                moe,
+                expert_count,
+                expert_used_count,
                 mtp_sidecar,
                 mtp_head,
                 mtp_configured,
@@ -2672,6 +2818,90 @@ mod tests {
             push_tensor(&mut bytes, &format!("blk.{block}.nextn.eh_proj.weight"));
         }
         fs::write(path, bytes).expect("write a GGUF header");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn topology_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "mt-cpu-topology-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create topology root");
+        root
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_cpu(
+        root: &Path,
+        cpu: u32,
+        package: u32,
+        core: u32,
+        capacity: Option<u32>,
+        online: Option<bool>,
+    ) {
+        let dir = root.join(format!("cpu{cpu}"));
+        fs::create_dir_all(dir.join("topology")).expect("create cpu dir");
+        fs::write(dir.join("topology/core_id"), core.to_string()).expect("write core_id");
+        fs::write(dir.join("topology/physical_package_id"), package.to_string())
+            .expect("write package id");
+        if let Some(capacity) = capacity {
+            fs::write(dir.join("cpu_capacity"), capacity.to_string())
+                .expect("write capacity");
+        }
+        if let Some(online) = online {
+            fs::write(dir.join("online"), if online { "1" } else { "0" })
+                .expect("write online state");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn performance_cores_skip_smt_siblings() {
+        let root = topology_root("smt");
+        // Six physical cores with two SMT threads each.
+        for core in 0..6u32 {
+            write_cpu(&root, core * 2, 0, core, Some(1024), None);
+            write_cpu(&root, core * 2 + 1, 0, core, Some(1024), Some(true));
+        }
+
+        assert_eq!(linux_performance_cores(&root), Some(6));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn performance_cores_keep_only_p_cores_on_a_hybrid_cpu() {
+        let root = topology_root("hybrid");
+        // Two P-cores with SMT, four E-cores without it, one offline CPU.
+        write_cpu(&root, 0, 0, 0, Some(1024), None);
+        write_cpu(&root, 1, 0, 0, Some(1024), Some(true));
+        write_cpu(&root, 2, 0, 1, Some(1024), Some(true));
+        write_cpu(&root, 3, 0, 1, Some(1024), Some(true));
+        for (index, core) in (2..6u32).enumerate() {
+            write_cpu(&root, 4 + index as u32, 0, core, Some(512), Some(true));
+        }
+        write_cpu(&root, 10, 0, 0, Some(1024), Some(false));
+
+        assert_eq!(linux_performance_cores(&root), Some(2));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn performance_cores_handle_multiple_packages_and_missing_sysfs() {
+        let root = topology_root("packages");
+        write_cpu(&root, 0, 0, 0, None, None);
+        write_cpu(&root, 1, 0, 0, None, Some(true));
+        write_cpu(&root, 2, 1, 0, None, Some(true));
+        write_cpu(&root, 3, 1, 0, None, Some(true));
+
+        assert_eq!(linux_performance_cores(&root), Some(2));
+
+        let missing = root.join("does-not-exist");
+        assert_eq!(linux_performance_cores(&missing), None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

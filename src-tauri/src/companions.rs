@@ -113,6 +113,14 @@ pub struct GgufCompanionInfo {
     /// must equal the text model's hidden size; llama.cpp exits with an
     /// `n_embd` mismatch otherwise, even within one vision family.
     pub projection_dim: Option<u32>,
+    /// True when the header declares experts or the tensor table carries
+    /// expert weights: Auto-Tune enables Direct CPU MoE for this model when
+    /// it does not fit in VRAM.
+    pub moe: bool,
+    /// `<architecture>.expert_count`: routed experts, when declared.
+    pub expert_count: Option<u32>,
+    /// `<architecture>.expert_used_count`: active experts per token.
+    pub expert_used_count: Option<u32>,
     /// Sum of every tensor's element count, read from the tensor directory.
     pub parameter_estimate: Option<u64>,
     pub byte_size: u64,
@@ -331,6 +339,9 @@ struct ParsedHeader {
     context_length: Option<u64>,
     hidden_size: Option<u32>,
     projection_dim: Option<u32>,
+    expert_count: Option<u32>,
+    expert_used_count: Option<u32>,
+    moe_tensors: bool,
     vision_markers: Vec<String>,
     /// `<architecture>.nextn_predict_layers`. llama.cpp gates the MTP context
     /// on this value alone, so it is the exact evidence a model can run
@@ -352,6 +363,14 @@ struct ParsedHeader {
     parameter_estimate: u64,
     type_counts: BTreeMap<u32, u64>,
     token_embd_dims: Option<Vec<u64>>,
+}
+
+impl ParsedHeader {
+    /// Same rule as `gguf::Metadata::is_moe`: at least two declared experts,
+    /// or expert weights in the tensor table as fallback proof.
+    fn is_moe(&self) -> bool {
+        self.expert_count.map(|count| count >= 2).unwrap_or(false) || self.moe_tensors
+    }
 }
 
 fn read_gguf<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader, String> {
@@ -516,6 +535,35 @@ fn read_gguf<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader, String> {
             continue;
         }
 
+        // MoE metadata: llama.cpp reads `<architecture>.expert_count` and
+        // `<architecture>.expert_used_count`. Older converters wrote
+        // `n_expert` / `num_experts` spellings, so accept those too.
+        if lower == "expert_count"
+            || lower.ends_with(".expert_count")
+            || lower.ends_with(".n_expert")
+            || lower.ends_with(".num_experts")
+        {
+            if let Some(value) = read_unsigned_value(reader, value_type)? {
+                if value > 0 && value <= u32::MAX as u64 {
+                    parsed.expert_count = Some(value as u32);
+                }
+            }
+            continue;
+        }
+
+        if lower == "expert_used_count"
+            || lower.ends_with(".expert_used_count")
+            || lower.ends_with(".n_expert_used")
+            || lower.ends_with(".num_experts_per_tok")
+        {
+            if let Some(value) = read_unsigned_value(reader, value_type)? {
+                if value > 0 && value <= u32::MAX as u64 {
+                    parsed.expert_used_count = Some(value as u32);
+                }
+            }
+            continue;
+        }
+
         // The token array can hold hundreds of thousands of strings. Record its
         // count, then skip the elements without allocating them.
         if lower == "tokenizer.ggml.tokens" {
@@ -582,6 +630,13 @@ fn read_gguf<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader, String> {
             if parsed.vision_markers.len() < 16 {
                 parsed.vision_markers.push(name);
             }
+        }
+
+        if lower_name.contains("_exps")
+            || lower_name.contains(".exps.")
+            || lower_name.contains("ffn_gate_inp")
+        {
+            parsed.moe_tensors = true;
         }
     }
 
@@ -1260,6 +1315,9 @@ fn inspect_path(path: &Path, use_cache: bool) -> AppResult<GgufCompanionInfo> {
         role = ModelRole::VisionMain;
     }
 
+    let moe = parsed.is_moe()
+        && role != ModelRole::LoraAdapter
+        && role != ModelRole::Mmproj;
     let info = GgufCompanionInfo {
         path: path.to_string_lossy().to_string(),
         file_name,
@@ -1271,6 +1329,9 @@ fn inspect_path(path: &Path, use_cache: bool) -> AppResult<GgufCompanionInfo> {
         context_length: parsed.context_length,
         hidden_size: parsed.hidden_size,
         projection_dim: parsed.projection_dim,
+        moe,
+        expert_count: parsed.expert_count,
+        expert_used_count: parsed.expert_used_count,
         parameter_estimate,
         byte_size: metadata.len(),
         quant,
@@ -2461,6 +2522,9 @@ pub fn inspect_jns_companion(path: &Path) -> AppResult<GgufCompanionInfo> {
         context_length: None,
         hidden_size: (info.d_model > 0).then_some(info.d_model),
         projection_dim: info.projection_dim,
+        moe: false,
+        expert_count: None,
+        expert_used_count: None,
         parameter_estimate: None,
         byte_size: info.byte_size,
         quant,
@@ -3117,6 +3181,9 @@ fn validate_janas_bundle(bundle: &ModelBundle) -> BundleCheck {
                         context_length: None,
                         hidden_size: None,
                         projection_dim: None,
+                        moe: false,
+                        expert_count: None,
+                        expert_used_count: None,
                         parameter_estimate: None,
                         byte_size: size,
                         quant: "JNS".into(),
@@ -4483,6 +4550,9 @@ mod tests {
             context_length: Some(32_768),
             hidden_size: None,
             projection_dim: None,
+            moe: false,
+            expert_count: None,
+            expert_used_count: None,
             parameter_estimate: Some(params),
             byte_size: size,
             quant: "Q4_K_M".into(),
@@ -4518,6 +4588,31 @@ mod tests {
         assert_eq!(parsed.tensor_count, 3);
         assert_eq!(parsed.parameter_estimate, 32 + 64 + 32);
         assert!(!parsed.clip_architecture);
+    }
+
+    #[test]
+    fn reads_moe_experts_from_metadata_and_expert_tensors() {
+        let mut bytes = header(2, 4);
+        push_kv_string(&mut bytes, "general.architecture", "qwen3moe");
+        push_kv_u32(&mut bytes, "qwen3moe.expert_count", 128);
+        push_kv_u32(&mut bytes, "qwen3moe.expert_used_count", 8);
+        push_kv_u32(&mut bytes, "qwen3moe.block_count", 48);
+        push_tensor(&mut bytes, "blk.0.ffn_gate_inp.weight", &[8, 8], 12);
+        push_tensor(&mut bytes, "blk.0.ffn_down_exps.weight", &[8, 8], 12);
+
+        let parsed = parse(bytes);
+        assert!(parsed.is_moe());
+        assert_eq!(parsed.expert_count, Some(128));
+        assert_eq!(parsed.expert_used_count, Some(8));
+
+        // Expert tensors alone mark an MoE whose converter omitted the counts.
+        let mut tensor_only = header(1, 1);
+        push_kv_string(&mut tensor_only, "general.architecture", "lfm2moe");
+        push_tensor(&mut tensor_only, "blk.2.ffn_gate_exps.weight", &[8, 8], 12);
+        let parsed = parse(tensor_only);
+        assert!(parsed.is_moe());
+        assert_eq!(parsed.expert_count, None);
+        assert_eq!(parsed.expert_used_count, None);
     }
 
     #[test]
@@ -5217,6 +5312,9 @@ mod tests {
             context_length: None,
             hidden_size: None,
             projection_dim: None,
+            moe: false,
+            expert_count: None,
+            expert_used_count: None,
             parameter_estimate: None,
             byte_size: 0,
             quant: String::new(),

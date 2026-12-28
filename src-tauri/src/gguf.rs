@@ -56,6 +56,13 @@ pub struct GgufModelInfo {
     /// The model mixes recurrent and full-attention layers (for example
     /// Qwen3.8), so its KV cache must stay on the host for the Vulkan build.
     pub hybrid_attention: bool,
+    /// `<architecture>.expert_count`: the number of routed experts.
+    pub expert_count: Option<u32>,
+    /// `<architecture>.expert_used_count`: the experts chosen per token.
+    pub expert_used_count: Option<u32>,
+    /// True when the header declares experts or the tensor table carries
+    /// expert weights, so the file is a Mixture-of-Experts model.
+    pub moe: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,6 +72,10 @@ pub struct GgufFeatures {
     /// `<architecture>.block_count`, carried along so the fit estimator does
     /// not have to open the file again.
     pub layer_count: Option<u32>,
+    /// Header-declared experts and expert weights: the MoE badge source.
+    pub moe: bool,
+    pub expert_count: Option<u32>,
+    pub expert_used_count: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -81,17 +92,33 @@ struct Metadata {
     sliding_window: bool,
     hybrid_attention: bool,
     short_conv: bool,
+    expert_count: Option<u32>,
+    expert_used_count: Option<u32>,
+    moe_tensors: bool,
+}
+
+impl Metadata {
+    /// A model is MoE when it declares at least two routed experts or its
+    /// tensor table carries expert weights. Some converters omit the expert
+    /// count, so the tensor markers are the fallback proof.
+    fn is_moe(&self) -> bool {
+        self.expert_count.map(|count| count >= 2).unwrap_or(false) || self.moe_tensors
+    }
 }
 
 /// Read only the metadata header of a GGUF model.
 pub fn inspect(path: &str) -> AppResult<GgufModelInfo> {
     let (expanded, metadata) = inspect_metadata(path)?;
+    let moe = metadata.is_moe();
     Ok(GgufModelInfo {
         path: expanded.to_string_lossy().to_string(),
         architecture: metadata.architecture,
         layer_count: metadata.layer_count,
         sliding_window: metadata.sliding_window,
         hybrid_attention: metadata.hybrid_attention,
+        expert_count: metadata.expert_count,
+        expert_used_count: metadata.expert_used_count,
+        moe,
     })
 }
 
@@ -165,10 +192,14 @@ pub fn features(path: &str) -> Option<GgufFeatures> {
     let expanded = expand_home(path.trim());
     let file = File::open(expanded).ok()?;
     let metadata = read_metadata(&mut BufReader::new(file)).ok()?;
+    let moe = metadata.is_moe();
     Some(GgufFeatures {
         name: metadata.name,
         chat_template: metadata.chat_template,
         layer_count: metadata.layer_count,
+        moe,
+        expert_count: metadata.expert_count,
+        expert_used_count: metadata.expert_used_count,
     })
 }
 
@@ -252,6 +283,14 @@ fn read_tensor_infos<R: Read + Seek>(
             || name.contains(".lora")
         {
             metadata.lora = true;
+        }
+        // Routed expert tensors (`ffn_gate_exps`, `ffn_down_exps`) and the
+        // router gate (`ffn_gate_inp`) exist only in MoE graphs.
+        if name.contains("_exps")
+            || name.contains(".exps.")
+            || name.contains("ffn_gate_inp")
+        {
+            metadata.moe_tensors = true;
         }
         let dims = read_u32(reader)?;
         if dims > MAX_TENSOR_DIMS {
@@ -391,6 +430,35 @@ fn read_metadata<R: Read + Seek>(reader: &mut R) -> Result<Metadata, String> {
             if let Some(value) = read_unsigned_value(reader, value_type)? {
                 if value > 0 && value <= u32::MAX as u64 {
                     metadata.layer_count = Some(value as u32);
+                }
+            }
+            continue;
+        }
+
+        // MoE metadata: llama.cpp reads `<architecture>.expert_count` and
+        // `<architecture>.expert_used_count`. A few older converters wrote
+        // `n_expert` / `num_experts` spellings, so accept those too.
+        if key == "expert_count"
+            || key.ends_with(".expert_count")
+            || key.ends_with(".n_expert")
+            || key.ends_with(".num_experts")
+        {
+            if let Some(value) = read_unsigned_value(reader, value_type)? {
+                if value > 0 && value <= u32::MAX as u64 {
+                    metadata.expert_count = Some(value as u32);
+                }
+            }
+            continue;
+        }
+
+        if key == "expert_used_count"
+            || key.ends_with(".expert_used_count")
+            || key.ends_with(".n_expert_used")
+            || key.ends_with(".num_experts_per_tok")
+        {
+            if let Some(value) = read_unsigned_value(reader, value_type)? {
+                if value > 0 && value <= u32::MAX as u64 {
+                    metadata.expert_used_count = Some(value as u32);
                 }
             }
             continue;
@@ -757,6 +825,75 @@ mod tests {
 
         let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
         assert!(metadata.hybrid_attention);
+    }
+
+    #[test]
+    fn reads_moe_expert_counts() {
+        let mut bytes = header(3);
+        push_key(&mut bytes, "general.architecture");
+        bytes.extend(TYPE_STRING.to_le_bytes());
+        push_string(&mut bytes, "qwen3moe");
+        push_key(&mut bytes, "qwen3moe.expert_count");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(128u32.to_le_bytes());
+        push_key(&mut bytes, "qwen3moe.expert_used_count");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(8u32.to_le_bytes());
+
+        let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(metadata.architecture.as_deref(), Some("qwen3moe"));
+        assert_eq!(metadata.expert_count, Some(128));
+        assert_eq!(metadata.expert_used_count, Some(8));
+        assert!(metadata.is_moe());
+    }
+
+    #[test]
+    fn accepts_alternate_moe_count_spellings() {
+        let mut bytes = header(2);
+        push_key(&mut bytes, "deepseek2.n_expert");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(64u32.to_le_bytes());
+        push_key(&mut bytes, "deepseek2.n_expert_used");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(6u32.to_le_bytes());
+
+        let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(metadata.expert_count, Some(64));
+        assert_eq!(metadata.expert_used_count, Some(6));
+        assert!(metadata.is_moe());
+    }
+
+    #[test]
+    fn detects_moe_from_expert_tensors_without_counts() {
+        let mut bytes = header_with_tensors(1, 3);
+        push_key(&mut bytes, "qwen3moe.block_count");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(48u32.to_le_bytes());
+        push_tensor(&mut bytes, "blk.0.ffn_gate_exps.weight", &[8, 8], 12);
+        push_tensor(&mut bytes, "blk.0.ffn_down_exps.weight", &[8, 8], 12);
+        push_tensor(&mut bytes, "blk.0.ffn_gate_inp.weight", &[8, 8], 12);
+
+        let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(metadata.expert_count, None);
+        assert_eq!(metadata.layer_count, Some(48));
+        assert!(metadata.is_moe());
+    }
+
+    #[test]
+    fn dense_models_are_not_moe() {
+        let mut bytes = header_with_tensors(2, 2);
+        push_key(&mut bytes, "llama.block_count");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(32u32.to_le_bytes());
+        push_key(&mut bytes, "llama.expert_count");
+        bytes.extend(TYPE_UINT32.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        push_tensor(&mut bytes, "blk.0.ffn_gate.weight", &[8, 8], 12);
+        push_tensor(&mut bytes, "blk.0.ffn_down.weight", &[8, 8], 12);
+
+        let metadata = read_metadata(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(metadata.expert_count, None);
+        assert!(!metadata.is_moe());
     }
 
     #[test]
