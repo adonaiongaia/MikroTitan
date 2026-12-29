@@ -767,6 +767,26 @@ export function SettingsView({ engine }: SettingsViewProps) {
           </Row>
 
           <Row
+            label="Parallel slots"
+            hint="--parallel: concurrent chat slots (1-8). llama-server divides the context size across slots, so each chat gets a smaller window."
+          >
+            <input
+              type="number"
+              min={1}
+              max={8}
+              step={1}
+              value={form.parallel_slots}
+              onChange={(event) =>
+                update(
+                  "parallel_slots",
+                  Math.min(8, Math.max(1, Number(event.target.value) || 1)),
+                )
+              }
+              className="field font-mono text-[11px]"
+            />
+          </Row>
+
+          <Row
             label="Flash attention"
             hint="--flash-attn: auto lets the build decide; off is the compatibility fallback."
           >

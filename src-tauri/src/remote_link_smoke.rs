@@ -495,6 +495,7 @@ async fn live_remote_link_smoke_covers_profiles_chat_telemetry_disconnect_and_be
     let knowledge = Arc::new(KnowledgeStore::load(data_dir.join("knowledge")));
     let request = ChatRequest {
         request_id: "remote-smoke-chat".into(),
+        chat_id: "remote-smoke-chat".into(),
         messages: vec![WireMessage {
             role: "user".into(),
             content: "Say hello from the remote stub.".into(),

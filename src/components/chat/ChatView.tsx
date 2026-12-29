@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
+import { ask, open } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   Cpu,
@@ -742,9 +742,27 @@ export function ChatView({
     configuredProjector,
   ]);
 
+  const confirmStopStreams = useCallback(
+    async (action: string) => {
+      if (!chat.anyStreaming) return true;
+      const count = chat.streamingCount;
+      return ask(
+        `${count} chat${count === 1 ? " is" : "s are"} still replying. ${action} stops active streams. Continue?`,
+        {
+          title: "Active chats running",
+          kind: "warning",
+          okLabel: "Stop and continue",
+          cancelLabel: "Cancel",
+        },
+      );
+    },
+    [chat.anyStreaming, chat.streamingCount],
+  );
+
   const chooseModel = useCallback(
     async (path: string) => {
       if (!settings || !path) return;
+      if (!(await confirmStopStreams("Switching models"))) return;
       setSwitchingModel(true);
       setModelError(null);
       try {
@@ -760,12 +778,13 @@ export function ChatView({
         setSwitchingModel(false);
       }
     },
-    [adoptSettings, engine, loadModels, settings],
+    [adoptSettings, confirmStopStreams, engine, loadModels, settings],
   );
 
   const chooseLlamaModel = useCallback(
     async (path: string) => {
       if (!settings || !path) return;
+      if (!(await confirmStopStreams("Switching models"))) return;
       setSwitchingModel(true);
       setModelError(null);
       try {
@@ -782,7 +801,7 @@ export function ChatView({
         setSwitchingModel(false);
       }
     },
-    [adoptSettings, engine, loadModels, settings],
+    [adoptSettings, confirmStopStreams, engine, loadModels, settings],
   );
 
   const chooseAnyModel = useCallback(
@@ -802,6 +821,7 @@ export function ChatView({
       if (!remoteProfile) return;
       const next = modelId.trim() || null;
       if ((remoteProfile.default_model ?? null) === next) return;
+      if (!(await confirmStopStreams("Switching the remote model"))) return;
       setSwitchingModel(true);
       setModelError(null);
       try {
@@ -819,7 +839,7 @@ export function ChatView({
         setSwitchingModel(false);
       }
     },
-    [engine, refreshSettings, remoteProfile],
+    [confirmStopStreams, engine, refreshSettings, remoteProfile],
   );
 
   const attachProject = useCallback(
@@ -1001,17 +1021,30 @@ export function ChatView({
   );
 
   const restartEngine = useCallback(async () => {
+    if (!(await confirmStopStreams("Restarting the engine"))) return;
     try {
       await engine.stop();
       await engine.start();
     } catch (err) {
       chat.setError(errorMessage(err));
     }
-  }, [chat, engine]);
+  }, [chat, confirmStopStreams, engine]);
+
+  const stopEngine = useCallback(async () => {
+    if (!(await confirmStopStreams("Stopping the engine"))) return;
+    await engine.stop();
+  }, [confirmStopStreams, engine]);
 
   const pairVisionProjector = useCallback(async () => {
     const projector = visionGuard?.vision.recommended?.path;
     if (!visionGuard || !projector) return;
+    if (
+      !(await confirmStopStreams(
+        "Pairing the vision projector and restarting the engine",
+      ))
+    ) {
+      return;
+    }
     setVisionBusy(true);
     try {
       const janas =
@@ -1037,7 +1070,7 @@ export function ChatView({
     } finally {
       setVisionBusy(false);
     }
-  }, [adoptSettings, chat, engine, settings, visionGuard]);
+  }, [adoptSettings, chat, confirmStopStreams, engine, settings, visionGuard]);
 
   const downloadVisionProjector = useCallback(() => {
     const repo = visionGuard?.repo;
@@ -1083,6 +1116,7 @@ export function ChatView({
 
   const switchEngine = useCallback(
     async (kind: EngineKind) => {
+      if (!(await confirmStopStreams("Switching engines"))) return;
       // A Remote Link has no local model file to activate; the backend
       // handshakes with the saved profile instead.
       if (kind === "remote") {
@@ -1106,6 +1140,7 @@ export function ChatView({
     },
     [
       adoptSettings,
+      confirmStopStreams,
       engine,
       settings?.llama_model_path,
       settings?.model_path,
@@ -1811,7 +1846,7 @@ export function ChatView({
       <SessionsRail
         sessions={chat.sessions}
         activeId={chat.activeId}
-        streamingSessionId={chat.streamingSessionId}
+        streamingSessionIds={chat.streamingSessionIds}
         collapsed={sessionsCollapsed}
         focusSearchSignal={focusSearchSignal}
         onFocusSearchHandled={onFocusSearchHandled}
@@ -2298,7 +2333,7 @@ export function ChatView({
         onOpenEngineSetup={onOpenSettings}
         onOpenModelLibrary={onOpenModelLibrary}
         onSwitchEngine={switchEngine}
-        onStopEngine={engine.stop}
+        onStopEngine={stopEngine}
         onApplyEngineSettings={applyEngineSettings}
         onAdoptSettings={adoptSettings}
         samplingOverrides={samplingOverrides}

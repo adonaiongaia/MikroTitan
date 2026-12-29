@@ -429,6 +429,8 @@ export interface ModelProfile {
   n_gpu_layers: string | null;
   /** llama.cpp --ctx-size. Janas keeps janas_ctx. */
   ctx_size: number | null;
+  /** Concurrent batching slots (--parallel); null keeps the global value. */
+  parallel_slots: number | null;
   flash_attn: string | null;
   cache_type_k: string | null;
   cache_type_v: string | null;
@@ -493,6 +495,8 @@ export interface AppSettings {
   hf_token: string;
   /** --ctx: token window the server allocates. */
   ctx_size: number;
+  /** Concurrent chat slots (--parallel) for local engines, 1..=8. */
+  parallel_slots: number;
   /** --cache: GiB reserved for streamed experts; 0 is automatic. */
   cache_gib: number;
   /** --mtp / --no-mtp: "auto" | "off" | "file". */
@@ -753,6 +757,7 @@ export interface RagQueryResult {
 
 /** Emitted for the turn currently streaming, keyed by the assistant message id. */
 export interface RagSourcesEvent {
+  chat_id: string;
   request_id: string;
   chunks: RagChunk[];
   tokens_used: number;
@@ -931,6 +936,7 @@ export interface ChatOutboundMessage {
 }
 
 export interface ChatRequestPayload {
+  chat_id: string;
   request_id: string;
   messages: ChatOutboundMessage[];
   system_prompt: string | null;
@@ -956,12 +962,14 @@ export interface ChatRequestPayload {
 }
 
 export interface ChatDelta {
+  chat_id: string;
   request_id: string;
   delta: string;
   reasoning: string;
 }
 
 export interface ChatDone {
+  chat_id: string;
   request_id: string;
   finish_reason: string;
   usage: ChatUsage | null;
@@ -971,19 +979,42 @@ export interface ChatDone {
 }
 
 export interface ChatErrorEvent {
+  chat_id: string;
   request_id: string;
   message: string;
 }
 
 export interface ChatNotice {
+  chat_id: string;
   request_id: string;
   message: string;
   /** "error" renders in the banner; "info" is a non-failing progress line. */
   level?: "error" | "info" | string;
 }
 
+/** Per-chat streaming state, keyed by chat id in the chat controller. */
+export interface ChatStreamState {
+  chatId: string;
+  requestId: string | null;
+  mode: "chat" | "agent";
+  isStreaming: boolean;
+  error: string | null;
+  ragNotice: string | null;
+  usage: ChatUsage | null;
+  elapsedMs: number | null;
+  firstTokenMs: number | null;
+  finishReason: string | null;
+  liveBytes: number;
+  startedAtMs: number | null;
+  toolApproval: ChatToolApproval | null;
+  /** Latest received text delta for the current turn. */
+  buffer: string;
+  reasoningBuffer: string;
+}
+
 /** A paused MCP tool call that needs the user's decision before it runs. */
 export interface ChatToolApproval {
+  chat_id: string;
   request_id: string;
   call_id: string;
   server: string;

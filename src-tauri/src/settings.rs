@@ -23,6 +23,8 @@ pub const AUTO_GPU_LAYERS: i32 = -1;
 /// Schema revision for one-time settings rewrites. A file written before the
 /// field existed deserializes to 0, which is what `migrate` acts on.
 pub const SETTINGS_REVISION: u32 = 2;
+/// Hard upper bound on concurrent chat slots per engine launch.
+pub const MAX_PARALLEL_SLOTS: u32 = 8;
 
 // ---------------------------------------------------------------------------
 // Per-model settings profiles
@@ -56,6 +58,9 @@ pub struct ModelProfile {
     pub direct_cpu_moe: Option<bool>,
     /// llama.cpp only: CPU threads for direct MoE compute; 0 keeps the default.
     pub max_cpu_moe_threads: Option<u32>,
+    /// Concurrent chat slots passed to the engine as `--parallel N`.
+    /// `None` keeps the global value.
+    pub parallel_slots: Option<u32>,
     /// llama.cpp only: additional llama-server flags.
     pub extra_llama_args: Option<String>,
     /// Janas `--ctx`.
@@ -254,6 +259,7 @@ impl ModelProfile {
             cache_type_v: gguf.then(|| settings.llama_kv_cache_v.clone()),
             direct_cpu_moe: gguf.then_some(settings.llama_direct_cpu_moe),
             max_cpu_moe_threads: gguf.then_some(settings.llama_cpu_threads),
+            parallel_slots: Some(settings.parallel_slots),
             extra_llama_args: gguf.then(|| settings.llama_extra_args.clone()),
             janas_ctx: (!gguf).then_some(settings.ctx_size),
             janas_attn: (!gguf).then(|| settings.janas_attention.clone()),
@@ -301,6 +307,9 @@ impl ModelProfile {
         self.ctx_size = self.ctx_size.map(|value| value.clamp(512, 1_048_576));
         self.janas_ctx = self.janas_ctx.map(|value| value.clamp(512, 1_048_576));
         self.max_cpu_moe_threads = self.max_cpu_moe_threads.map(|value| value.min(256));
+        self.parallel_slots = self
+            .parallel_slots
+            .map(|value| value.clamp(1, MAX_PARALLEL_SLOTS));
         self.extra_llama_args = self
             .extra_llama_args
             .as_deref()
@@ -352,6 +361,7 @@ impl ModelProfile {
     /// Copy one engine's values from `other` into this profile. Companions and
     /// sampling never move: they belong to one model or to the chat panel.
     pub fn absorb_engine(&mut self, other: &ModelProfile) {
+        self.parallel_slots = other.parallel_slots;
         if other.is_gguf() {
             self.n_gpu_layers = other.n_gpu_layers.clone();
             self.ctx_size = other.ctx_size;
@@ -375,6 +385,9 @@ impl ModelProfile {
     /// same engine. An untuned model, or a profile written before a field
     /// existed, must get the global value, never the last model's value.
     pub fn absorb_missing_engine(&mut self, other: &ModelProfile) {
+        if self.parallel_slots.is_none() {
+            self.parallel_slots = other.parallel_slots;
+        }
         if other.is_gguf() {
             if self.n_gpu_layers.is_none() {
                 self.n_gpu_layers = other.n_gpu_layers.clone();
@@ -474,6 +487,9 @@ impl ModelProfile {
     /// passing llama.cpp flags to janas-server (and the reverse).
     pub fn apply_to(&mut self, settings: &mut AppSettings) -> Vec<String> {
         let warnings = self.prune_missing_companions();
+        if let Some(value) = self.parallel_slots {
+            settings.parallel_slots = value.clamp(1, MAX_PARALLEL_SLOTS);
+        }
         if self.is_gguf() {
             if let Some(value) = self.n_gpu_layers.as_deref() {
                 settings.llama_gpu_layers = match value.trim().to_ascii_lowercase().as_str() {
@@ -590,6 +606,9 @@ pub struct AppSettings {
     pub hf_token: String,
     /// `--ctx`: context window in tokens.
     pub ctx_size: u32,
+    /// Concurrent chat slots passed to local engines as `--parallel N`.
+    /// 1 keeps one request at a time; capped at 8.
+    pub parallel_slots: u32,
     /// `--cache`: GiB reserved for streamed experts. 0 means automatic.
     pub cache_gib: f32,
     /// `--mtp` / `--no-mtp`: "auto", "off" or "file".
@@ -797,6 +816,7 @@ impl Default for AppSettings {
             api_key: String::new(),
             hf_token: String::new(),
             ctx_size: 16_384,
+            parallel_slots: 1,
             cache_gib: 0.0,
             mtp_mode: "auto".into(),
             mtp_path: String::new(),
@@ -1040,6 +1060,7 @@ impl AppSettings {
         self.llama_port = self.llama_port.clamp(1, 65_535);
         self.llama_gpu_layers = self.llama_gpu_layers.clamp(AUTO_GPU_LAYERS, 999);
         self.llama_ctx_size = self.llama_ctx_size.clamp(512, 1_048_576);
+        self.parallel_slots = self.parallel_slots.clamp(1, MAX_PARALLEL_SLOTS);
         self.janas_attention = normalize_janas_attention(&self.janas_attention);
         self.janas_kv_cache = normalize_janas_kv_cache(&self.janas_kv_cache);
         self.mtp_mode = normalize_janas_mtp_mode(&self.mtp_mode);
@@ -2446,6 +2467,7 @@ pub fn record_tuned_profile(settings: &mut AppSettings, model_path: &str) {
     profile.model_path = snapshot.model_path.clone();
     profile.updated_at = snapshot.updated_at;
     profile.preferred_engine = snapshot.preferred_engine;
+    profile.parallel_slots = snapshot.parallel_slots;
     // Engine values are what Auto-Tune changed. A sampling override or
     // companion the profile already carries stays as it is.
     if snapshot.is_gguf() {
@@ -2544,6 +2566,7 @@ pub fn emit_profile_notices(app: &tauri::AppHandle, warnings: &[String]) {
         let _ = app.emit(
             "chat://notice",
             serde_json::json!({
+                "chat_id": "",
                 "request_id": "",
                 "message": warning,
                 "level": "warning",

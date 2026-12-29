@@ -60,6 +60,8 @@ pub enum LoraScaledSyntax {
 pub struct HelpCapabilities {
     pub model_flag: Option<&'static str>,
     pub ctx_flag: Option<&'static str>,
+    /// `--parallel` / `-np`: how many concurrent slots the server allocates.
+    pub parallel_flag: Option<&'static str>,
     pub ngl_flag: Option<&'static str>,
     /// The ngl flag accepts `auto`, so the build can fit the offload itself.
     pub ngl_auto: bool,
@@ -235,6 +237,7 @@ pub fn help_capabilities(help: &str, build: Option<u64>) -> HelpCapabilities {
         return HelpCapabilities {
             model_flag: Some("--model"),
             ctx_flag: Some("--ctx-size"),
+            parallel_flag: Some("--parallel"),
             ngl_flag: Some("--n-gpu-layers"),
             flash: if build.map(|value| value >= 6_000).unwrap_or(false) {
                 FlashSyntax::Choice
@@ -280,6 +283,7 @@ pub fn help_capabilities(help: &str, build: Option<u64>) -> HelpCapabilities {
     HelpCapabilities {
         model_flag: first_flag(help, &["--model", "-m"]),
         ctx_flag: first_flag(help, &["--ctx-size", "-c", "--ctx"]),
+        parallel_flag: first_flag(help, &["--parallel", "-np"]),
         ngl_flag,
         ngl_auto,
         flash,
@@ -325,6 +329,8 @@ pub struct LlamaLayout {
     pub adapter: String,
     pub model_flag: &'static str,
     pub ctx_flag: Option<&'static str>,
+    /// The build's parallel-slots flag (`--parallel` or `-np`), when advertised.
+    pub parallel_flag: Option<&'static str>,
     pub ngl_flag: Option<&'static str>,
     /// This build accepts `--n-gpu-layers auto` and can fit the offload to the
     /// free device memory itself.
@@ -510,7 +516,11 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
             fallback_steps(&effective, &output)
         };
         let context_window = if layout.ctx_flag.is_some() {
-            settings.llama_ctx_size.clamp(512, 1_048_576)
+            let total_ctx = effective.llama_ctx_size.clamp(512, 1_048_576);
+            // llama-server divides `--ctx-size` across its parallel slots, so
+            // chat budgeting must use the per-slot window or prompts overflow.
+            let slots = effective_parallel_slots(&effective, &layout).max(1);
+            (total_ctx / slots).max(1)
         } else {
             // Without a context flag the binary keeps its own default, which
             // is the only safe value to report to the request budget.
@@ -697,6 +707,46 @@ impl<R: Runtime> EngineRunner<R> for LlamaRunner {
     }
 }
 
+/// Parse one flag's value from split extra arguments, in either the
+/// `--flag value` or `--flag=value` spelling. Returns `Some("")` when the flag
+/// is present without a value.
+fn extra_flag_value(arguments: &[String], flags: &[&str]) -> Option<String> {
+    for (index, argument) in arguments.iter().enumerate() {
+        for flag in flags {
+            if argument == flag {
+                return Some(arguments.get(index + 1).cloned().unwrap_or_default());
+            }
+            if let Some(rest) = argument.strip_prefix(flag) {
+                if let Some(value) = rest.strip_prefix('=') {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// How many parallel slots this launch will actually use. A value in Extra
+/// arguments wins over the setting; an unparsable value keeps llama.cpp's
+/// single-slot default.
+pub(crate) fn effective_parallel_slots(settings: &AppSettings, layout: &LlamaLayout) -> u32 {
+    let extra = shell_words::split(&settings.llama_extra_args).unwrap_or_default();
+    if let Some(raw) = extra_flag_value(&extra, &["--parallel", "-np"]) {
+        return raw
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| *value > 0)
+            .map(|value| value.min(64))
+            .unwrap_or(1);
+    }
+    if layout.parallel_flag.is_some() && settings.parallel_slots > 1 {
+        settings.parallel_slots.clamp(1, settings::MAX_PARALLEL_SLOTS)
+    } else {
+        1
+    }
+}
+
 /// True when Extra llama arguments already set one of `flags`, in either the
 /// `--flag value` or the `--flag=value` spelling.
 fn sets_extra_flag(raw: &str, flags: &[&str]) -> bool {
@@ -746,16 +796,17 @@ fn offload_plan(layers: i32, extra_args: &str, ngl_auto: bool, gpu_present: bool
 /// The layer count an older build can hold at the configured context, using
 /// the model's real block count and this machine's VRAM. Returns
 /// `(recommended layers, model layers)`.
-fn estimated_offload(settings: &AppSettings) -> (u32, u32) {
+fn estimated_offload(settings: &AppSettings, layout: &LlamaLayout) -> (u32, u32) {
     let path = settings::expand_home(settings.llama_model_path.trim());
     let file_size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     let block_count = crate::gguf::layer_count(&path.to_string_lossy());
     let profile = crate::fit::hardware_profile();
-    let estimate = crate::fit::estimate_model_fit(
+    let estimate = crate::fit::estimate_model_fit_parallel(
         file_size,
         block_count,
         settings.llama_ctx_size,
         &profile,
+        effective_parallel_slots(settings, layout),
     );
     let layers = estimate.block_count.or(block_count).unwrap_or(32);
     (estimate.recommended_gpu_layers, layers)
@@ -785,7 +836,7 @@ fn resolve_offload(
         // already says "Auto GPU layers", so this is not a warning.
         OffloadPlan::BuildAutoFit => None,
         OffloadPlan::Estimated => {
-            let (recommended, layers) = estimated_offload(settings);
+            let (recommended, layers) = estimated_offload(settings, layout);
             settings.llama_gpu_layers = recommended as i32;
             Some(format!(
                 "GPU offload: Auto → {recommended} of {layers} layers, the most this build's VRAM estimate can hold at this context. Set a fixed layer count or update llama.cpp for its own `--fit` pass."
@@ -971,11 +1022,12 @@ fn guard_integrated_gpu_memory(
         return None;
     }
     let layers = crate::gguf::layer_count(&model.to_string_lossy());
-    let estimate = crate::fit::estimate_model_fit(
+    let estimate = crate::fit::estimate_model_fit_parallel(
         file_size,
         layers,
         settings.llama_ctx_size,
         hardware,
+        effective_parallel_slots(settings, layout),
     );
     let ram_budget = if hardware.ram_available_bytes > 0 {
         hardware.ram_available_bytes.min(hardware.ram_total_bytes)
@@ -1316,6 +1368,7 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
                 adapter: format!("llama-server/classic{}", build_label(build)),
                 model_flag: "--model",
                 ctx_flag: Some("-c"),
+                parallel_flag: caps.parallel_flag,
                 ngl_flag: Some("-ngl"),
                 ngl_auto: false,
                 flash: FlashSyntax::None,
@@ -1358,6 +1411,13 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
     if ctx_flag.is_none() {
         warnings.push(
             "No context-size flag was advertised; the context value is left to the binary's default."
+                .into(),
+        );
+    }
+    let parallel_flag = caps.parallel_flag;
+    if settings.parallel_slots > 1 && parallel_flag.is_none() {
+        warnings.push(
+            "This llama-server build does not advertise `--parallel` or `-np`; parallel slots were ignored."
                 .into(),
         );
     }
@@ -1496,6 +1556,7 @@ fn layout_for(output: &ProbeOutput, settings: &AppSettings) -> (LlamaLayout, Vec
             adapter: format!("llama-server/{tier}{}", build_label(build)),
             model_flag,
             ctx_flag,
+            parallel_flag,
             ngl_flag,
             ngl_auto,
             flash,
@@ -1793,6 +1854,21 @@ fn build_args(
         let ctx = settings.llama_ctx_size.clamp(512, 1_048_576);
         args.push(flag.into());
         args.push(ctx.to_string());
+    }
+    // Concurrent chat slots. `--ctx-size` stays the total window; llama.cpp
+    // divides it across these slots, which the launch record reports as the
+    // effective per-slot context_window. Extra arguments win when they already
+    // choose the slot count.
+    let parallel_slots = settings
+        .parallel_slots
+        .clamp(1, settings::MAX_PARALLEL_SLOTS);
+    if parallel_slots > 1 {
+        if let Some(flag) = layout.parallel_flag {
+            if !extra_has("--parallel") && !extra_has("-np") {
+                args.push(flag.into());
+                args.push(parallel_slots.to_string());
+            }
+        }
     }
     // An explicit `--n-gpu-layers` opts out of llama.cpp's own `--fit` pass, so
     // Auto must be sent as the literal `auto` on builds that accept it. Extra
@@ -2625,6 +2701,7 @@ mod tests {
             adapter: "test".into(),
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
+            parallel_flag: Some("--parallel"),
             ngl_flag: Some("--n-gpu-layers"),
             ngl_auto,
             flash: FlashSyntax::Choice,
@@ -3080,6 +3157,7 @@ mod tests {
             adapter: "test".into(),
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
+            parallel_flag: Some("--parallel"),
             ngl_flag: Some("--n-gpu-layers"),
             ngl_auto: false,
             flash: FlashSyntax::Choice,
@@ -3128,6 +3206,7 @@ mod tests {
             adapter: "test".into(),
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
+            parallel_flag: Some("--parallel"),
             ngl_flag: Some("--n-gpu-layers"),
             ngl_auto: false,
             flash: FlashSyntax::Choice,
@@ -3182,6 +3261,7 @@ mod tests {
             adapter: "test".into(),
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
+            parallel_flag: Some("--parallel"),
             ngl_flag: Some("--n-gpu-layers"),
             ngl_auto: false,
             flash: FlashSyntax::Choice,
@@ -3306,6 +3386,7 @@ mod tests {
             adapter: "test".into(),
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
+            parallel_flag: Some("--parallel"),
             ngl_flag: Some("--n-gpu-layers"),
             ngl_auto: false,
             flash: FlashSyntax::Choice,
@@ -3515,6 +3596,7 @@ mod tests {
             adapter: "test".into(),
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
+            parallel_flag: Some("--parallel"),
             ngl_flag: Some("--n-gpu-layers"),
             ngl_auto: false,
             flash: FlashSyntax::Choice,
@@ -3566,6 +3648,7 @@ mod tests {
             adapter: "test".into(),
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
+            parallel_flag: Some("--parallel"),
             ngl_flag: Some("--n-gpu-layers"),
             ngl_auto: false,
             flash: FlashSyntax::Choice,
@@ -3708,6 +3791,7 @@ mod tests {
             adapter: "test".into(),
             model_flag: "--model",
             ctx_flag: Some("--ctx-size"),
+            parallel_flag: Some("--parallel"),
             ngl_flag: Some("--n-gpu-layers"),
             ngl_auto: false,
             flash: FlashSyntax::Choice,

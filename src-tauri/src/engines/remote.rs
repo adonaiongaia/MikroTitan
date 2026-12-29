@@ -1307,6 +1307,7 @@ mod tests {
         let manager = EngineManager::new(8080);
         let request = ChatRequest {
             request_id: "remote-sse-1".into(),
+            chat_id: "chat-remote-1".into(),
             messages: vec![WireMessage {
                 role: "user".into(),
                 content: "Say hello".into(),

@@ -161,6 +161,7 @@ interface PersonaDraft {
 
 interface EngineForm {
   ctx_size: number;
+  parallel_slots: number;
   cache_gib: number;
   mtp_mode: string;
   mtp_path: string;
@@ -196,6 +197,7 @@ interface EngineForm {
 function formFrom(settings: AppSettings | null): EngineForm {
   return {
     ctx_size: settings?.ctx_size ?? 16384,
+    parallel_slots: settings?.parallel_slots ?? 1,
     cache_gib: settings?.cache_gib ?? 0,
     mtp_mode: settings?.mtp_mode ?? "auto",
     mtp_path: settings?.mtp_path ?? "",
@@ -425,6 +427,7 @@ export function EnginePanel({
         preferred_engine: gguf ? "llama" : "janas",
         n_gpu_layers: gguf ? String(form.llama_gpu_layers) : null,
         ctx_size: gguf ? form.llama_ctx_size : null,
+        parallel_slots: form.parallel_slots,
         flash_attn: gguf ? form.llama_flash_attn : null,
         cache_type_k: gguf ? form.llama_kv_cache_k : null,
         cache_type_v: gguf ? form.llama_kv_cache_v : null,
@@ -2177,6 +2180,33 @@ function LlamaEngineSection({
           />
         </label>
 
+        <label className="block space-y-1.5">
+          <span className="flex items-center justify-between text-[10px] text-slate-500">
+            Parallel slots
+            <span className="font-mono text-[9px]">--parallel</span>
+          </span>
+          <input
+            type="number"
+            min={1}
+            max={8}
+            step={1}
+            value={form.parallel_slots}
+            onChange={(event) =>
+              update(
+                "parallel_slots",
+                Math.min(8, Math.max(1, Number(event.target.value) || 1)),
+              )
+            }
+            className="field !py-1.5 font-mono text-[11px]"
+          />
+          <span className="block text-[9px] leading-4 text-slate-600">
+            Concurrent chat slots. llama-server divides the context size across
+            them, so each chat gets {" "}
+            {Math.max(1, Math.floor(form.llama_ctx_size / Math.max(1, form.parallel_slots))).toLocaleString()}{" "}
+            tokens.
+          </span>
+        </label>
+
         <SelectField
           label="Flash attention"
           value={form.llama_flash_attn}
@@ -2707,6 +2737,30 @@ function JanasEngineSection({
             }
             className="field !py-1.5 font-mono text-[11px]"
           />
+        </label>
+        <label className="block space-y-1.5">
+          <span className="flex items-center justify-between text-[10px] text-slate-500">
+            Parallel slots
+            <span className="font-mono text-[9px]">--parallel</span>
+          </span>
+          <input
+            type="number"
+            min={1}
+            max={8}
+            step={1}
+            value={form.parallel_slots}
+            onChange={(event) =>
+              update(
+                "parallel_slots",
+                Math.min(8, Math.max(1, Number(event.target.value) || 1)),
+              )
+            }
+            className="field !py-1.5 font-mono text-[11px]"
+          />
+          <span className="block text-[9px] text-slate-600">
+            Concurrent chat slots passed as --parallel when the build supports
+            it.
+          </span>
         </label>
         <label className="block space-y-1.5">
           <span className="flex items-center justify-between text-[10px] text-slate-500">

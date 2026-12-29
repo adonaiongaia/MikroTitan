@@ -92,6 +92,15 @@ impl JanasRunner {
             extra.push("--ctx-size".into());
             extra.push(settings.ctx_size.clamp(512, 1_048_576).to_string());
         }
+        // Concurrent batching slots. Extra arguments always win when they
+        // already name `--parallel` (with either spelling).
+        let parallel_slots = settings
+            .parallel_slots
+            .clamp(1, settings::MAX_PARALLEL_SLOTS);
+        if parallel_slots > 1 && !has_flag(&extra, "--parallel") {
+            extra.push("--parallel".into());
+            extra.push(parallel_slots.to_string());
+        }
 
         // Janas keeps its own files in `--cache-dir`: what it learns about
         // this machine and its models, the NPU graphs and the GPU's

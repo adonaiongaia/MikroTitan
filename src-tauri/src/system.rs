@@ -2300,7 +2300,7 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
                 header_quant.as_deref(),
                 format == "GGUF",
             );
-            let fit = crate::fit::estimate_model_fit(
+            let fit = crate::fit::estimate_model_fit_parallel(
                 size_bytes,
                 features.as_ref().and_then(|value| value.layer_count),
                 if format == "GGUF" {
@@ -2309,6 +2309,7 @@ pub(crate) fn library_models_snapshot(store: &SettingsStore) -> Vec<LibraryModel
                     settings.ctx_size
                 },
                 &hardware,
+                settings.parallel_slots,
             );
             LibraryModel {
                 name,

@@ -33,6 +33,7 @@ function profile(patch: Partial<ModelProfile>): ModelProfile {
     preferred_engine: "llama",
     n_gpu_layers: null,
     ctx_size: null,
+    parallel_slots: null,
     flash_attn: null,
     cache_type_k: null,
     cache_type_v: null,

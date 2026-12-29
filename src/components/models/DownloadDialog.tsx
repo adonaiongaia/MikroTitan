@@ -66,6 +66,8 @@ interface DownloadDialogProps {
   hardware: HardwareProfile | null;
   /** The llama.cpp context to estimate the KV cache at, when configured. */
   contextSize: number | null;
+  /** Concurrent batching slots (--parallel); the KV cache scales with it. */
+  parallelSlots?: number | null;
   onClose: () => void;
   onDownload: (
     quant: HfQuant,
@@ -85,6 +87,7 @@ export function DownloadDialog({
   downloads,
   hardware,
   contextSize,
+  parallelSlots,
   onClose,
   onDownload,
   onPause,
@@ -199,6 +202,7 @@ export function DownloadDialog({
             null,
             contextSize,
             model.parameters,
+            parallelSlots,
           );
           return [quant.quant, estimate] as const;
         } catch {
@@ -219,7 +223,7 @@ export function DownloadDialog({
     return () => {
       cancelled = true;
     };
-  }, [quants, model.parameters, contextSize]);
+  }, [quants, model.parameters, contextSize, parallelSlots]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

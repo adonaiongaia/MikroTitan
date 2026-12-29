@@ -451,6 +451,7 @@ impl<R: Runtime> EngineSupervisor<R> {
         }
         let active = guard.take().expect("checked above");
         drop(guard);
+        let _ = self.janas.cancel_all_streams();
         self.remote_runner.clear();
         remove_pidfile(app);
         self.publish_active(app, None);
@@ -525,16 +526,36 @@ impl<R: Runtime> EngineSupervisor<R> {
                 "Janas is still loading the model. Wait for Ready before calibrating it.",
             ));
         }
-        if matches!(
+        let starts = matches!(
             action,
             janas::JanasCalibrationAction::Start | janas::JanasCalibrationAction::Retune
-        ) && self.janas.active_chat_count() > 0
-        {
-            return Err(AppError::message(
-                "A chat reply or agent run is still using Janas. Wait for it to finish before starting calibration.",
-            ));
+        );
+        if starts {
+            if self.janas.calibration_active() {
+                return Err(AppError::message(
+                    "Janas calibration is already running. Wait for it to finish before starting another measurement.",
+                ));
+            }
+            if self.janas.has_active_streams() || self.janas.active_chat_count() > 0 {
+                return Err(AppError::message(
+                    "A chat reply or agent run is still using Janas. Wait for it to finish before starting calibration.",
+                ));
+            }
+            // Claim the gate before the HTTP request so a new chat cannot slip
+            // in between the empty-registry check and the server starting.
+            if !self.janas.try_begin_calibration() {
+                return Err(AppError::message(
+                    "A chat reply, agent run or another calibration is still using Janas. Wait for it to finish before starting calibration.",
+                ));
+            }
         }
-        janas::request_calibration(&host, port, &api_key, action).await
+        let result = janas::request_calibration(&host, port, &api_key, action).await;
+        match &result {
+            Ok(state) => self.janas.set_calibration_active(state.running),
+            Err(_) if starts => self.janas.set_calibration_active(false),
+            Err(_) => {}
+        }
+        result
     }
 
     pub async fn snapshot(&self) -> EngineSnapshot {
@@ -570,6 +591,10 @@ impl<R: Runtime> EngineSupervisor<R> {
                 return Ok(self.snapshot().await);
             }
 
+            // Abort all chats before the old child dies so every stream ends
+            // cleanly instead of waiting on a closed socket or a new engine.
+            let _ = self.janas.cancel_all_streams();
+            self.janas.set_calibration_active(false);
             let runner = self.runner(active.info.kind);
             let stop_result = runner.kill_process(app, &active.launch).await;
             if let Err(err) = stop_result {
@@ -1013,6 +1038,8 @@ impl<R: Runtime> EngineSupervisor<R> {
         let _switch = self.switch_lock.lock().await;
         let active = self.active.lock().await.take();
         if let Some(active) = active {
+            let _ = self.janas.cancel_all_streams();
+            self.janas.set_calibration_active(false);
             let runner = self.runner(active.info.kind);
             let _ = runner.kill_process(app, &active.launch).await;
             if pid_alive(active.launch.pid) {
@@ -1725,5 +1752,48 @@ mod hardening_tests {
         assert_eq!(config.ctx_size, 4096);
         assert_eq!(config.llama_ctx_size, 4096);
         assert_eq!(config.model_path, "/models/test.gguf");
+    }
+
+    #[tokio::test]
+    async fn switching_engines_aborts_every_active_stream() {
+        let manager = Arc::new(EngineManager::new(8080));
+        let first = manager.register_test_stream("req-a", "chat-a");
+        let second = manager.register_test_stream("req-b", "chat-b");
+        let supervisor = EngineSupervisor::new_mock(manager.clone());
+        let launch = EngineLaunch {
+            kind: EngineKind::Remote,
+            pid: 0,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            model: "remote-model".into(),
+            context_window: 4096,
+            mmproj_path: None,
+            started_at_ms: 0,
+            probe: EngineProbe::default(),
+            metrics_enabled: false,
+            calibration_supported: false,
+            api_key: String::new(),
+            fallbacks: Vec::new(),
+            exit_rx: None,
+            base_url: None,
+        };
+        let info = ActiveEngineInfo::from(&launch);
+        *supervisor.active.lock().await = Some(ActiveEngine {
+            info,
+            launch,
+            ready: Arc::new(AtomicBool::new(true)),
+            settings: AppSettings::default(),
+        });
+
+        let app = tauri::test::mock_app();
+        // No remote profile is configured, so the switch fails after the old
+        // engine has been stopped. Every active stream must already be aborted.
+        let result = supervisor
+            .switch(app.handle(), &AppSettings::default(), Some(EngineKind::Remote))
+            .await;
+        assert!(first.load(Ordering::Relaxed));
+        assert!(second.load(Ordering::Relaxed));
+        assert_eq!(manager.active_stream_count(), 2);
+        assert!(result.is_err());
     }
 }

@@ -26,7 +26,7 @@ import type { ChatSession } from "../../types";
 interface SessionsRailProps {
   sessions: ChatSession[];
   activeId: string;
-  streamingSessionId: string | null;
+  streamingSessionIds: string[];
   collapsed: boolean;
   /** Mod+K requests a search focus; each new value is handled once. */
   focusSearchSignal: number;
@@ -58,7 +58,7 @@ function fileSafeTitle(title: string): string {
 export function SessionsRail({
   sessions,
   activeId,
-  streamingSessionId,
+  streamingSessionIds,
   collapsed,
   focusSearchSignal,
   onFocusSearchHandled,
@@ -346,10 +346,19 @@ export function SessionsRail({
                           {session.messages.length
                             ? `${Math.ceil(session.messages.length / 2)} turns`
                             : "empty"}
-                          {streamingSessionId === session.id ? (
-                            <span className="inline-flex items-center gap-1 text-acid-300">
-                              <span className="h-1 w-1 animate-pulse-soft rounded-full bg-acid-400" />
-                              live
+                          {streamingSessionIds.includes(session.id) ? (
+                            <span
+                              className={cn(
+                                "inline-flex items-center gap-1 text-acid-300",
+                                !active && "text-acid-300/70",
+                              )}
+                              title="Reply in progress"
+                            >
+                              <Loader2
+                                className="h-2.5 w-2.5 animate-spin"
+                                aria-hidden="true"
+                              />
+                              {active ? "live" : "busy"}
                             </span>
                           ) : null}
                         </span>

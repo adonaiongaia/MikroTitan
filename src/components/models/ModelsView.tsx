@@ -413,6 +413,7 @@ export function ModelsView({
           downloads={downloads}
           hardware={hardware}
           contextSize={settings?.llama_ctx_size ?? null}
+          parallelSlots={settings?.parallel_slots ?? 1}
           onClose={() => setSelected(null)}
           onDownload={(quant, mmproj, mtp, autoCompile, loras) =>
             downloadQuant(selected, quant, mmproj, mtp, autoCompile, loras)

@@ -31,7 +31,7 @@ use crate::{
     companions::LoraAttachment,
     error::{AppError, AppResult},
     provision,
-    settings::{expand_home, AppSettings, ModelProfile, SettingsStore},
+    settings::{expand_home, AppSettings, ModelProfile, SettingsStore, MAX_PARALLEL_SLOTS},
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -225,16 +225,32 @@ fn implied_block_count(parameters: u64) -> u32 {
 /// `block_count` is the GGUF `<architecture>.block_count`; when it is missing
 /// the estimate assumes a 32-layer model. `context_size` is the context the
 /// user wants to run, not the model's trained maximum.
+#[allow(dead_code)]
 pub fn estimate_model_fit(
     file_size_bytes: u64,
     block_count: Option<u32>,
     context_size: u32,
     hw: &HardwareProfile,
 ) -> ModelFitEstimate {
+    estimate_model_fit_parallel(file_size_bytes, block_count, context_size, hw, 1)
+}
+
+/// Like [`estimate_model_fit`], with the KV-cache footprint multiplied by the
+/// number of parallel slots the engine will allocate. llama.cpp divides the
+/// context across slots while Janas keeps per-slot caches too; either way the
+/// memory planner must count every slot's cache.
+pub fn estimate_model_fit_parallel(
+    file_size_bytes: u64,
+    block_count: Option<u32>,
+    context_size: u32,
+    hw: &HardwareProfile,
+    parallel_slots: u32,
+) -> ModelFitEstimate {
+    let slots = parallel_slots.clamp(1, MAX_PARALLEL_SLOTS) as u64;
     let block_count = block_count.filter(|value| *value > 0);
     let layers = block_count.unwrap_or(DEFAULT_BLOCK_COUNT);
     let context = context_size.clamp(MIN_CONTEXT, MAX_CONTEXT);
-    let kv = kv_cache_bytes(context, layers);
+    let kv = kv_cache_bytes(context, layers).saturating_mul(slots);
     let runtime = (file_size_bytes as f64 * RUNTIME_OVERHEAD_RATIO).round() as u64;
     let total = file_size_bytes
         .saturating_add(runtime)
@@ -249,7 +265,7 @@ pub fn estimate_model_fit(
     // weights alone exceed total RAM has no such escape.
     let minimal_total = file_size_bytes
         .saturating_add(runtime)
-        .saturating_add(kv_cache_bytes(MIN_CONTEXT, layers));
+        .saturating_add(kv_cache_bytes(MIN_CONTEXT, layers).saturating_mul(slots));
     let ram_capacity = if ram_known { hw.ram_total_bytes } else { u64::MAX };
 
     let tier = if vram_budget > 0 && total <= vram_budget {
@@ -294,7 +310,9 @@ pub fn estimate_model_fit(
         _ => ram_budget,
     };
     let fixed = file_size_bytes.saturating_add(runtime);
-    let per_token = (layers as u64).saturating_mul(KV_BYTES_PER_TOKEN_PER_LAYER);
+    let per_token = (layers as u64)
+        .saturating_mul(KV_BYTES_PER_TOKEN_PER_LAYER)
+        .saturating_mul(slots);
     let available = budget_free.saturating_sub(fixed);
     let ceiling = if per_token == 0 {
         context
@@ -579,22 +597,25 @@ pub async fn estimate_quant_fit(
     block_count: Option<u32>,
     context_size: Option<u32>,
     parameters: Option<u64>,
+    parallel_slots: Option<u32>,
 ) -> ModelFitEstimate {
     let context = context_size.unwrap_or(DEFAULT_CONTEXT);
+    let slots = parallel_slots.unwrap_or(1).clamp(1, MAX_PARALLEL_SLOTS);
     let layers = block_count
         .filter(|value| *value > 0)
         .or_else(|| parameters.map(implied_block_count));
     tauri::async_runtime::spawn_blocking(move || {
         let profile = hardware_profile();
-        estimate_model_fit(file_size_bytes, layers, context, &profile)
+        estimate_model_fit_parallel(file_size_bytes, layers, context, &profile, slots)
     })
     .await
     .unwrap_or_else(|_| {
-        estimate_model_fit(
+        estimate_model_fit_parallel(
             file_size_bytes,
             layers,
             context,
             &HardwareProfile::default(),
+            slots,
         )
     })
 }
@@ -673,7 +694,13 @@ pub async fn auto_tune_for_model(
         let profile = hardware_profile();
         let vram_budget = profile.vram_budget();
         (
-            estimate_model_fit(size_bytes, layer_count, context, &profile),
+            estimate_model_fit_parallel(
+                size_bytes,
+                layer_count,
+                context,
+                &profile,
+                settings.parallel_slots,
+            ),
             vram_budget,
         )
     })

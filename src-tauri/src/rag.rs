@@ -230,6 +230,7 @@ pub struct RagQueryResult {
 /// message so `[D1]` pills keep working after a reload.
 #[derive(Debug, Clone, Serialize)]
 pub struct RagSourcesEvent {
+    pub chat_id: String,
     pub request_id: String,
     pub chunks: Vec<RetrievedChunk>,
     pub tokens_used: usize,

@@ -14,6 +14,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   api_key: "",
   hf_token: "",
   ctx_size: 16_384,
+  parallel_slots: 1,
   cache_gib: 0,
   mtp_mode: "auto",
   mtp_path: "",

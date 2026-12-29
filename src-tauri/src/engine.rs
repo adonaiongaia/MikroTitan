@@ -94,6 +94,7 @@ pub struct EngineLog {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatDeltaEvent {
+    pub chat_id: String,
     pub request_id: String,
     pub delta: String,
     pub reasoning: String,
@@ -101,6 +102,7 @@ pub struct ChatDeltaEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatDoneEvent {
+    pub chat_id: String,
     pub request_id: String,
     pub finish_reason: String,
     pub usage: Option<serde_json::Value>,
@@ -111,12 +113,14 @@ pub struct ChatDoneEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatErrorEvent {
+    pub chat_id: String,
     pub request_id: String,
     pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatNoticeEvent {
+    pub chat_id: String,
     pub request_id: String,
     pub message: String,
     /// "error" keeps the existing banner behaviour; "info" is a progress line
@@ -126,6 +130,7 @@ pub struct ChatNoticeEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatToolApprovalEvent {
+    pub chat_id: String,
     pub request_id: String,
     pub call_id: String,
     pub server: String,
@@ -152,7 +157,12 @@ pub struct WireMessage {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatRequest {
+    #[serde(default)]
     pub request_id: String,
+    /// The chat session that owns this turn. Used by the stream registry to
+    /// index and cancel streams per chat. Older callers may omit it.
+    #[serde(default)]
+    pub chat_id: String,
     pub messages: Vec<WireMessage>,
     #[serde(default)]
     pub system_prompt: Option<String>,
@@ -196,20 +206,168 @@ pub struct ChatRequest {
     pub pinned_mcp_servers: Vec<String>,
 }
 
+/// One tracked chat stream. `stream_id` is the same value as the request id
+/// the webview already knows; `chat_id` indexes streams for per-chat cancel.
+struct StreamHandle {
+    chat_id: String,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct StreamRegistryInner {
+    /// Active streams keyed by `stream_id` (the request id).
+    streams: HashMap<String, StreamHandle>,
+    /// `chat_id` -> stream ids, so Stop cancels only that chat's stream.
+    by_chat: HashMap<String, HashSet<String>>,
+    /// Cancellation flags for streams cancelled before they registered.
+    pending: HashMap<String, Arc<AtomicBool>>,
+}
+
+/// Thread-safe active stream registry. Multiple `stream_chat` tasks can run
+/// at once; each has its own cancellation flag and chat index entry.
+#[derive(Default)]
+pub struct StreamRegistry {
+    inner: Mutex<StreamRegistryInner>,
+}
+
+impl StreamRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(&self, stream_id: &str, chat_id: &str) -> Arc<AtomicBool> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Arc::new(AtomicBool::new(false));
+        };
+        let cancel = guard
+            .pending
+            .remove(stream_id)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        guard.streams.insert(
+            stream_id.to_string(),
+            StreamHandle {
+                chat_id: chat_id.to_string(),
+                cancel: cancel.clone(),
+            },
+        );
+        guard
+            .by_chat
+            .entry(chat_id.to_string())
+            .or_default()
+            .insert(stream_id.to_string());
+        cancel
+    }
+
+    fn unregister(&self, stream_id: &str) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if let Some(handle) = guard.streams.remove(stream_id) {
+            if let Some(ids) = guard.by_chat.get_mut(&handle.chat_id) {
+                ids.remove(stream_id);
+                if ids.is_empty() {
+                    guard.by_chat.remove(&handle.chat_id);
+                }
+            }
+        }
+    }
+
+    /// Cancel by request id, chat id, or both. Returns the request ids that
+    /// were marked cancelled so their pending tool approvals can be released.
+    fn cancel(&self, request_id: Option<&str>, chat_id: Option<&str>) -> Vec<String> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut cancelled = Vec::new();
+        if let Some(request_id) = request_id.filter(|id| !id.is_empty()) {
+            if let Some(handle) = guard.streams.get(request_id) {
+                handle.cancel.store(true, Ordering::SeqCst);
+                cancelled.push(request_id.to_string());
+            } else {
+                if guard.pending.len() > 256 {
+                    guard.pending.clear();
+                }
+                guard
+                    .pending
+                    .entry(request_id.to_string())
+                    .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                    .store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(chat_id) = chat_id.filter(|id| !id.is_empty()) {
+            let ids: Vec<String> = guard
+                .by_chat
+                .get(chat_id)
+                .map(|ids| ids.iter().cloned().collect())
+                .unwrap_or_default();
+            for id in ids {
+                if let Some(handle) = guard.streams.get(&id) {
+                    handle.cancel.store(true, Ordering::SeqCst);
+                    if !cancelled.contains(&id) {
+                        cancelled.push(id);
+                    }
+                }
+            }
+        }
+        cancelled
+    }
+
+    /// Mark every active stream cancelled. Called before an engine switch or
+    /// stop kills the child process.
+    fn cancel_all(&self) -> Vec<String> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let ids: Vec<String> = guard.streams.keys().cloned().collect();
+        for handle in guard.streams.values() {
+            handle.cancel.store(true, Ordering::SeqCst);
+        }
+        ids
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|guard| guard.streams.len())
+            .unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active_count() == 0
+    }
+}
+
 pub struct EngineManager {
     child: Mutex<Option<Child>>,
     snapshot: Mutex<EngineSnapshot>,
-    cancelled: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    streams: Arc<StreamRegistry>,
     approvals: Mutex<HashMap<String, oneshot::Sender<ChatApproval>>>,
     /// Number of chat turns currently streaming through this manager. The
     /// scheduled-task runner waits for this to reach zero so it never
     /// interrupts or shares the engine with an active user turn.
     active_chats: AtomicUsize,
+    /// True while janas-server is calibrating; incoming chat turns reject
+    /// cleanly instead of competing with the measurement passes.
+    calibrating: AtomicBool,
     http: reqwest::Client,
     /// True once this launch printed a `janas-server: state:` line. From then
     /// on the log words are only a fallback for older builds and must not
     /// override the engine's own state machine.
     explicit_state: AtomicBool,
+}
+
+/// Removes one stream from the registry on every exit path, including errors
+/// and cancellation returns, and releases any pending tool approval.
+struct StreamRegistration<'a> {
+    engine: &'a EngineManager,
+    stream_id: String,
+}
+
+impl Drop for StreamRegistration<'_> {
+    fn drop(&mut self) {
+        self.engine.streams.unregister(&self.stream_id);
+        self.engine.cancel_chat_approvals(&self.stream_id);
+    }
 }
 
 /// Decrements the active-chat counter on every exit path, including errors
@@ -238,9 +396,10 @@ impl EngineManager {
                 port,
                 started_at_ms: None,
             }),
-            cancelled: Mutex::new(HashMap::new()),
+            streams: Arc::new(StreamRegistry::new()),
             approvals: Mutex::new(HashMap::new()),
             active_chats: AtomicUsize::new(0),
+            calibrating: AtomicBool::new(false),
             http,
             explicit_state: AtomicBool::new(false),
         }
@@ -249,6 +408,49 @@ impl EngineManager {
     /// Chat turns that are still streaming (or waiting for their first byte).
     pub fn active_chat_count(&self) -> usize {
         self.active_chats.load(Ordering::SeqCst)
+    }
+
+    /// Active streams tracked in the registry, across all chats.
+    pub fn active_stream_count(&self) -> usize {
+        self.streams.active_count()
+    }
+
+    pub fn has_active_streams(&self) -> bool {
+        !self.streams.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_test_stream(
+        &self,
+        request_id: &str,
+        chat_id: &str,
+    ) -> Arc<AtomicBool> {
+        self.streams.register(request_id, chat_id)
+    }
+
+    pub fn calibration_active(&self) -> bool {
+        self.calibrating.load(Ordering::SeqCst)
+    }
+
+    pub fn set_calibration_active(&self, active: bool) {
+        self.calibrating.store(active, Ordering::SeqCst);
+    }
+
+    /// Claim the calibration gate. Fails when a stream is already registered
+    /// or another calibration claimed the gate first.
+    pub fn try_begin_calibration(&self) -> bool {
+        if self
+            .calibrating
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        if self.active_stream_count() > 0 || self.active_chats.load(Ordering::SeqCst) > 0 {
+            self.calibrating.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
@@ -341,6 +543,7 @@ impl EngineManager {
             return Ok(self.snapshot());
         }
         self.explicit_state.store(false, Ordering::Relaxed);
+        self.calibrating.store(false, Ordering::SeqCst);
 
         let binary = settings::resolve_binary(&settings.engine_path)
             .ok_or_else(|| AppError::BinaryNotFound {
@@ -464,6 +667,9 @@ impl EngineManager {
     }
 
     pub fn stop<R: Runtime>(&self, app: &AppHandle<R>) -> AppResult<()> {
+        // Abort every active chat stream before the child process goes away.
+        let _ = self.cancel_all_streams();
+        self.calibrating.store(false, Ordering::SeqCst);
         {
             let Ok(mut guard) = self.child.lock() else {
                 return Err(AppError::message("Engine state is locked."));
@@ -501,17 +707,39 @@ impl EngineManager {
         Ok(())
     }
 
+    /// Cancel one chat stream by request id. Other chats keep streaming.
     pub fn cancel_chat(&self, request_id: &str) {
-        if let Ok(mut guard) = self.cancelled.lock() {
-            if guard.len() > 64 {
-                guard.clear();
-            }
-            guard
-                .entry(request_id.to_string())
-                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-                .store(true, Ordering::Relaxed);
+        self.cancel_streams(Some(request_id), None);
+    }
+
+    /// Cancel every active stream that belongs to one chat.
+    pub fn cancel_chat_by_chat(&self, chat_id: &str) {
+        self.cancel_streams(None, Some(chat_id));
+    }
+
+    /// Cancel by request id, chat id, or both, and release only those streams'
+    /// pending tool approvals. Returns how many active streams were marked.
+    pub fn cancel_streams(&self, request_id: Option<&str>, chat_id: Option<&str>) -> usize {
+        let cancelled = self.streams.cancel(request_id, chat_id);
+        for id in &cancelled {
+            self.cancel_chat_approvals(id);
         }
-        self.cancel_chat_approvals(request_id);
+        cancelled.len()
+    }
+
+    /// Abort every active stream before an engine switch or stop kills the
+    /// child process. All pending tool approvals are rejected too.
+    pub fn cancel_all_streams(&self) -> usize {
+        let cancelled = self.streams.cancel_all();
+        for id in &cancelled {
+            self.cancel_chat_approvals(id);
+        }
+        if let Ok(mut guard) = self.approvals.lock() {
+            for (_, sender) in guard.drain() {
+                let _ = sender.send(ChatApproval::Rejected);
+            }
+        }
+        cancelled.len()
     }
 
     fn approval_key(request_id: &str, call_id: &str) -> String {
@@ -573,26 +801,6 @@ impl EngineManager {
         }
     }
 
-    /// Register the shared flag before opening the stream, so a cancel that
-    /// arrives during a long prompt read is still observed promptly.
-    fn register_chat(&self, request_id: &str) -> Arc<AtomicBool> {
-        if let Ok(mut guard) = self.cancelled.lock() {
-            if let Some(flag) = guard.get(request_id) {
-                return flag.clone();
-            }
-            let flag = Arc::new(AtomicBool::new(false));
-            guard.insert(request_id.to_string(), flag.clone());
-            flag
-        } else {
-            Arc::new(AtomicBool::new(false))
-        }
-    }
-
-    fn clear_cancelled(&self, request_id: &str) {
-        if let Ok(mut guard) = self.cancelled.lock() {
-            guard.remove(request_id);
-        }
-    }
 
     pub async fn stream_chat<R: Runtime>(
         &self,
@@ -600,8 +808,25 @@ impl EngineManager {
         settings: &AppSettings,
         memory: &MemoryStore,
         knowledge: Arc<KnowledgeStore>,
-        request: ChatRequest,
+        mut request: ChatRequest,
     ) -> AppResult<()> {
+        if request.request_id.trim().is_empty() {
+            request.request_id = uuid::Uuid::new_v4().to_string();
+        }
+        if request.chat_id.trim().is_empty() {
+            request.chat_id = request.request_id.clone();
+        }
+        let chat_id = request.chat_id.clone();
+        let request_id = request.request_id.clone();
+        if self.calibration_active() {
+            emit_chat_error(
+                app,
+                &chat_id,
+                &request_id,
+                "Janas is calibrating for this machine. Wait for calibration to finish before sending another chat.",
+            );
+            return Ok(());
+        }
         let mut messages = Vec::with_capacity(request.messages.len() + 1);
         // `pinned[i]` mirrors `messages[i]` for the budget checks below. The
         // system prompt is never a pinned *turn*; pinned attached context is
@@ -692,9 +917,24 @@ impl EngineManager {
         } else {
             CHAT_IDLE_TIMEOUT_SECS
         };
-        let cancel = self.register_chat(&request.request_id);
+        let cancel = self.streams.register(&request_id, &chat_id);
+        let _registration = StreamRegistration {
+            engine: self,
+            stream_id: request_id.clone(),
+        };
         self.active_chats.fetch_add(1, Ordering::SeqCst);
         let _activity = ChatActivityGuard(&self.active_chats);
+        // Re-check after registration so a calibration that started between
+        // the first check and registration is never raced by this stream.
+        if self.calibration_active() {
+            emit_chat_error(
+                app,
+                &chat_id,
+                &request_id,
+                "Janas is calibrating for this machine. Wait for calibration to finish before sending another chat.",
+            );
+            return Ok(());
+        }
         let started = Instant::now();
         let mut first_token_ms: Option<u64> = None;
         let mut usage: Option<serde_json::Value> = None;
@@ -719,7 +959,8 @@ impl EngineManager {
                     let _ = app.emit(
                         "chat://notice",
                         ChatNoticeEvent {
-                            request_id: request.request_id.clone(),
+                            chat_id: chat_id.clone(),
+                            request_id: request_id.clone(),
                             message: format!("MCP tools could not be prepared: {err}"),
                             level: "error".into(),
                         },
@@ -733,7 +974,8 @@ impl EngineManager {
                 let _ = app.emit(
                     "chat://notice",
                     ChatNoticeEvent {
-                        request_id: request.request_id.clone(),
+                        chat_id: chat_id.clone(),
+                        request_id: request_id.clone(),
                         message: format!(
                             "MCP server warning: {}",
                             truncate_line(&runtime.warnings().join(" "), 900)
@@ -765,8 +1007,9 @@ impl EngineManager {
             request.max_tokens,
             pinned_context.is_some(),
         ) {
-            emit_chat_error(app, &request.request_id, error);
-            self.clear_cancelled(&request.request_id);
+            emit_chat_error(app, &chat_id,
+                        &request_id, error);
+            
             return Ok(());
         }
         let message_cost: usize = messages.iter().map(retry_message_cost).sum();
@@ -778,7 +1021,8 @@ impl EngineManager {
             prompt_budget,
             context_window,
         ) {
-            emit_chat_notice(app, &request.request_id, notice);
+            emit_chat_notice(app, &chat_id,
+                        &request_id, notice);
         }
 
         // Local document vault retrieval. It runs before the first request and
@@ -797,7 +1041,8 @@ impl EngineManager {
             if query.is_empty() {
                 emit_chat_notice_level(
                     app,
-                    &request.request_id,
+                    &chat_id,
+                        &request_id,
                     "Document retrieval was skipped because this turn has no user message to search."
                         .into(),
                     "info",
@@ -816,7 +1061,8 @@ impl EngineManager {
                 if budget < rag::MIN_MAX_TOKENS {
                     emit_chat_notice_level(
                         app,
-                        &request.request_id,
+                        &chat_id,
+                        &request_id,
                         format!(
                             "This {context_window}-token context has no room for document chunks after the system prompt, the conversation and the reply reserve, so the turn is running without vault context. Raise Context window, lower Max reply, or attach fewer collections."
                         ),
@@ -882,7 +1128,8 @@ impl EngineManager {
                             let _ = app.emit(
                                 "chat://rag-sources",
                                 RagSourcesEvent {
-                                    request_id: request.request_id.clone(),
+                                    chat_id: chat_id.clone(),
+                                    request_id: request_id.clone(),
                                     chunks: sources,
                                     tokens_used: result.tokens_used,
                                     collections: result.collections.clone(),
@@ -907,11 +1154,13 @@ impl EngineManager {
                                 notice.push(' ');
                                 notice.push_str(&note);
                             }
-                            emit_chat_notice_level(app, &request.request_id, notice, "info");
+                            emit_chat_notice_level(app, &chat_id,
+                        &request_id, notice, "info");
                         }
                         Ok(Ok(result)) => emit_chat_notice_level(
                             app,
-                            &request.request_id,
+                            &chat_id,
+                        &request_id,
                             format!(
                                 "No document chunks matched this turn. {}",
                                 result.note.unwrap_or_default()
@@ -920,12 +1169,14 @@ impl EngineManager {
                         ),
                         Ok(Err(err)) => emit_chat_notice(
                             app,
-                            &request.request_id,
+                            &chat_id,
+                        &request_id,
                             format!("Document retrieval failed: {err}"),
                         ),
                         Err(err) => emit_chat_notice(
                             app,
-                            &request.request_id,
+                            &chat_id,
+                        &request_id,
                             format!("Document retrieval stopped: {err}"),
                         ),
                     }
@@ -1001,7 +1252,8 @@ impl EngineManager {
                 Err(ChatSendError::TimedOut) => {
                     emit_chat_error(
                         app,
-                        &request.request_id,
+                        &chat_id,
+                        &request_id,
                         format!(
                             "The inference engine did not respond within {CHAT_RESPONSE_TIMEOUT_SECS}s, so the turn was stopped. Check the engine log or restart the engine."
                         ),
@@ -1009,7 +1261,7 @@ impl EngineManager {
                     if is_remote {
                         notify_remote_lost(app, "The remote endpoint timed out before it answered.").await;
                     }
-                    self.clear_cancelled(&request.request_id);
+                    
                     return Ok(());
                 }
                 Err(ChatSendError::Transport(err)) => {
@@ -1018,11 +1270,12 @@ impl EngineManager {
                     } else {
                         format!("Could not reach the local inference server: {err}")
                     };
-                    emit_chat_error(app, &request.request_id, message);
+                    emit_chat_error(app, &chat_id,
+                        &request_id, message);
                     if is_remote {
                         notify_remote_lost(app, "The remote endpoint could not be reached.").await;
                     }
-                    self.clear_cancelled(&request.request_id);
+                    
                     return Ok(());
                 }
             };
@@ -1056,7 +1309,8 @@ impl EngineManager {
                             limit as usize,
                         ) {
                             changed = true;
-                            emit_chat_notice(app, &request.request_id, notice);
+                            emit_chat_notice(app, &chat_id,
+                        &request_id, notice);
                         }
                         if changed {
                             context_retry_done = true;
@@ -1066,10 +1320,11 @@ impl EngineManager {
                 }
                 emit_chat_error(
                     app,
-                    &request.request_id,
+                    &chat_id,
+                        &request_id,
                     format!("The inference engine returned HTTP {status}: {text}"),
                 );
-                self.clear_cancelled(&request.request_id);
+                
                 return Ok(());
             }
 
@@ -1093,7 +1348,8 @@ impl EngineManager {
                         }
                         emit_chat_error(
                             app,
-                            &request.request_id,
+                            &chat_id,
+                        &request_id,
                             if received_bytes {
                                 format!(
                                     "The inference stream went silent for {idle_timeout_secs}s, so the turn was stopped. Try a shorter prompt or restart the engine."
@@ -1107,7 +1363,7 @@ impl EngineManager {
                         if is_remote {
                             notify_remote_lost(app, "The remote stream stalled and was stopped.").await;
                         }
-                        self.clear_cancelled(&request.request_id);
+                        
                         return Ok(());
                     }
                     _ = ticker.tick() => {
@@ -1134,13 +1390,14 @@ impl EngineManager {
                     Err(err) => {
                         emit_chat_error(
                             app,
-                            &request.request_id,
+                            &chat_id,
+                        &request_id,
                             format!("The inference stream stopped: {err}"),
                         );
                         if is_remote {
                             notify_remote_lost(app, "The remote stream disconnected.").await;
                         }
-                        self.clear_cancelled(&request.request_id);
+                        
                         return Ok(());
                     }
                 };
@@ -1148,15 +1405,17 @@ impl EngineManager {
                 let batch = drain_payloads(decoder.feed(&chunk), &mut round);
                 emit_batch(
                     app,
-                    &request.request_id,
+                    &chat_id,
+                        &request_id,
                     &batch,
                     &mut saw_output,
                     &mut first_token_ms,
                     started,
                 );
                 if let Some(message) = batch.error {
-                    emit_chat_error(app, &request.request_id, message);
-                    self.clear_cancelled(&request.request_id);
+                    emit_chat_error(app, &chat_id,
+                        &request_id, message);
+                    
                     return Ok(());
                 }
                 if batch.done {
@@ -1170,15 +1429,17 @@ impl EngineManager {
                 let batch = drain_payloads(decoder.finish(), &mut round);
                 emit_batch(
                     app,
-                    &request.request_id,
+                    &chat_id,
+                        &request_id,
                     &batch,
                     &mut saw_output,
                     &mut first_token_ms,
                     started,
                 );
                 if let Some(message) = batch.error {
-                    emit_chat_error(app, &request.request_id, message);
-                    self.clear_cancelled(&request.request_id);
+                    emit_chat_error(app, &chat_id,
+                        &request_id, message);
+                    
                     return Ok(());
                 }
             }
@@ -1214,7 +1475,8 @@ impl EngineManager {
                     app,
                     memory,
                     mcp_runtime.as_mut(),
-                    &request.request_id,
+                    &chat_id,
+                        &request_id,
                     cancel.as_ref(),
                     &calls,
                 )
@@ -1238,7 +1500,8 @@ impl EngineManager {
                 let _ = app.emit(
                     "chat://delta",
                     ChatDeltaEvent {
-                        request_id: request.request_id.clone(),
+                        chat_id: chat_id.clone(),
+                        request_id: request_id.clone(),
                         delta: note.into(),
                         reasoning: String::new(),
                     },
@@ -1263,21 +1526,23 @@ impl EngineManager {
                 };
                 emit_chat_error(
                     app,
-                    &request.request_id,
+                    &chat_id,
+                        &request_id,
                     format!("The engine closed the stream without sending any text.{detail}"),
                 );
-                self.clear_cancelled(&request.request_id);
+                
                 return Ok(());
             }
 
             break;
         }
 
-        self.clear_cancelled(&request.request_id);
+        
         let _ = app.emit(
             "chat://done",
             ChatDoneEvent {
-                request_id: request.request_id,
+                chat_id: chat_id.clone(),
+                request_id: request_id.clone(),
                 finish_reason: if cancelled {
                     "cancelled".into()
                 } else if finish_reason.is_empty() {
@@ -1298,6 +1563,7 @@ impl EngineManager {
 
 impl Drop for EngineManager {
     fn drop(&mut self) {
+        let _ = self.cancel_all_streams();
         if let Ok(mut guard) = self.child.lock() {
             if let Some(child) = guard.as_mut() {
                 let _ = child.kill();
@@ -1405,7 +1671,10 @@ fn spawn_health_probe<R: Runtime>(app: AppHandle<R>, host: String, port: u16, ap
                     if snapshot.status != EngineStatus::Ready || snapshot.detail != detail {
                         engine.set_state(&app, EngineStatus::Ready, detail);
                     }
-                    if health.state == "ready" {
+                    if health.state == "calibrating" {
+                        engine.set_calibration_active(true);
+                    } else if health.state == "ready" {
+                        engine.set_calibration_active(false);
                         return;
                     }
                 }
@@ -1497,10 +1766,16 @@ async fn notify_remote_lost<R: Runtime>(app: &AppHandle<R>, detail: &str) {
     }
 }
 
-fn emit_chat_error<R: Runtime>(app: &AppHandle<R>, request_id: &str, message: impl Into<String>) {
+fn emit_chat_error<R: Runtime>(
+    app: &AppHandle<R>,
+    chat_id: &str,
+    request_id: &str,
+    message: impl Into<String>,
+) {
     let _ = app.emit(
         "chat://error",
         ChatErrorEvent {
+            chat_id: chat_id.to_string(),
             request_id: request_id.to_string(),
             message: message.into(),
         },
@@ -2333,6 +2608,7 @@ fn error_text(error: &serde_json::Value) -> String {
 
 fn emit_batch<R: Runtime>(
     app: &AppHandle<R>,
+    chat_id: &str,
     request_id: &str,
     batch: &PayloadBatch,
     saw_output: &mut bool,
@@ -2347,6 +2623,7 @@ fn emit_batch<R: Runtime>(
         let _ = app.emit(
             "chat://delta",
             ChatDeltaEvent {
+                chat_id: chat_id.to_string(),
                 request_id: request_id.to_string(),
                 delta: delta.clone(),
                 reasoning: reasoning.clone(),
@@ -2355,12 +2632,18 @@ fn emit_batch<R: Runtime>(
     }
 }
 
-fn emit_chat_notice<R: Runtime>(app: &AppHandle<R>, request_id: &str, message: String) {
-    emit_chat_notice_level(app, request_id, message, "error");
+fn emit_chat_notice<R: Runtime>(
+    app: &AppHandle<R>,
+    chat_id: &str,
+    request_id: &str,
+    message: String,
+) {
+    emit_chat_notice_level(app, chat_id, request_id, message, "error");
 }
 
 fn emit_chat_notice_level<R: Runtime>(
     app: &AppHandle<R>,
+    chat_id: &str,
     request_id: &str,
     message: String,
     level: &str,
@@ -2368,6 +2651,7 @@ fn emit_chat_notice_level<R: Runtime>(
     let _ = app.emit(
         "chat://notice",
         ChatNoticeEvent {
+            chat_id: chat_id.to_string(),
             request_id: request_id.to_string(),
             message,
             level: level.to_string(),
@@ -2408,6 +2692,7 @@ async fn run_tools<R: Runtime>(
     app: &AppHandle<R>,
     memory: &MemoryStore,
     mut mcp: Option<&mut McpRuntime>,
+    chat_id: &str,
     request_id: &str,
     cancel: &AtomicBool,
     calls: &[ToolCallDraft],
@@ -2478,6 +2763,7 @@ async fn run_tools<R: Runtime>(
                             let _ = app.emit(
                                 "chat://tool-approval",
                                 ChatToolApprovalEvent {
+                                    chat_id: chat_id.to_string(),
                                     request_id: request_id.to_string(),
                                     call_id: id.clone(),
                                     server: route.server.clone(),
@@ -3192,12 +3478,55 @@ mod tests {
     #[test]
     fn cancellation_flag_is_shared_with_the_stream() {
         let engine = EngineManager::new(8080);
-        let flag = engine.register_chat("req-test");
+        let flag = engine.streams.register("req-test", "chat-a");
         assert!(!flag.load(Ordering::Relaxed));
         engine.cancel_chat("req-test");
         assert!(flag.load(Ordering::Relaxed));
-        engine.clear_cancelled("req-test");
-        assert!(!engine.cancelled.lock().unwrap().contains_key("req-test"));
+        engine.streams.unregister("req-test");
+        assert!(!engine.streams.active_count() > 0);
+        assert!(engine.streams.is_empty());
+    }
+
+    #[test]
+    fn cancelling_one_chat_leaves_other_chats_running() {
+        let engine = EngineManager::new(8080);
+        let a = engine.streams.register("req-a", "chat-a");
+        let b = engine.streams.register("req-b", "chat-b");
+        engine.cancel_chat_by_chat("chat-a");
+        assert!(a.load(Ordering::Relaxed));
+        assert!(!b.load(Ordering::Relaxed));
+        assert_eq!(engine.active_stream_count(), 2);
+        let cancelled = engine.cancel_all_streams();
+        assert_eq!(cancelled, 2);
+        assert!(b.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cancelling_one_request_leaves_sibling_streams_running() {
+        let engine = EngineManager::new(8080);
+        let a = engine.streams.register("req-a", "chat-a");
+        let b = engine.streams.register("req-b", "chat-b");
+        let c = engine.streams.register("req-c", "chat-a");
+        engine.cancel_chat("req-a");
+        assert!(a.load(Ordering::Relaxed));
+        assert!(!b.load(Ordering::Relaxed));
+        assert!(!c.load(Ordering::Relaxed));
+        assert_eq!(engine.active_stream_count(), 3);
+        assert_eq!(engine.cancel_all_streams(), 3);
+        assert!(b.load(Ordering::Relaxed));
+        assert!(c.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn calibration_requires_an_empty_stream_registry() {
+        let engine = EngineManager::new(8080);
+        let _flag = engine.streams.register("req-a", "chat-a");
+        assert!(!engine.try_begin_calibration());
+        engine.streams.unregister("req-a");
+        assert!(engine.try_begin_calibration());
+        assert!(engine.calibration_active());
+        assert!(!engine.try_begin_calibration());
+        engine.set_calibration_active(false);
     }
 
     #[test]

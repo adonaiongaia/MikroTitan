@@ -246,9 +246,16 @@ export const api = {
   getGatewayStatus: () => invoke<GatewayStatus>("get_gateway_status"),
 
   streamChat: (request: ChatRequestPayload) =>
-    invoke<void>("stream_chat", { request }),
-  cancelChat: (requestId: string) =>
-    invoke<void>("cancel_chat", { request_id: requestId }),
+    invoke<void>("stream_chat", {
+      request,
+      chat_id: request.chat_id,
+      request_id: request.request_id,
+    }),
+  cancelChat: (requestId: string, chatId?: string) =>
+    invoke<void>("cancel_chat", {
+      request_id: requestId,
+      chat_id: chatId ?? null,
+    }),
   resolveChatToolApproval: (
     requestId: string,
     callId: string,
@@ -457,12 +464,14 @@ export const api = {
     blockCount: number | null,
     contextSize: number | null,
     parameters: number | null,
+    parallelSlots?: number | null,
   ) =>
     invoke<ModelFitEstimate>("estimate_quant_fit", {
       file_size_bytes: fileSizeBytes,
       block_count: blockCount,
       context_size: contextSize,
       parameters,
+      parallel_slots: parallelSlots ?? null,
     }),
   autoTuneForModel: (modelPath: string | null) =>
     invoke<AutoTuneResult>("auto_tune_for_model", {

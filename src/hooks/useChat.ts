@@ -52,8 +52,8 @@ import type {
   ChatMessage,
   ChatNotice,
   ChatSession,
+  ChatStreamState,
   ChatToolApproval,
-  ChatUsage,
   Citation,
   McpActivityEvent,
   McpServerConfig,
@@ -118,9 +118,34 @@ type ActiveRequest = {
   mode: "chat" | "agent";
 };
 
+function createStreamState(
+  chatId: string,
+  requestId: string | null = null,
+  mode: "chat" | "agent" = "chat",
+  startedAtMs: number | null = null,
+): ChatStreamState {
+  return {
+    chatId,
+    requestId,
+    mode,
+    isStreaming: false,
+    error: null,
+    ragNotice: null,
+    usage: null,
+    elapsedMs: null,
+    firstTokenMs: null,
+    finishReason: null,
+    liveBytes: 0,
+    startedAtMs,
+    toolApproval: null,
+    buffer: "",
+    reasoningBuffer: "",
+  };
+}
+
 async function cancelRequest(request: ActiveRequest) {
   if (request.mode === "agent") return api.abortAgent(request.requestId);
-  return api.cancelChat(request.requestId);
+  return api.cancelChat(request.requestId, request.sessionId);
 }
 
 /** Resolve stored image references for a turn the user is re-running. */
@@ -214,33 +239,70 @@ export function useChat() {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeId, setActiveId] = useState<string>("");
   const [hydrated, setHydrated] = useState(false);
-  const [streaming, setStreaming] = useState(false);
-  const [streamingSessionId, setStreamingSessionId] = useState<string | null>(
-    null,
-  );
-  const [error, setError] = useState<string | null>(null);
-  // Informational lines from the Rust turn (currently document retrieval).
-  // Kept apart from `error` so a successful vault lookup never renders as a
-  // failure banner.
-  const [ragNotice, setRagNotice] = useState<string | null>(null);
-  const [usage, setUsage] = useState<ChatUsage | null>(null);
-  const [elapsedMs, setElapsedMs] = useState<number | null>(null);
-  const [firstTokenMs, setFirstTokenMs] = useState<number | null>(null);
-  const [finishReason, setFinishReason] = useState<string | null>(null);
-  const [liveBytes, setLiveBytes] = useState(0);
-  const [startedAtMs, setStartedAtMs] = useState<number | null>(null);
-  const [toolApproval, setToolApproval] = useState<ChatToolApproval | null>(
-    null,
-  );
-  const activeRequest = useRef<ActiveRequest | null>(null);
-  const streamStartedAt = useRef<number | null>(null);
+  // Every chat owns its stream state. Background turns keep appending here
+  // and into their own session transcript even when another chat is viewed.
+  const [streamStates, setStreamStates] = useState<
+    Record<string, ChatStreamState>
+  >({});
+  const [systemError, setSystemError] = useState<string | null>(null);
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
+  const requestsByChat = useRef<Map<string, ActiveRequest>>(new Map());
   const savedRef = useRef<Map<string, ChatSession>>(new Map());
   const saveTimers = useRef<Map<string, number>>(new Map());
   const deletedRef = useRef<Set<string>>(new Set());
+
+  const commitSessions = useCallback(
+    (updater: (previous: ChatSession[]) => ChatSession[]) => {
+      const next = updater(sessionsRef.current);
+      sessionsRef.current = next;
+      setSessions(next);
+    },
+    [],
+  );
+
+  const updateStreamState = useCallback(
+    (
+      chatId: string,
+      updater: (state: ChatStreamState) => ChatStreamState,
+    ) => {
+      if (!chatId) return;
+      setStreamStates((previous) => ({
+        ...previous,
+        [chatId]: updater(previous[chatId] ?? createStreamState(chatId)),
+      }));
+    },
+    [],
+  );
+
+  const patchStreamState = useCallback(
+    (chatId: string, patch: Partial<ChatStreamState>) => {
+      updateStreamState(chatId, (state) => ({ ...state, ...patch }));
+    },
+    [updateStreamState],
+  );
+
+  const setChatError = useCallback(
+    (chatId: string, message: string | null) => {
+      patchStreamState(chatId, { error: message });
+    },
+    [patchStreamState],
+  );
+
+  const setError = useCallback(
+    (message: string | null) => {
+      const chatId = activeIdRef.current;
+      if (!chatId) {
+        setSystemError(message);
+        return;
+      }
+      setSystemError(null);
+      patchStreamState(chatId, { error: message });
+    },
+    [patchStreamState],
+  );
 
   // Hydrate from the Rust store. Existing localStorage history is migrated
   // once, then the old blob is removed so it can never go stale.
@@ -289,7 +351,7 @@ export function useChat() {
       if (!loaded.length) loaded = [createSession()];
       if (cancelled) return;
       savedRef.current = new Map(loaded.map((session) => [session.id, session]));
-      setSessions(loaded);
+      commitSessions(() => loaded);
       setActiveId(loadActive(loaded));
       setHydrated(true);
       if (loadError) {
@@ -316,9 +378,9 @@ export function useChat() {
       await api.chatSessionSave(session);
     } catch (err) {
       savedRef.current.delete(session.id);
-      setError(`Chat history could not be saved: ${errorMessage(err)}`);
+      setChatError(session.id, `Chat history could not be saved: ${errorMessage(err)}`);
     }
-  }, []);
+  }, [setChatError]);
 
   // Only changed sessions are written. Streaming deltas replace one session
   // object, so the debounce coalesces a burst of tokens into one small file
@@ -335,12 +397,12 @@ export function useChat() {
         if (deletedRef.current.has(session.id)) return;
         void api.chatSessionSave(session).catch((err) => {
           savedRef.current.delete(session.id);
-          setError(`Chat history could not be saved: ${errorMessage(err)}`);
+          setChatError(session.id, `Chat history could not be saved: ${errorMessage(err)}`);
         });
       }, 500);
       saveTimers.current.set(session.id, timer);
     }
-  }, [sessions, hydrated]);
+  }, [sessions, hydrated, setChatError]);
 
   useEffect(() => {
     if (!hydrated || !activeId) return;
@@ -355,7 +417,7 @@ export function useChat() {
   // Refresh the rail without dropping a live stream or an unsaved draft.
   useEffect(() => {
     const reload = () => {
-      if (activeRequest.current) return;
+      if (requestsByChat.current.size > 0) return;
       void (async () => {
         try {
           const stored = await api.chatSessionsList();
@@ -363,7 +425,7 @@ export function useChat() {
             .map(normalizeStoredSession)
             .filter((session): session is ChatSession => session !== null);
           const byId = new Map(normalized.map((session) => [session.id, session]));
-          setSessions((previous) => {
+          commitSessions((previous) => {
             const next = previous.map((session) => byId.get(session.id) ?? session);
             for (const session of normalized) {
               if (!next.some((candidate) => candidate.id === session.id)) {
@@ -434,7 +496,7 @@ export function useChat() {
             }
           }),
         );
-        setSessions((previous) =>
+        commitSessions((previous) =>
           previous.map((session) => ({
             ...session,
             messages: session.messages.map((message) => {
@@ -464,12 +526,32 @@ export function useChat() {
     let disposed = false;
     const unlisteners: UnlistenFn[] = [];
 
+    const findRequest = (chatId: string | undefined, requestId: string) => {
+      if (typeof chatId === "string" && chatId) {
+        const direct = requestsByChat.current.get(chatId);
+        if (direct && direct.requestId === requestId) return direct;
+      }
+      for (const candidate of requestsByChat.current.values()) {
+        if (candidate.requestId === requestId) return candidate;
+      }
+      return null;
+    };
+
+    const findAgentRequest = (runId: string) => {
+      for (const candidate of requestsByChat.current.values()) {
+        if (candidate.mode === "agent" && candidate.requestId === runId) {
+          return candidate;
+        }
+      }
+      return null;
+    };
+
     const updateMessage = (
       requestId: string,
       sessionId: string,
       updater: (message: ChatMessage) => ChatMessage,
     ) => {
-      setSessions((previous) =>
+      commitSessions((previous) =>
         previous.map((session) =>
           session.id === sessionId
             ? {
@@ -500,8 +582,11 @@ export function useChat() {
       const deltaUnlisten = await listen<ChatDelta>(
         Events.chatDelta,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.request_id !== request.requestId) return;
+          const request = findRequest(
+            event.payload.chat_id,
+            event.payload.request_id,
+          );
+          if (!request) return;
           const delta =
             typeof event.payload.delta === "string" ? event.payload.delta : "";
           const reasoning =
@@ -512,8 +597,14 @@ export function useChat() {
           // A context/tool notice is not a failed turn. Clear it as soon as
           // the model produces output so a successful reply does not leave a
           // red error banner behind.
-          setError(null);
-          setLiveBytes((bytes) => bytes + delta.length);
+          setSystemError(null);
+          updateStreamState(request.sessionId, (state) => ({
+            ...state,
+            error: null,
+            liveBytes: state.liveBytes + delta.length,
+            buffer: state.buffer + delta,
+            reasoningBuffer: state.reasoningBuffer + reasoning,
+          }));
           updateMessage(request.requestId, request.sessionId, (message) => ({
             ...message,
             content: (message.content ?? "") + delta,
@@ -522,30 +613,53 @@ export function useChat() {
         },
       );
       const doneUnlisten = await listen<ChatDone>(Events.chatDone, (event) => {
-        const request = activeRequest.current;
-        if (!request || event.payload.request_id !== request.requestId) return;
-        setStreaming(false);
-        setStreamingSessionId(null);
-        setUsage(event.payload.usage);
-        setElapsedMs(event.payload.elapsed_ms);
-        setFirstTokenMs(event.payload.first_token_ms);
-        setFinishReason(event.payload.finish_reason);
-        setError(null);
-        setToolApproval(null);
-        activeRequest.current = null;
-        flushSession(request.sessionId);
+        const request = findRequest(
+          event.payload.chat_id,
+          event.payload.request_id,
+        );
+        if (!request) return;
+        if (
+          requestsByChat.current.get(request.sessionId)?.requestId ===
+          request.requestId
+        ) {
+          requestsByChat.current.delete(request.sessionId);
+        }
+        updateStreamState(request.sessionId, (state) => ({
+          ...state,
+          isStreaming: false,
+          requestId: null,
+          usage: event.payload.usage,
+          elapsedMs: event.payload.elapsed_ms,
+          firstTokenMs: event.payload.first_token_ms,
+          finishReason: event.payload.finish_reason,
+          error: null,
+          toolApproval: null,
+        }));
+        setSystemError(null);
+        void flushSession(request.sessionId);
       });
       const errorUnlisten = await listen<ChatErrorEvent>(
         Events.chatError,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.request_id !== request.requestId) return;
-          setError(event.payload.message);
-          setStreaming(false);
-          setStreamingSessionId(null);
-          setToolApproval(null);
-          activeRequest.current = null;
-          flushSession(request.sessionId);
+          const request = findRequest(
+            event.payload.chat_id,
+            event.payload.request_id,
+          );
+          if (!request) return;
+          if (
+            requestsByChat.current.get(request.sessionId)?.requestId ===
+            request.requestId
+          ) {
+            requestsByChat.current.delete(request.sessionId);
+          }
+          setSystemError(null);
+          updateStreamState(request.sessionId, (state) => ({
+            ...state,
+            error: event.payload.message,
+            isStreaming: false,
+            requestId: null,
+            toolApproval: null,
+          }));
           updateMessage(request.requestId, request.sessionId, (message) =>
             message.content
               ? message
@@ -554,17 +668,25 @@ export function useChat() {
                   content: `_${event.payload.message}_`,
                 },
           );
+          void flushSession(request.sessionId);
         },
       );
       const noticeUnlisten = await listen<ChatNotice>(
         Events.chatNotice,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.request_id !== request.requestId) return;
+          const request = findRequest(
+            event.payload.chat_id,
+            event.payload.request_id,
+          );
+          if (!request) return;
           if (event.payload.level === "info") {
-            setRagNotice(event.payload.message);
+            patchStreamState(request.sessionId, {
+              ragNotice: event.payload.message,
+            });
           } else {
-            setError(event.payload.message);
+            patchStreamState(request.sessionId, {
+              error: event.payload.message,
+            });
           }
         },
       );
@@ -573,7 +695,10 @@ export function useChat() {
       const ragSourcesUnlisten = await listen<RagSourcesEvent>(
         Events.chatRagSources,
         (event) => {
-          const request = activeRequest.current;
+          const request = findRequest(
+            event.payload.chat_id,
+            event.payload.request_id,
+          );
           if (!request) return;
           const chunks = Array.isArray(event.payload.chunks)
             ? event.payload.chunks
@@ -597,15 +722,18 @@ export function useChat() {
       const toolApprovalUnlisten = await listen<ChatToolApproval>(
         Events.chatToolApproval,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.request_id !== request.requestId) return;
-          setToolApproval(event.payload);
+          const request = findRequest(
+            event.payload.chat_id,
+            event.payload.request_id,
+          );
+          if (!request) return;
+          patchStreamState(request.sessionId, { toolApproval: event.payload });
         },
       );
 
       const planUnlisten = await listen<AgentPlanEvent>(Events.agentPlan, (event) => {
-        const request = activeRequest.current;
-        if (!request || event.payload.run_id !== request.requestId) return;
+        const request = findAgentRequest(event.payload.run_id);
+        if (!request) return;
         updateTrace(request.requestId, request.sessionId, (trace) => ({
           ...trace,
           plan: Array.isArray(event.payload.plan)
@@ -617,8 +745,8 @@ export function useChat() {
       const thoughtUnlisten = await listen<AgentThoughtEvent>(
         Events.agentThought,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.run_id !== request.requestId) return;
+          const request = findAgentRequest(event.payload.run_id);
+          if (!request) return;
           const delta = typeof event.payload.delta === "string" ? event.payload.delta : "";
           const reasoning =
             typeof event.payload.reasoning === "string" ? event.payload.reasoning : "";
@@ -635,8 +763,8 @@ export function useChat() {
       const toolStartUnlisten = await listen<AgentToolStartEvent>(
         Events.agentToolStart,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.run_id !== request.requestId) return;
+          const request = findAgentRequest(event.payload.run_id);
+          if (!request) return;
           updateTrace(request.requestId, request.sessionId, (trace) => {
             const status: AgentStepStatus = event.payload.requires_approval
               ? "awaiting_approval"
@@ -672,8 +800,8 @@ export function useChat() {
       const approvalUnlisten = await listen<AgentApprovalEvent>(
         Events.agentApprovalNeeded,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.run_id !== request.requestId) return;
+          const request = findAgentRequest(event.payload.run_id);
+          if (!request) return;
           updateTrace(request.requestId, request.sessionId, (trace) => ({
             ...trace,
             pending: {
@@ -699,8 +827,8 @@ export function useChat() {
       const toolResultUnlisten = await listen<AgentToolResultEvent>(
         Events.agentToolResult,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.run_id !== request.requestId) return;
+          const request = findAgentRequest(event.payload.run_id);
+          if (!request) return;
           updateTrace(request.requestId, request.sessionId, (trace) => {
             const status: AgentStepStatus = event.payload.ok
               ? "succeeded"
@@ -730,8 +858,8 @@ export function useChat() {
       const compactUnlisten = await listen<AgentCompactEvent>(
         Events.agentContextCompacted,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.run_id !== request.requestId) return;
+          const request = findAgentRequest(event.payload.run_id);
+          if (!request) return;
           updateTrace(request.requestId, request.sessionId, (trace) => ({
             ...trace,
             compactions: [
@@ -766,8 +894,8 @@ export function useChat() {
       const agentNoticeUnlisten = await listen<AgentNoticeEvent>(
         Events.agentNotice,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.run_id !== request.requestId) return;
+          const request = findAgentRequest(event.payload.run_id);
+          if (!request) return;
           updateTrace(request.requestId, request.sessionId, (trace) => ({
             ...trace,
             notice: event.payload.message,
@@ -778,14 +906,17 @@ export function useChat() {
       const agentErrorUnlisten = await listen<AgentErrorEvent>(
         Events.agentError,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.run_id !== request.requestId) return;
-          setError(event.payload.message);
+          const request = findAgentRequest(event.payload.run_id);
+          if (!request) return;
           // An error is terminal for the generation even if checkpoint cleanup
           // delays `agent:done`; do not leave the composer spinning meanwhile.
-          setStreaming(false);
-          setStreamingSessionId(null);
-          setToolApproval(null);
+          setSystemError(null);
+          updateStreamState(request.sessionId, (state) => ({
+            ...state,
+            error: event.payload.message,
+            isStreaming: false,
+            toolApproval: null,
+          }));
           updateTrace(request.requestId, request.sessionId, (trace) => ({
             ...trace,
             error: event.payload.message,
@@ -796,12 +927,22 @@ export function useChat() {
       const agentDoneUnlisten = await listen<AgentDoneEvent>(
         Events.agentDone,
         (event) => {
-          const request = activeRequest.current;
-          if (!request || event.payload.run_id !== request.requestId) return;
-          setStreaming(false);
-          setStreamingSessionId(null);
-          setFinishReason(event.payload.status);
-          if (event.payload.status !== "error") setError(null);
+          const request = findAgentRequest(event.payload.run_id);
+          if (!request) return;
+          if (
+            requestsByChat.current.get(request.sessionId)?.requestId ===
+            request.requestId
+          ) {
+            requestsByChat.current.delete(request.sessionId);
+          }
+          updateStreamState(request.sessionId, (state) => ({
+            ...state,
+            isStreaming: false,
+            requestId: null,
+            finishReason: event.payload.status,
+            error: event.payload.status !== "error" ? null : state.error,
+            toolApproval: null,
+          }));
           updateMessage(request.requestId, request.sessionId, (message) => ({
             ...message,
             content: event.payload.final_content || message.content,
@@ -846,9 +987,7 @@ export function useChat() {
               .then((state) => applyUndoState(event.payload.run_id, state))
               .catch(() => undefined);
           }
-          setToolApproval(null);
-          activeRequest.current = null;
-          flushSession(request.sessionId);
+          void flushSession(request.sessionId);
 
           // A resumed run that finished successfully has consumed its
           // handoff. Archive it so the stale running snapshot is not offered
@@ -864,7 +1003,10 @@ export function useChat() {
           });
           if (archiveWorkspace) {
             void api.agentClearHandoff(archiveWorkspace).catch((err) => {
-              setError(`The handoff could not be archived: ${errorMessage(err)}`);
+              setChatError(
+                request.sessionId,
+                `The handoff could not be archived: ${errorMessage(err)}`,
+              );
             });
           }
         },
@@ -927,7 +1069,7 @@ export function useChat() {
       options: SendOptions;
       images?: string[];
     }) => {
-      if (activeRequest.current) return false;
+      if (requestsByChat.current.has(input.sessionId)) return false;
       const { sessionId, nextSession, requestMessages, assistantId, options } =
         input;
       const turnWindow = Math.max(1, options.contextPrefetch) * 2 + 1;
@@ -968,33 +1110,27 @@ export function useChat() {
         imageTokens,
       });
       if (fitted.error) {
-        setError(fitted.error);
+        setChatError(sessionId, fitted.error);
         return false;
       }
 
       const now = Date.now();
-      setSessions((previous) =>
+      commitSessions((previous) =>
         previous.map((candidate) =>
           candidate.id === sessionId ? nextSession : candidate,
         ),
       );
       options.onAccepted?.();
-      setStreaming(true);
-      setStreamingSessionId(sessionId);
-      setError(null);
-      setRagNotice(null);
-      setUsage(null);
-      setElapsedMs(null);
-      setFirstTokenMs(null);
-      setFinishReason(null);
-      setLiveBytes(0);
-      setStartedAtMs(now);
-      activeRequest.current = {
+      setSystemError(null);
+      requestsByChat.current.set(sessionId, {
         requestId: assistantId,
         sessionId,
         mode: "chat",
-      };
-      streamStartedAt.current = Date.now();
+      });
+      updateStreamState(sessionId, () => ({
+        ...createStreamState(sessionId, assistantId, "chat", now),
+        isStreaming: true,
+      }));
 
       const rag = ragSettingsFor(
         nextSession.rag_top_k,
@@ -1002,6 +1138,7 @@ export function useChat() {
       );
       try {
         await api.streamChat({
+          chat_id: sessionId,
           request_id: assistantId,
           messages: fitted.messages,
           system_prompt: fitted.systemPrompt || null,
@@ -1031,12 +1168,21 @@ export function useChat() {
           pinned_mcp_servers: options.pinnedMcpServers ?? [],
         });
       } catch (err) {
-        setError(errorMessage(err));
-        setStreaming(false);
-        setStreamingSessionId(null);
-        setToolApproval(null);
-        activeRequest.current = null;
-        setSessions((previous) =>
+        const message = errorMessage(err);
+        if (
+          requestsByChat.current.get(sessionId)?.requestId === assistantId
+        ) {
+          requestsByChat.current.delete(sessionId);
+        }
+        setSystemError(null);
+        updateStreamState(sessionId, (state) => ({
+          ...state,
+          error: message,
+          isStreaming: false,
+          requestId: null,
+          toolApproval: null,
+        }));
+        commitSessions((previous) =>
           previous.map((candidate) =>
             candidate.id === sessionId
               ? {
@@ -1053,16 +1199,17 @@ export function useChat() {
               : candidate,
           ),
         );
+        void flushSession(sessionId);
       }
       return true;
     },
-    [],
+    [flushSession, setChatError, updateStreamState],
   );
 
   const send = useCallback(
     async (text: string, options: SendOptions) => {
       const trimmed = text.trim();
-      if (!trimmed || activeRequest.current) return false;
+      if (!trimmed) return false;
       if (!sessionsRef.current.length) {
         setError("Chat history is still loading. Try again in a moment.");
         return false;
@@ -1078,6 +1225,7 @@ export function useChat() {
       if (!session) return false;
       const sessionId = session.id;
       if (sessionId !== requestedSessionId) setActiveId(sessionId);
+      if (requestsByChat.current.has(sessionId)) return false;
 
       const now = Date.now();
       const userMessage: ChatMessage = {
@@ -1122,13 +1270,13 @@ export function useChat() {
 
   const regenerate = useCallback(
     async (messageId: string, options: SendOptions) => {
-      if (activeRequest.current) return false;
       const requestedSessionId = activeIdRef.current;
       const session =
         sessionsRef.current.find(
           (candidate) => candidate.id === requestedSessionId,
         ) ?? sessionsRef.current[0];
       if (!session) return false;
+      if (requestsByChat.current.has(session.id)) return false;
       const index = session.messages.findIndex(
         (message) => message.id === messageId,
       );
@@ -1168,13 +1316,14 @@ export function useChat() {
   const editAndResend = useCallback(
     async (messageId: string, text: string, options: SendOptions) => {
       const trimmed = text.trim();
-      if (!trimmed || activeRequest.current) return false;
+      if (!trimmed) return false;
       const requestedSessionId = activeIdRef.current;
       const session =
         sessionsRef.current.find(
           (candidate) => candidate.id === requestedSessionId,
         ) ?? sessionsRef.current[0];
       if (!session) return false;
+      if (requestsByChat.current.has(session.id)) return false;
       const index = session.messages.findIndex(
         (message) => message.id === messageId,
       );
@@ -1215,7 +1364,7 @@ export function useChat() {
   const sendAgent = useCallback(
     async (text: string, options: AgentSendOptions) => {
       const trimmed = text.trim();
-      if (!trimmed || activeRequest.current) return false;
+      if (!trimmed) return false;
       if (!sessionsRef.current.length) {
         setError("Chat history is still loading. Try again in a moment.");
         return false;
@@ -1229,6 +1378,7 @@ export function useChat() {
       if (!session) return false;
       const sessionId = session.id;
       if (sessionId !== requestedSessionId) setActiveId(sessionId);
+      if (requestsByChat.current.has(sessionId)) return false;
 
       const requestId = uid();
       const now = Date.now();
@@ -1297,24 +1447,22 @@ export function useChat() {
           pinned: pinnedIds.has(messageContextId(message.id)),
         }));
 
-      setSessions((previous) =>
+      commitSessions((previous) =>
         previous.map((candidate) =>
           candidate.id === sessionId ? titled : candidate,
         ),
       );
       options.onAccepted?.();
-      setStreaming(true);
-      setStreamingSessionId(sessionId);
-      setError(null);
-      setRagNotice(null);
-      setUsage(null);
-      setElapsedMs(null);
-      setFirstTokenMs(null);
-      setFinishReason(null);
-      setLiveBytes(0);
-      setStartedAtMs(now);
-      activeRequest.current = { requestId, sessionId, mode: "agent" };
-      streamStartedAt.current = Date.now();
+      setSystemError(null);
+      requestsByChat.current.set(sessionId, {
+        requestId,
+        sessionId,
+        mode: "agent",
+      });
+      updateStreamState(sessionId, () => ({
+        ...createStreamState(sessionId, requestId, "agent", now),
+        isStreaming: true,
+      }));
 
       const rag = ragSettingsFor(
         titled.rag_top_k,
@@ -1359,13 +1507,19 @@ export function useChat() {
         });
       } catch (err) {
         const message = errorMessage(err);
-        setError(message);
-        setStreaming(false);
-        setStreamingSessionId(null);
-        setToolApproval(null);
-        activeRequest.current = null;
+        if (requestsByChat.current.get(sessionId)?.requestId === requestId) {
+          requestsByChat.current.delete(sessionId);
+        }
+        setSystemError(null);
+        updateStreamState(sessionId, (state) => ({
+          ...state,
+          error: message,
+          isStreaming: false,
+          requestId: null,
+          toolApproval: null,
+        }));
         flushSession(sessionId);
-        setSessions((previous) =>
+        commitSessions((previous) =>
           previous.map((candidate) =>
             candidate.id === sessionId
               ? {
@@ -1390,20 +1544,25 @@ export function useChat() {
       }
       return true;
     },
-    [flushSession],
+    [flushSession, updateStreamState],
   );
 
   const stop = useCallback(async () => {
-    const request = activeRequest.current;
+    const chatId = activeIdRef.current;
+    const request = chatId ? requestsByChat.current.get(chatId) : undefined;
     if (!request) return;
-    setToolApproval(null);
+    patchStreamState(request.sessionId, { toolApproval: null });
     if (request.mode === "agent") {
       // Abort reaches the run asynchronously, so stop the UI now. Clearing the
-      // active request also makes a late `agent:done` a no-op, which is the
-      // point: a stalled run must not keep the composer spinning.
-      setStreaming(false);
-      setStreamingSessionId(null);
-      setSessions((previous) =>
+      // request also makes a late `agent:done` a no-op, which is the point: a
+      // stalled run must not keep the composer spinning.
+      updateStreamState(request.sessionId, (state) => ({
+        ...state,
+        isStreaming: false,
+        requestId: null,
+        toolApproval: null,
+      }));
+      commitSessions((previous) =>
         previous.map((session) =>
           session.id === request.sessionId
             ? {
@@ -1426,33 +1585,50 @@ export function useChat() {
             : session,
         ),
       );
-      activeRequest.current = null;
+      if (
+        requestsByChat.current.get(request.sessionId)?.requestId ===
+        request.requestId
+      ) {
+        requestsByChat.current.delete(request.sessionId);
+      }
     }
     try {
       await cancelRequest(request);
     } catch (err) {
       if (request.mode === "chat") {
-        setError(errorMessage(err));
-        setStreaming(false);
-        setStreamingSessionId(null);
-        activeRequest.current = null;
+        const message = errorMessage(err);
+        if (
+          requestsByChat.current.get(request.sessionId)?.requestId ===
+          request.requestId
+        ) {
+          requestsByChat.current.delete(request.sessionId);
+        }
+        updateStreamState(request.sessionId, (state) => ({
+          ...state,
+          error: message,
+          isStreaming: false,
+          requestId: null,
+        }));
       }
     }
-    flushSession(request.sessionId);
-  }, [flushSession]);
+    void flushSession(request.sessionId);
+  }, [commitSessions, flushSession, patchStreamState, updateStreamState]);
 
   const clear = useCallback(async () => {
-    if (activeRequest.current) {
+    const chatId = activeIdRef.current;
+    if (!chatId) return;
+    const request = requestsByChat.current.get(chatId);
+    if (request) {
+      requestsByChat.current.delete(chatId);
       try {
-        await cancelRequest(activeRequest.current);
+        await cancelRequest(request);
       } catch {
         // The request may have completed between the click and the cancel.
       }
     }
-    activeRequest.current = null;
-    setSessions((previous) =>
+    commitSessions((previous) =>
       previous.map((session) =>
-        session.id === activeIdRef.current
+        session.id === chatId
           ? {
               ...session,
               messages: [],
@@ -1464,40 +1640,38 @@ export function useChat() {
           : session,
       ),
     );
-    setStreaming(false);
-    setStreamingSessionId(null);
-    setUsage(null);
-    setElapsedMs(null);
-    setFirstTokenMs(null);
-    setFinishReason(null);
-    setError(null);
-    setLiveBytes(0);
-    setToolApproval(null);
-  }, []);
+    setStreamStates((previous) => {
+      if (!(chatId in previous)) return previous;
+      const next = { ...previous };
+      delete next[chatId];
+      return next;
+    });
+    setSystemError(null);
+  }, [commitSessions]);
 
   const newChat = useCallback(() => {
     const session = createSession();
-    setSessions((previous) => [session, ...previous]);
+    commitSessions((previous) => [session, ...previous]);
     setActiveId(session.id);
-    setUsage(null);
-    setElapsedMs(null);
-    setFirstTokenMs(null);
-    setFinishReason(null);
-    setError(null);
     return session.id;
   }, []);
 
   const deleteChat = useCallback(async (id: string) => {
-    if (activeRequest.current?.sessionId === id) {
+    const request = requestsByChat.current.get(id);
+    if (request) {
+      requestsByChat.current.delete(id);
       try {
-        await cancelRequest(activeRequest.current);
+        await cancelRequest(request);
       } catch {
         // ignore
       }
-      activeRequest.current = null;
-      setStreaming(false);
-      setStreamingSessionId(null);
     }
+    setStreamStates((previous) => {
+      if (!(id in previous)) return previous;
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
     const timer = saveTimers.current.get(id);
     if (timer) {
       window.clearTimeout(timer);
@@ -1508,7 +1682,7 @@ export function useChat() {
     void api.chatSessionDelete(id).catch((err) => {
       setError(`That chat could not be deleted: ${errorMessage(err)}`);
     });
-    setSessions((previous) => {
+    commitSessions((previous) => {
       const remaining = previous.filter((session) => session.id !== id);
       const next = remaining.length ? remaining : [createSession()];
       setActiveId((current) =>
@@ -1520,7 +1694,7 @@ export function useChat() {
 
   const deleteMessage = useCallback((messageId: string) => {
     const id = messageContextId(messageId);
-    setSessions((previous) =>
+    commitSessions((previous) =>
       previous.map((session) => {
         if (session.id !== activeIdRef.current) return session;
         const pinned = (session.pinned_context ?? []).filter(
@@ -1545,7 +1719,7 @@ export function useChat() {
   const renameChat = useCallback((id: string, title: string) => {
     const trimmed = title.trim();
     if (!trimmed) return;
-    setSessions((previous) =>
+    commitSessions((previous) =>
       previous.map((session) =>
         session.id === id
           ? { ...session, title: trimmed, updated_at: Date.now() }
@@ -1555,7 +1729,7 @@ export function useChat() {
   }, []);
 
   const togglePin = useCallback((id: string) => {
-    setSessions((previous) =>
+    commitSessions((previous) =>
       previous.map((session) =>
         session.id === id
           ? { ...session, pinned: !session.pinned }
@@ -1571,7 +1745,7 @@ export function useChat() {
     }
     savedRef.current.set(imported.id, imported);
     deletedRef.current.delete(imported.id);
-    setSessions((previous) => [imported, ...previous]);
+    commitSessions((previous) => [imported, ...previous]);
     setActiveId(imported.id);
     return imported.id;
   }, []);
@@ -1592,7 +1766,7 @@ export function useChat() {
     (updater: (session: ChatSession) => ChatSession) => {
       const id = activeIdRef.current;
       if (!id) return;
-      setSessions((previous) =>
+      commitSessions((previous) =>
         previous.map((session) =>
           session.id === id ? updater(session) : session,
         ),
@@ -1756,7 +1930,7 @@ export function useChat() {
   );
 
   const reconcileMcpScopes = useCallback((servers: McpServerConfig[]) => {
-    setSessions((previous) => {
+    commitSessions((previous) => {
       let changed = false;
       const next = previous.map((session) => {
         const reconciled = reconcileMcpScope(
@@ -1783,7 +1957,7 @@ export function useChat() {
   }, []);
 
   const switchVersion = useCallback((messageId: string, siblingId: string) => {
-    setSessions((previous) =>
+    commitSessions((previous) =>
       previous.map((session) =>
         session.id === activeIdRef.current
           ? switchMessageVersion(session, messageId, siblingId)
@@ -1807,7 +1981,7 @@ export function useChat() {
     const branch = source ? inheritPinnedContext(source, stored) : stored;
     savedRef.current.set(branch.id, branch);
     deletedRef.current.delete(branch.id);
-    setSessions((previous) => [branch, ...previous]);
+    commitSessions((previous) => [branch, ...previous]);
     setActiveId(branch.id);
     return branch.id;
   }, []);
@@ -1863,7 +2037,7 @@ export function useChat() {
     if (!stored) throw new Error("That handoff chat could not be read.");
     savedRef.current.set(stored.id, stored);
     deletedRef.current.delete(stored.id);
-    setSessions((previous) => [stored, ...previous]);
+    commitSessions((previous) => [stored, ...previous]);
     setActiveId(stored.id);
     return stored.id;
   }, []);
@@ -1878,11 +2052,22 @@ export function useChat() {
     await Promise.all(pending.map((session) => flushSession(session.id)));
   }, [flushSession]);
 
+  const activeSession =
+    sessions.find((session) => session.id === activeId) ?? sessions[0];
+  const messages = activeSession?.messages ?? [];
+  const activeStream = activeId ? streamStates[activeId] : undefined;
+  const streamingChatIds = Object.entries(streamStates)
+    .filter(([, state]) => state.isStreaming)
+    .map(([id]) => id);
+  const activeStreaming = activeStream?.isStreaming === true;
+
   const resolveToolApproval = useCallback(
     async (decision: "approve" | "reject") => {
-      const pending = toolApproval;
+      const chatId = activeIdRef.current;
+      if (!chatId) return;
+      const pending = streamStates[chatId]?.toolApproval;
       if (!pending) return;
-      setToolApproval(null);
+      patchStreamState(chatId, { toolApproval: null });
       try {
         const accepted = await api.resolveChatToolApproval(
           pending.request_id,
@@ -1890,18 +2075,20 @@ export function useChat() {
           decision,
         );
         if (!accepted) {
-          setError("That tool approval was no longer waiting.");
+          patchStreamState(chatId, {
+            error: "That tool approval was no longer waiting.",
+          });
         }
       } catch (err) {
-        setError(errorMessage(err));
+        patchStreamState(chatId, { error: errorMessage(err) });
       }
     },
-    [toolApproval],
+    [patchStreamState, streamStates],
   );
 
   const updateTraceByRun = useCallback(
     (runId: string, updater: (trace: AgentTrace) => AgentTrace) => {
-      setSessions((previous) =>
+      commitSessions((previous) =>
         previous.map((session) => ({
           ...session,
           messages: session.messages.map((message) =>
@@ -2000,11 +2187,6 @@ export function useChat() {
     [runUndo],
   );
 
-  const activeSession =
-    sessions.find((session) => session.id === activeId) ?? sessions[0];
-  const messages = activeSession?.messages ?? [];
-  const activeStreaming = streaming && streamingSessionId === activeId;
-
   return {
     sessions,
     activeId,
@@ -2017,26 +2199,29 @@ export function useChat() {
     collectionIds: activeSession?.attached_collection_ids,
     ragTopK: activeSession?.rag_top_k,
     ragMaxTokens: activeSession?.rag_max_tokens,
-    ragNotice,
+    ragNotice: activeStream?.ragNotice ?? null,
     messages,
     loading: !hydrated,
     streaming: activeStreaming,
-    busy: streaming,
-    startedAtMs,
-    streamingSessionId,
-    error,
-    usage,
-    elapsedMs,
-    firstTokenMs,
-    finishReason,
-    liveBytes,
-    streamStartedAt,
+    busy: activeStreaming,
+    anyStreaming: streamingChatIds.length > 0,
+    streamingCount: streamingChatIds.length,
+    streamingSessionIds: streamingChatIds,
+    streamStates,
+    startedAtMs: activeStream?.startedAtMs ?? null,
+    streamingSessionId: activeStreaming ? activeId : null,
+    error: activeStream?.error ?? systemError,
+    usage: activeStream?.usage ?? null,
+    elapsedMs: activeStream?.elapsedMs ?? null,
+    firstTokenMs: activeStream?.firstTokenMs ?? null,
+    finishReason: activeStream?.finishReason ?? null,
+    liveBytes: activeStream?.liveBytes ?? 0,
     setActiveId,
     send,
     regenerate,
     editAndResend,
     sendAgent,
-    toolApproval,
+    toolApproval: activeStream?.toolApproval ?? null,
     resolveToolApproval,
     renameChat,
     togglePin,
@@ -2070,7 +2255,10 @@ export function useChat() {
     deleteChat,
     deleteMessage,
     setError,
-    dismissRagNotice: () => setRagNotice(null),
+    dismissRagNotice: () => {
+      const chatId = activeIdRef.current;
+      if (chatId) patchStreamState(chatId, { ragNotice: null });
+    },
   };
 }
 

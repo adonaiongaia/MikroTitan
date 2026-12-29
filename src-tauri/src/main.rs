@@ -220,7 +220,7 @@ async fn accept_janas_calibration_hardware(
         .await
 }
 
-#[tauri::command]
+#[tauri::command(rename_all = "snake_case")]
 async fn stream_chat(
     app: AppHandle,
     engine: State<'_, Arc<EngineManager>>,
@@ -229,8 +229,27 @@ async fn stream_chat(
     memory: State<'_, Arc<MemoryStore>>,
     knowledge: State<'_, Arc<KnowledgeStore>>,
     schedules: State<'_, Arc<schedules::ScheduleManager>>,
-    request: ChatRequest,
+    chat_id: Option<String>,
+    request_id: Option<String>,
+    mut request: ChatRequest,
 ) -> AppResult<()> {
+    // Accept the identifiers either as top-level command arguments or inside
+    // the ChatRequest payload. Both are normalized before registering a
+    // stream so every event carries a chat_id and request_id.
+    if request.chat_id.trim().is_empty() {
+        if let Some(chat_id) = chat_id.filter(|id| !id.trim().is_empty()) {
+            request.chat_id = chat_id;
+        }
+    }
+    if let Some(request_id) = request_id.filter(|id| !id.trim().is_empty()) {
+        request.request_id = request_id;
+    }
+    if request.request_id.trim().is_empty() {
+        request.request_id = uuid::Uuid::new_v4().to_string();
+    }
+    if request.chat_id.trim().is_empty() {
+        request.chat_id = request.request_id.clone();
+    }
     schedules.note_user_activity();
     let result = run_stream_chat(
         &app,
@@ -259,8 +278,16 @@ pub(crate) async fn run_stream_chat<R: tauri::Runtime>(
     store: &SettingsStore,
     memory: &MemoryStore,
     knowledge: &Arc<KnowledgeStore>,
-    request: ChatRequest,
+    mut request: ChatRequest,
 ) -> AppResult<()> {
+    // Callers outside the Tauri command (smoke harness, tests, agent code)
+    // may omit one or both ids; normalize here too before the registry sees it.
+    if request.request_id.trim().is_empty() {
+        request.request_id = uuid::Uuid::new_v4().to_string();
+    }
+    if request.chat_id.trim().is_empty() {
+        request.chat_id = request.request_id.clone();
+    }
     let (active, launch_key) = supervisor
         .active_connection()
         .await
@@ -529,8 +556,28 @@ fn memory_clear(app: AppHandle, memory: State<'_, Arc<MemoryStore>>) -> AppResul
 }
 
 #[tauri::command(rename_all = "snake_case")]
-fn cancel_chat(engine: State<'_, Arc<EngineManager>>, request_id: String) {
-    engine.cancel_chat(&request_id);
+fn cancel_chat(
+    engine: State<'_, Arc<EngineManager>>,
+    request_id: Option<String>,
+    chat_id: Option<String>,
+) {
+    // Cancel by request id, chat id, or both. Only streams that belong to the
+    // requested chat are aborted; other chats keep streaming.
+    let request_id = request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let chat_id = chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    match (request_id, chat_id) {
+        (Some(request_id), None) => engine.cancel_chat(request_id),
+        (None, Some(chat_id)) => engine.cancel_chat_by_chat(chat_id),
+        (request_id, chat_id) => {
+            engine.cancel_streams(request_id, chat_id);
+        }
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
