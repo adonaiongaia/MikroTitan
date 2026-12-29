@@ -2454,6 +2454,55 @@ fn shell_modified_file_must_be_read_again_before_edit() {
 }
 
 #[test]
+fn remote_agent_replays_gemini_thought_signature_on_tool_calls() {
+    let root = workspace("remote-gemini-signature");
+    std::fs::write(root.join("notes.txt"), "hello\n").expect("write notes");
+    let counter = Arc::new(AtomicUsize::new(0));
+    let engine = FakeEngine::start(move |_request| match counter.fetch_add(1, Ordering::SeqCst) {
+        0 => sse(&[
+            json!({"choices":[{"delta":{"tool_calls":[{"id":"call_gemini_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"notes.txt\"}"},"extra_content":{"google":{"thought_signature":"sig-gemini-1"}}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ]),
+        _ => sse_text("Done."),
+    });
+    let control = Arc::new(RunControl::default());
+    let events = AgentEvents::capture();
+    let journal = RunJournal::default();
+    let mut request = request_with(&root, ApprovalPolicy::Auto);
+    request.max_iterations = 4;
+
+    let finish = execute_headless_remote(
+        request,
+        engine.base_url(),
+        "sk-agent-remote",
+        16_384,
+        control,
+        events,
+        &journal,
+    )
+    .expect("remote agent run should finish");
+
+    assert_eq!(finish.status, "completed");
+    let requests = engine.requests();
+    assert!(requests.len() >= 2, "expected a follow-up turn after the tool call");
+    let replayed = requests[1]["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages.iter().find(|message| {
+                message["role"] == "assistant"
+                    && message["tool_calls"][0]["id"] == "call_gemini_1"
+            })
+        })
+        .expect("assistant tool call was not sent back");
+    assert_eq!(replayed["tool_calls"][0]["function"]["name"], "read_file");
+    assert_eq!(
+        replayed["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+        "sig-gemini-1"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn remote_agent_runs_read_and_edit_file_locally_and_omits_local_sampling_fields() {
     let root = workspace("remote-local-tools");
     std::fs::write(root.join("notes.txt"), "before\n").expect("write notes");

@@ -252,15 +252,10 @@ async fn detect_remote_capabilities(
     let client =
         remote::build_client_with_connect_timeout(runtime, Duration::from_millis(450)).ok()?;
     let deadline = Instant::now() + Duration::from_millis(1_800);
-    for (path, overlay) in ENDPOINTS {
+    for (url, overlay) in endpoint_probe_urls(&runtime.base_url) {
         if Instant::now() >= deadline {
             break;
         }
-        let url = if path.starts_with("/v1/") {
-            remote::api_url(&runtime.base_url, path)
-        } else {
-            remote::root_url(&runtime.base_url, path)
-        };
         let Some(value) = fetch_remote_json(&client, &url, runtime).await else {
             continue;
         };
@@ -269,6 +264,24 @@ async fn detect_remote_capabilities(
         }
     }
     None
+}
+
+/// Capability probe URLs for a remote base. A direct API root such as Gemini's
+/// `/v1beta/openai` resolves `/v1/capabilities` and `/capabilities` to the same
+/// URL, so duplicates are probed once.
+fn endpoint_probe_urls(base_url: &str) -> Vec<(String, bool)> {
+    let mut urls: Vec<(String, bool)> = Vec::new();
+    for (path, overlay) in ENDPOINTS {
+        let url = if path.starts_with("/v1/") {
+            remote::api_url(base_url, path)
+        } else {
+            remote::root_url(base_url, path)
+        };
+        if !urls.iter().any(|(existing, _)| *existing == url) {
+            urls.push((url, overlay));
+        }
+    }
+    urls
 }
 
 async fn fetch_remote_json(
@@ -848,5 +861,28 @@ mod tests {
         let unreachable = remote_capabilities(Some(&runtime)).await;
         assert_eq!(unreachable, fallback_capabilities());
         assert!(!unreachable["supports_live_lora"]);
+    }
+
+    #[test]
+    fn remote_probe_urls_dedupe_direct_api_roots() {
+        let urls = endpoint_probe_urls("https://generativelanguage.googleapis.com/v1beta/openai");
+        assert!(urls.iter().any(|(url, _)| {
+            url == "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        }));
+        assert_eq!(
+            urls.iter()
+                .filter(|(url, _)| url.ends_with("/capabilities"))
+                .count(),
+            1
+        );
+        assert!(urls
+            .iter()
+            .all(|(url, _)| !url.contains("/openai/v1/")));
+
+        let prefixed = endpoint_probe_urls("http://host:8080/api");
+        assert!(prefixed
+            .iter()
+            .any(|(url, _)| url == "http://host:8080/api/v1/models"));
+        assert_eq!(prefixed.len(), ENDPOINTS.len());
     }
 }

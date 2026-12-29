@@ -3858,16 +3858,7 @@ async fn execute(context: &RunContext<'_>) -> Result<AgentFinish, AgentFailure> 
         }
         let assistant_calls: Vec<Value> = calls
             .iter()
-            .map(|call| {
-                json!({
-                    "id": call.id,
-                    "type": "function",
-                    "function": {
-                        "name": call.name,
-                        "arguments": call.arguments,
-                    }
-                })
-            })
+            .map(|call| call.assistant_entry(&call.id, &call.arguments))
             .collect();
         messages.push(json!({
             "role": "assistant",
@@ -4732,10 +4723,20 @@ async fn complete_with(
         {
             return Err(CompleteFailure::ToolsUnsupported);
         }
-        return Err(CompleteFailure::Fatal(format!(
+        let mut message = format!(
             "The inference engine returned HTTP {status}: {}",
             truncate_line(&text, 800)
-        )));
+        );
+        if context.config.remote {
+            if let Some(hint) = crate::engines::remote::non_chat_model_error_hint(
+                &context.config.model,
+                &text,
+            ) {
+                message.push_str("\n\n");
+                message.push_str(&hint);
+            }
+        }
+        return Err(CompleteFailure::Fatal(message));
     }
 
     use futures_util::StreamExt;
@@ -6741,16 +6742,7 @@ async fn run_subagent_loop(
         }
         let assistant_calls: Vec<Value> = calls
             .iter()
-            .map(|call| {
-                json!({
-                    "id": call.id,
-                    "type": "function",
-                    "function": {
-                        "name": call.name,
-                        "arguments": call.arguments,
-                    }
-                })
-            })
+            .map(|call| call.assistant_entry(&call.id, &call.arguments))
             .collect();
         messages.push(json!({
             "role": "assistant",
@@ -10237,6 +10229,7 @@ fn parse_prompt_tool_json(raw: &str) -> Result<Vec<ToolCallDraft>, String> {
             id: String::new(),
             name: name.to_string(),
             arguments: arguments.to_string(),
+            extra_content: None,
         });
     }
     if calls.is_empty() {

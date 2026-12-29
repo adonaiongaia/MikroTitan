@@ -30,7 +30,7 @@ use crate::{
     },
     chat_store::{ChatStore, StoredSession},
     engine::{EngineManager, EngineStatus},
-    engines::{EngineKind, EngineSupervisor},
+    engines::{remote, EngineKind, EngineSupervisor},
     error::{AppError, AppResult},
     mcp::McpServerSpec,
     rag::KnowledgeStore,
@@ -1309,11 +1309,16 @@ async fn ensure_engine_ready(
     if kind == EngineKind::Remote {
         let profile = configured_remote_profile(&base, task)?;
         let profile_id = profile.id.clone();
-        let expected_model = profile.default_model.clone();
+        // A saved TTS, embedding or image default is replaced by a chat model
+        // during the handshake, so the task must accept the resolved model
+        // instead of waiting for the non-chat id.
+        let expected_model = remote::expected_chat_model(profile.default_model.as_deref());
+        let expected_base = remote::normalize_base_url(&profile.base_url).ok();
         let active = supervisor.active_info().await;
         if let Some(active) = active.as_ref() {
             if active.kind == EngineKind::Remote
                 && supervisor.snapshot().await.status == EngineStatus::Ready
+                && expected_base.as_deref() == active.base_url.as_deref()
             {
                 let same_model = expected_model
                     .as_deref()
@@ -2274,6 +2279,41 @@ mod tests {
         let request = build_agent_request(&task, "run-2", "sess-2");
         assert_eq!(request.max_new_files_per_run, Some(3));
         assert_eq!(request.shell_new_file_spike_limit, Some(0));
+    }
+
+    #[test]
+    fn a_saved_tts_default_does_not_pin_scheduled_remote_tasks() {
+        let mut base = AppSettings::default();
+        base.remote_profiles.push(settings::RemoteProfile {
+            id: "profile-1".into(),
+            name: "Gemini".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            api_key: Some("key".into()),
+            default_model: Some("models/gemini-2.5-flash-preview-tts".into()),
+            context_window_override: None,
+            tls_insecure_skip_verify: false,
+            custom_headers: None,
+        });
+        let mut task = sample_task();
+        task.engine_config.engine = EngineKind::Remote;
+        task.engine_config.remote_profile_id = Some("profile-1".into());
+
+        let profile = configured_remote_profile(&base, &task).expect("profile");
+        assert_eq!(
+            remote::expected_chat_model(profile.default_model.as_deref()),
+            None
+        );
+        assert_eq!(
+            remote::normalize_base_url(&profile.base_url).expect("base URL"),
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+
+        task.engine_config.remote_model_id = Some("models/gemini-3.8-flash".into());
+        let profile = configured_remote_profile(&base, &task).expect("profile");
+        assert_eq!(
+            remote::expected_chat_model(profile.default_model.as_deref()).as_deref(),
+            Some("models/gemini-3.8-flash")
+        );
     }
 
     #[test]

@@ -1318,12 +1318,18 @@ impl EngineManager {
                         }
                     }
                 }
-                emit_chat_error(
-                    app,
-                    &chat_id,
-                        &request_id,
-                    format!("The inference engine returned HTTP {status}: {text}"),
-                );
+                let mut message =
+                    format!("The inference engine returned HTTP {status}: {text}");
+                if is_remote {
+                    if let Some(hint) = remote::non_chat_model_error_hint(
+                        &settings.chat_model_name().unwrap_or_default(),
+                        &body,
+                    ) {
+                        message.push_str("\n\n");
+                        message.push_str(&hint);
+                    }
+                }
+                emit_chat_error(app, &chat_id, &request_id, message);
                 
                 return Ok(());
             }
@@ -1925,6 +1931,28 @@ pub(crate) struct ToolCallDraft {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) arguments: String,
+    /// Provider metadata returned with the call. Gemini sends
+    /// `extra_content.google.thought_signature` here and rejects the tool-loop
+    /// follow-up unless it is echoed back verbatim on the assistant tool call.
+    pub(crate) extra_content: Option<serde_json::Value>,
+}
+
+impl ToolCallDraft {
+    /// Build the assistant `tool_calls` entry sent back to the server.
+    pub(crate) fn assistant_entry(&self, id: &str, arguments: &str) -> serde_json::Value {
+        let mut entry = serde_json::json!({
+            "id": id,
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "arguments": arguments,
+            },
+        });
+        if let Some(extra) = self.extra_content.as_ref().filter(|value| !value.is_null()) {
+            entry["extra_content"] = extra.clone();
+        }
+        entry
+    }
 }
 
 /// Shared with `agent.rs`: the agent loop speaks the same stream format and
@@ -2184,11 +2212,29 @@ fn collect_tool_calls(delta: &serde_json::Value, round: &mut StreamRound) {
     {
         round.discarded_tool_calls += calls.len().saturating_sub(MAX_TOOL_CALLS);
         for (position, call) in calls.iter().enumerate().take(MAX_TOOL_CALLS) {
+            // Gemini's OpenAI-compatible stream can omit `index` and send each
+            // call whole in its own chunk. Match by id in that case so parallel
+            // calls do not merge into slot 0.
             let index = call
                 .get("index")
                 .and_then(serde_json::Value::as_u64)
                 .map(|index| index as usize)
-                .unwrap_or(position);
+                .unwrap_or_else(|| {
+                    let id = call
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty());
+                    match id {
+                        Some(id) => round
+                            .tool_calls
+                            .iter()
+                            .position(|slot| slot.id == id)
+                            .unwrap_or(round.tool_calls.len()),
+                        None if position >= round.tool_calls.len() => position,
+                        None => round.tool_calls.len().saturating_sub(1),
+                    }
+                });
             merge_tool_call(round, index, call);
         }
     }
@@ -2198,11 +2244,17 @@ fn collect_tool_calls(delta: &serde_json::Value, round: &mut StreamRound) {
         .get("function_call")
         .filter(|function| function.is_object())
     {
-        let wrapped = serde_json::json!({
+        let mut wrapped = serde_json::json!({
             "id": "",
             "type": "function",
             "function": function,
         });
+        if let Some(extra) = delta
+            .get("extra_content")
+            .filter(|value| !value.is_null())
+        {
+            wrapped["extra_content"] = extra.clone();
+        }
         merge_tool_call(round, 0, &wrapped);
     }
 }
@@ -2220,6 +2272,15 @@ fn merge_tool_call(round: &mut StreamRound, index: usize, call: &serde_json::Val
         round.tool_calls.push(ToolCallDraft::default());
     }
     let slot = &mut round.tool_calls[index];
+
+    if let Some(extra) = call
+        .get("extra_content")
+        .filter(|value| !value.is_null())
+    {
+        if slot.extra_content.is_none() {
+            slot.extra_content = Some(extra.clone());
+        }
+    }
 
     if let Some(id) = call
         .get("id")
@@ -2707,15 +2768,13 @@ async fn run_tools<R: Runtime>(
         } else {
             call.id.clone()
         };
-        ids.push(id.clone());
-        assistant_calls.push(serde_json::json!({
-            "id": id,
-            "type": "function",
-            "function": {
-                "name": call.name,
-                "arguments": if call.arguments.trim().is_empty() { "{}".to_string() } else { call.arguments.clone() },
-            },
-        }));
+        let arguments = if call.arguments.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            call.arguments.clone()
+        };
+        assistant_calls.push(call.assistant_entry(&id, &arguments));
+        ids.push(id);
     }
 
     let mut messages = Vec::new();
@@ -3390,6 +3449,50 @@ mod tests {
             tools_schema(&[])[0]["function"]["name"],
             "save_to_memory_bank"
         );
+    }
+
+    #[test]
+    fn preserves_gemini_thought_signature_on_tool_calls() {
+        let mut round = StreamRound::default();
+        let payload = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{}"},"extra_content":{"google":{"thought_signature":"sig-abc"}}}]},"finish_reason":"tool_calls"}]}"#;
+        let _ = consume_payload(payload, &mut round);
+        assert_eq!(round.tool_calls.len(), 1);
+        assert_eq!(
+            round.tool_calls[0]
+                .extra_content
+                .as_ref()
+                .and_then(|value| value.pointer("/google/thought_signature"))
+                .and_then(serde_json::Value::as_str),
+            Some("sig-abc")
+        );
+        let entry = round.tool_calls[0].assistant_entry("call_1", "{}");
+        assert_eq!(entry["function"]["name"], "write_file");
+        assert_eq!(
+            entry["extra_content"]["google"]["thought_signature"],
+            "sig-abc"
+        );
+
+        let plain = ToolCallDraft {
+            id: "call_2".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        };
+        assert!(plain.assistant_entry("call_2", "{}").get("extra_content").is_none());
+    }
+
+    #[test]
+    fn gemini_tool_calls_without_index_keep_separate_slots() {
+        let mut round = StreamRound::default();
+        let first = r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"a\"}"},"extra_content":{"google":{"thought_signature":"sig-1"}}}]}}]}"#;
+        let second = r#"{"choices":[{"delta":{"tool_calls":[{"id":"call_2","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"b\"}"}}]}}]}"#;
+        let _ = consume_payload(first, &mut round);
+        let _ = consume_payload(second, &mut round);
+        assert_eq!(round.tool_calls.len(), 2);
+        assert_eq!(round.tool_calls[0].id, "call_1");
+        assert_eq!(round.tool_calls[0].arguments, "{\"path\":\"a\"}");
+        assert_eq!(round.tool_calls[1].id, "call_2");
+        assert_eq!(round.tool_calls[1].arguments, "{\"path\":\"b\"}");
     }
 
     #[test]

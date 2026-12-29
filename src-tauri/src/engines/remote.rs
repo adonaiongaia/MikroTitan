@@ -142,14 +142,58 @@ pub fn normalize_base_url(raw: &str) -> AppResult<String> {
     Ok(normalized)
 }
 
-/// Build an OpenAI-style API URL under `/v1`. The base may arrive with or
-/// without a trailing `/v1`; the result always has exactly one.
+/// Build an OpenAI-style API URL. Most endpoints serve their routes under
+/// `/v1`, so the base may arrive with or without a trailing `/v1` and the
+/// result has exactly one. Versioned OpenAI-compatible roots such as Gemini's
+/// `https://generativelanguage.googleapis.com/v1beta/openai` already serve
+/// `/models` and `/chat/completions` directly, so they get no extra `/v1`.
 pub fn api_url(base_url: &str, path: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
     let base = base.strip_suffix("/v1").unwrap_or(base).trim_end_matches('/');
     let path = path.trim().trim_start_matches('/');
     let path = path.strip_prefix("v1/").unwrap_or(path);
-    format!("{base}/v1/{path}")
+    if base_serves_routes_directly(base) {
+        format!("{base}/{path}")
+    } else {
+        format!("{base}/v1/{path}")
+    }
+}
+
+/// True when the base URL path is an API root that already names a version
+/// before its provider segment, such as Gemini's `/v1beta/openai`. Only the
+/// path is checked, so a host like `openai.com` still gets `/v1`. Groq-style
+/// bases end in `/openai` without a version (their `/v1` was stripped during
+/// normalization), so they keep `/v1`.
+fn base_serves_routes_directly(base: &str) -> bool {
+    let without_scheme = base
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base);
+    let Some((_, path)) = without_scheme.split_once('/') else {
+        return false;
+    };
+    let segments: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let Some((&last, rest)) = segments.split_last() else {
+        return false;
+    };
+    if !last.eq_ignore_ascii_case("openai") {
+        return false;
+    }
+    rest.last()
+        .map(|segment| is_api_version_segment(segment))
+        .unwrap_or(false)
+}
+
+/// A path segment such as `v1`, `v1beta` or `v2alpha`.
+fn is_api_version_segment(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let mut chars = lower.chars();
+    matches!(chars.next(), Some('v'))
+        && matches!(chars.next(), Some(version) if version.is_ascii_digit())
 }
 
 /// Build a server-root URL such as `/health` or `/props`.
@@ -162,6 +206,99 @@ pub fn root_url(base_url: &str, path: &str) -> String {
 
 pub fn chat_completions_url(base_url: &str) -> String {
     api_url(base_url, "chat/completions")
+}
+
+/// True when a model id looks like a text chat model rather than a TTS,
+/// embedding, image, video or live-audio model. Link mode lists and
+/// auto-selection use this so providers whose model list starts with
+/// non-chat models (Gemini starts with `gemini-2.5-flash-preview-tts`) do
+/// not pick a model that rejects chat completions.
+pub fn is_chat_capable_model(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let has = |needle: &str| tokens.iter().any(|token| *token == needle);
+    if has("tts")
+        || has("embedding")
+        || has("embed")
+        || has("image")
+        || has("images")
+        || has("imagen")
+        || has("veo")
+        || has("lyria")
+        || has("aqa")
+        || has("sora")
+        || lower.contains("nano-banana")
+        || lower.contains("native-audio")
+        || lower.contains("audio-dialog")
+        || lower.contains("live-api")
+    {
+        return false;
+    }
+    // Gemini Live models use "-live-" or a leading "live-" segment.
+    if lower.contains("-live") || lower.starts_with("live-") {
+        return false;
+    }
+    true
+}
+
+/// The model a Remote Link profile is expected to run when its saved default
+/// is chat-capable. Returns `None` when the default is unset or names a TTS,
+/// embedding, image or live-audio model, because the handshake resolves a chat
+/// model from the endpoint instead.
+pub fn expected_chat_model(saved_model: Option<&str>) -> Option<String> {
+    saved_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .filter(|model| is_chat_capable_model(model))
+        .map(str::to_string)
+}
+
+/// Keep chat models from a discovered model list. When an endpoint lists only
+/// non-chat models, keep the original list so the user can still see what the
+/// endpoint offers.
+fn filter_chat_models(models: Vec<RemoteModelInfo>) -> Vec<RemoteModelInfo> {
+    let chat: Vec<RemoteModelInfo> = models
+        .iter()
+        .filter(|model| is_chat_capable_model(&model.id))
+        .cloned()
+        .collect();
+    if chat.is_empty() {
+        models
+    } else {
+        chat
+    }
+}
+
+/// Extra guidance appended to a Remote Link HTTP error when the selected
+/// model cannot answer text chat.
+pub fn non_chat_model_error_hint(model: &str, error_body: &str) -> Option<String> {
+    let lower = error_body.to_ascii_lowercase();
+    let model = model.trim();
+    let mentions_non_chat = lower.contains("response modalities")
+        || lower.contains("multiturn chat is not enabled")
+        || lower.contains("does not support text")
+        || lower.contains("not a chat model");
+    let looks_like_rejection = lower.contains("invalid_argument")
+        || lower.contains("not supported");
+    if !mentions_non_chat
+        && !(looks_like_rejection && !model.is_empty() && !is_chat_capable_model(model))
+    {
+        return None;
+    }
+    let label = if model.is_empty() {
+        "the selected model".to_string()
+    } else {
+        format!("the selected model \"{model}\"")
+    };
+    Some(format!(
+        "{label} cannot answer text chat because it is a TTS, embedding, image or live-audio model. Open Engine Settings → Link and choose a chat model in Model ID override, then reconnect."
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +415,9 @@ struct Handshake {
     health_status: Option<u16>,
     props_status: Option<u16>,
     message: String,
+    /// Visible warning when the selected model cannot answer text chat or the
+    /// saved model was replaced by a chat-capable fallback.
+    model_warning: Option<String>,
 }
 
 fn parse_context_from_object(value: &Value) -> Option<u32> {
@@ -410,16 +550,16 @@ async fn fetch_models_with(
             )));
         }
         return Err(AppError::message(format!(
-            "The remote endpoint returned HTTP {} for GET {url}. Check that it is an OpenAI-compatible server with a /v1/models route.",
+            "The remote endpoint returned HTTP {} for GET {url}. Check that it is an OpenAI-compatible server with a models route.",
             status.as_u16()
         )));
     }
     let value: Value = serde_json::from_str(&body).map_err(|err| {
         AppError::message(format!(
-            "The remote endpoint's /v1/models reply is not valid JSON: {err}"
+            "The remote endpoint's models reply is not valid JSON: {err}"
         ))
     })?;
-    Ok(parse_models_payload(&value))
+    Ok(filter_chat_models(parse_models_payload(&value)))
 }
 
 async fn handshake(runtime: &RemoteRuntime, profile: &RemoteProfile) -> AppResult<Handshake> {
@@ -449,8 +589,26 @@ async fn handshake(runtime: &RemoteRuntime, profile: &RemoteProfile) -> AppResul
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
+    let mut replaced_model: Option<String> = None;
     let selected_model = match preferred {
-        Some(model) => Some(model),
+        Some(model) if is_chat_capable_model(&model) => Some(model),
+        Some(model) => {
+            // A saved TTS, embedding or image model cannot answer chat. Fall
+            // back to the first chat model the endpoint advertises and report
+            // the replacement in the connection note.
+            let fallback = models
+                .iter()
+                .find(|candidate| is_chat_capable_model(&candidate.id))
+                .map(|candidate| candidate.id.clone());
+            match fallback {
+                Some(chat_model) if chat_model != model => {
+                    replaced_model = Some(model);
+                    Some(chat_model)
+                }
+                Some(chat_model) => Some(chat_model),
+                None => Some(model),
+            }
+        }
         None => models.first().map(|model| model.id.clone()),
     };
     let Some(selected_model) = selected_model else {
@@ -458,6 +616,17 @@ async fn handshake(runtime: &RemoteRuntime, profile: &RemoteProfile) -> AppResul
             "The remote endpoint at {} did not advertise any models. Set a default model in the Remote Link profile or load a model on the remote server.",
             runtime.base_url
         )));
+    };
+    let model_warning = if let Some(replaced) = replaced_model.as_deref() {
+        Some(format!(
+            "The saved model \"{replaced}\" cannot answer text chat, so the Remote Link uses \"{selected_model}\" instead. Open Engine Settings → Link and update Model ID override to keep this model."
+        ))
+    } else if !is_chat_capable_model(&selected_model) {
+        Some(format!(
+            "The selected model \"{selected_model}\" cannot answer text chat. Open Engine Settings → Link and choose a chat model in Model ID override."
+        ))
+    } else {
+        None
     };
 
     let model_context = models
@@ -476,13 +645,25 @@ async fn handshake(runtime: &RemoteRuntime, profile: &RemoteProfile) -> AppResul
         .clamp(MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW);
 
     let mut notes = Vec::new();
+    if let Some(replaced) = replaced_model.as_deref() {
+        notes.push(format!(
+            "the saved model \"{replaced}\" cannot run text chat, so \"{selected_model}\" was selected instead"
+        ));
+    } else if !is_chat_capable_model(&selected_model) {
+        notes.push(format!(
+            "\"{selected_model}\" cannot run text chat; choose a chat model in Model ID override"
+        ));
+    }
     if health_value.is_none()
         && matches!(
             health_status,
             Some(404) | Some(405) | Some(501) | None
         )
     {
-        notes.push("/health is not available; connectivity was checked with /v1/models".to_string());
+        notes.push(format!(
+            "/health is not available; connectivity was checked with {}",
+            api_url(&runtime.base_url, "models")
+        ));
     }
     if override_context.is_some() {
         notes.push("the profile's context window override was used".to_string());
@@ -518,6 +699,7 @@ async fn handshake(runtime: &RemoteRuntime, profile: &RemoteProfile) -> AppResul
         health_status,
         props_status,
         message,
+        model_warning,
     })
 }
 
@@ -650,7 +832,7 @@ impl<R: Runtime> EngineRunner<R> for RemoteRunner {
                 version: None,
                 build: None,
                 adapter: "remote".into(),
-                warning: None,
+                warning: result.model_warning.clone(),
             },
             metrics_enabled: false,
             calibration_supported: false,
@@ -1071,6 +1253,40 @@ mod tests {
             "http://192.168.1.50:8080/health"
         );
 
+        // Gemini's OpenAI-compatible root keeps its own path and gets no /v1.
+        let gemini = "https://generativelanguage.googleapis.com/v1beta/openai";
+        assert_eq!(
+            normalize_base_url("https://generativelanguage.googleapis.com/v1beta/openai/")
+                .expect("normalize"),
+            gemini
+        );
+        assert_eq!(api_url(gemini, "models"), format!("{gemini}/models"));
+        assert_eq!(
+            api_url(gemini, "/v1/models"),
+            format!("{gemini}/models")
+        );
+        assert_eq!(
+            api_url(&format!("{gemini}/v1/"), "/v1/models"),
+            format!("{gemini}/models")
+        );
+        assert_eq!(
+            chat_completions_url(&format!("{gemini}/")),
+            format!("{gemini}/chat/completions")
+        );
+        // A host or path ending in "openai" without a version still gets /v1.
+        assert_eq!(
+            api_url("https://api.groq.com/openai", "models"),
+            "https://api.groq.com/openai/v1/models"
+        );
+        assert_eq!(
+            api_url("https://api.groq.com/openai/v1", "models"),
+            "https://api.groq.com/openai/v1/models"
+        );
+        assert_eq!(
+            api_url("https://openai.com", "models"),
+            "https://openai.com/v1/models"
+        );
+
         assert!(normalize_base_url("   ").is_err());
         assert!(normalize_base_url("ftp://example.com").is_err());
     }
@@ -1191,6 +1407,47 @@ mod tests {
         assert!(supervisor.active_info().await.is_none());
         assert!(supervisor.active_remote().is_none());
         assert!(!stopped.detail.contains("sk-remote-secret"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connect_surfaces_a_repaired_non_chat_model_as_a_warning() {
+        let server = MockServer::start(|request| match request.path.as_str() {
+            "/health" | "/props" => MockResponse::json(404, r#"{"error":"not found"}"#),
+            "/v1/models" => MockResponse::json(
+                200,
+                r#"{"data":[{"id":"models/gemini-2.5-flash-preview-tts"},{"id":"models/gemini-3.8-flash"}]}"#,
+            ),
+            _ => MockResponse::json(404, r#"{"error":"not found"}"#),
+        });
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let manager = Arc::new(EngineManager::new(8080));
+        app.manage(manager.clone());
+        let supervisor = Arc::new(EngineSupervisor::<tauri::test::MockRuntime>::new_mock(manager));
+        app.manage(supervisor.clone());
+
+        let mut settings = AppSettings::default();
+        let mut profile = profile_for(&server.url());
+        profile.default_model = Some("models/gemini-2.5-flash-preview-tts".into());
+        settings.remote_profiles = vec![profile];
+        settings.active_remote_profile_id = Some("profile-1".into());
+
+        let ready = supervisor
+            .switch(&handle, &settings, Some(EngineKind::Remote))
+            .await
+            .expect("connect mock remote");
+        assert_eq!(ready.status, EngineStatus::Ready);
+        let info = supervisor.active_info().await.expect("active remote info");
+        assert_eq!(info.model, "models/gemini-3.8-flash");
+        let warning = info.warning.unwrap_or_default();
+        assert!(
+            warning.contains("cannot answer text chat"),
+            "warning was: {warning}"
+        );
+        assert!(
+            warning.contains("models/gemini-2.5-flash-preview-tts"),
+            "warning was: {warning}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1376,5 +1633,168 @@ mod tests {
         );
         assert!(!request.body.contains("sk-stream-secret"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chat_model_filter_skips_tts_embedding_image_and_live_models() {
+        for id in [
+            "models/gemini-2.5-flash-preview-tts",
+            "models/gemini-2.5-pro-preview-tts",
+            "gemini-3.8-flash-tts",
+            "models/gemini-embedding-001",
+            "text-embedding-3-small",
+            "models/gemini-2.5-flash-image",
+            "gemini-3-pro-image",
+            "nano-banana-pro-preview",
+            "veo-3.1-generate-preview",
+            "models/gemini-2.5-flash-native-audio-preview-12-2025",
+            "gemini-2.5-flash-live-001",
+        ] {
+            assert!(!is_chat_capable_model(id), "{id} must not be chat capable");
+        }
+        for id in [
+            "models/gemini-2.5-flash",
+            "models/gemini-flash-latest",
+            "gemma-4-26b-a4b-it",
+            "qwen3",
+            "llama-3.2",
+            "gpt-4o",
+        ] {
+            assert!(is_chat_capable_model(id), "{id} must be chat capable");
+        }
+        assert_eq!(
+            expected_chat_model(Some("models/gemini-2.5-flash-preview-tts")),
+            None
+        );
+        assert_eq!(expected_chat_model(Some("   ")), None);
+        assert_eq!(expected_chat_model(None), None);
+        assert_eq!(
+            expected_chat_model(Some(" models/gemini-3.8-flash ")).as_deref(),
+            Some("models/gemini-3.8-flash")
+        );
+    }
+
+    #[test]
+    fn non_chat_model_error_hint_explains_the_model_choice() {
+        let hint = non_chat_model_error_hint(
+            "models/gemini-2.5-flash-preview-tts",
+            r#"[{"error":{"code":400,"message":"Multiturn chat is not enabled for models/gemini-2.5-flash-preview-tts","status":"INVALID_ARGUMENT"}}]"#,
+        )
+        .expect("hint for a TTS model");
+        assert!(hint.contains("Engine Settings"));
+        assert!(hint.contains("gemini-2.5-flash-preview-tts"));
+        assert!(
+            non_chat_model_error_hint(
+                "models/gemini-2.5-flash",
+                r#"{"error":{"message":"Invalid API key","status":"INVALID_ARGUMENT"}}"#,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gemini_openai_base_reaches_models_and_chat_completions_routes() {
+        let server = MockServer::start(|request| match request.path.as_str() {
+            "/v1beta/openai/models" => MockResponse::json(
+                200,
+                r#"{"data":[{"id":"models/gemini-3.8-flash"}]}"#,
+            ),
+            "/v1beta/openai/chat/completions" => {
+                MockResponse::json(200, r#"{"choices":[]}"#)
+            }
+            _ => MockResponse::json(404, r#"{"error":"not found"}"#),
+        });
+        let mut profile = profile_for(&format!("{}/v1beta/openai/", server.url()));
+        profile.default_model = Some("models/gemini-3.8-flash".into());
+        let tested = test_profile(&profile).await.expect("Gemini test profile");
+        assert_eq!(
+            tested.selected_model.as_deref(),
+            Some("models/gemini-3.8-flash")
+        );
+        assert!(
+            tested.message.contains("/v1beta/openai/models"),
+            "message was: {}",
+            tested.message
+        );
+        assert!(!tested.message.contains("/openai/v1/"));
+
+        let runtime = runtime_from_profile(&profile).expect("Gemini runtime");
+        let client = build_chat_client(&runtime).expect("remote client");
+
+        let models = fetch_models_with(&client, &runtime)
+            .await
+            .expect("Gemini models");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "models/gemini-3.8-flash");
+
+        let response = authorize(
+            client.post(chat_completions_url(&runtime.base_url)).json(&json!({
+                "model": "models/gemini-3.8-flash",
+                "messages": [{ "role": "user", "content": "hi" }]
+            })),
+            &runtime,
+        )
+        .send()
+        .await
+        .expect("Gemini chat request");
+        assert!(response.status().is_success());
+
+        let paths: Vec<String> = server
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .collect();
+        assert!(
+            paths.iter().any(|path| path == "/v1beta/openai/models"),
+            "paths were: {paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path == "/v1beta/openai/chat/completions"),
+            "paths were: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|path| path.contains("/openai/v1/")),
+            "URL builder added an extra /v1: {paths:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_profile_filters_non_chat_models_and_repairs_a_saved_tts_default() {
+        let server = MockServer::start(|request| match request.path.as_str() {
+            "/health" | "/props" => MockResponse::json(404, r#"{"error":"not found"}"#),
+            "/v1/models" => MockResponse::json(
+                200,
+                r#"{"data":[{"id":"models/gemini-2.5-flash-preview-tts"},{"id":"models/gemini-embedding-001"},{"id":"models/gemini-3.8-flash"}]}"#,
+            ),
+            _ => MockResponse::json(404, r#"{"error":"not found"}"#),
+        });
+        let mut profile = profile_for(&server.url());
+        let result = test_profile(&profile).await.expect("test remote profile");
+        assert_eq!(
+            result.selected_model.as_deref(),
+            Some("models/gemini-3.8-flash")
+        );
+        assert_eq!(
+            result
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["models/gemini-3.8-flash"]
+        );
+
+        profile.default_model = Some("models/gemini-2.5-flash-preview-tts".into());
+        let repaired = test_profile(&profile).await.expect("test repaired profile");
+        assert_eq!(
+            repaired.selected_model.as_deref(),
+            Some("models/gemini-3.8-flash")
+        );
+        assert!(
+            repaired.message.contains("cannot run text chat"),
+            "message was: {}",
+            repaired.message
+        );
     }
 }

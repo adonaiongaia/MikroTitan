@@ -126,6 +126,17 @@ export function adapterWarningView(
 ): AdapterWarningView {
   const kind = event.kind ?? "adapter";
 
+  if (event.engine === "remote") {
+    return {
+      kind: "adapter",
+      title: "Remote Link",
+      detail: event.message,
+      hint: null,
+      dismissible: true,
+      showSettings: false,
+    };
+  }
+
   if (kind === "auto-rollback") {
     return {
       kind,

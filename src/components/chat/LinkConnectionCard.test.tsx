@@ -343,6 +343,58 @@ describe("LinkConnectionCard connection and models", () => {
     ]);
   });
 
+  it("repairs a saved TTS model and hides non-chat models from the fetched list", async () => {
+    const profile = makeProfile({
+      name: "Gemini",
+      base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+      api_key: "gemini-key",
+      default_model: "models/gemini-2.5-flash-preview-tts",
+    });
+    apiMocks.remoteTestConnection.mockResolvedValue({
+      base_url: profile.base_url,
+      models: [
+        { id: "models/gemini-2.5-flash-preview-tts", context_length: null },
+        { id: "models/gemini-embedding-001", context_length: null },
+        { id: "models/gemini-3.8-flash", context_length: null },
+      ],
+      selected_model: "models/gemini-3.8-flash",
+      context_window: 8192,
+      health_status: 404,
+      props_status: 404,
+      message: "Connected",
+      latency_ms: 20,
+    });
+    await renderCard({ settings: makeSettings(profile) });
+    expect(container.textContent).toContain("cannot answer chat");
+
+    await act(async () => {
+      buttonByText("Test & Fetch Models").click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(inputByLabel("Model ID override").value).toBe(
+      "models/gemini-3.8-flash",
+    );
+    expect(apiMocks.remoteSaveProfile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: profile.id,
+        default_model: "models/gemini-3.8-flash",
+      }),
+    );
+    expect(container.textContent).not.toContain("cannot answer chat");
+    const datalist = container.querySelector("datalist");
+    expect(
+      datalist?.querySelector('option[value="models/gemini-3.8-flash"]'),
+    ).not.toBeNull();
+    expect(
+      datalist?.querySelector(
+        'option[value="models/gemini-2.5-flash-preview-tts"]',
+      ),
+    ).toBeNull();
+  });
+
   it("prefers a saved context override over the tested context", async () => {
     const profile = makeProfile({ context_window_override: 4096 });
     apiMocks.remoteTestConnection.mockResolvedValue({
@@ -500,5 +552,39 @@ describe("LinkConnectionCard connection and models", () => {
     });
     await flush();
     expect(props.onStopEngine).toHaveBeenCalled();
+  });
+
+  it("saves the connected chat model when the saved default cannot answer chat", async () => {
+    const profile = makeProfile({
+      name: "Gemini",
+      base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+      api_key: "gemini-key",
+      default_model: "models/gemini-2.5-flash-preview-tts",
+    });
+    const activeInfo = {
+      ...makeActiveInfo(profile),
+      model: "models/gemini-3.8-flash",
+    };
+    await renderCard({
+      settings: makeSettings(profile),
+      activeInfo,
+      activeEngine: "remote",
+      engineRunning: true,
+      engineStatus: "ready",
+    });
+    await flush();
+
+    expect(inputByLabel("Model ID override").value).toBe(
+      "models/gemini-3.8-flash",
+    );
+    expect(container.textContent).toContain(
+      "Connected with \"models/gemini-3.8-flash\"",
+    );
+    expect(apiMocks.remoteSaveProfile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: profile.id,
+        default_model: "models/gemini-3.8-flash",
+      }),
+    );
   });
 });

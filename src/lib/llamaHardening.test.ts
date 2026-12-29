@@ -135,4 +135,18 @@ describe("adapter warnings", () => {
     expect(view.detail).toBe("no --metrics");
     expect(view.hint).toBeNull();
   });
+
+  it("titles a Remote Link model warning for the Link", () => {
+    const view = adapterWarningView(
+      warning({
+        engine: "remote",
+        message: "The saved model cannot answer text chat",
+        adapter: "remote",
+      }),
+    );
+    expect(view.kind).toBe("adapter");
+    expect(view.title).toBe("Remote Link");
+    expect(view.detail).toBe("The saved model cannot answer text chat");
+    expect(view.dismissible).toBe(true);
+  });
 });

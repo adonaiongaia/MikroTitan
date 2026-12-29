@@ -64,6 +64,14 @@ export const REMOTE_PROVIDER_PRESETS: RemoteProviderPreset[] = [
     requiresApiKey: true,
   },
   {
+    id: "gemini",
+    label: "Google Gemini",
+    description:
+      "Google Gemini API through its OpenAI-compatible endpoint. Requires a Gemini API key.",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    requiresApiKey: true,
+  },
+  {
     id: "custom",
     label: "Custom OpenAI-Compatible",
     description: "Any other OpenAI-compatible endpoint.",
@@ -311,11 +319,56 @@ export function saveRemoteModels(
   }));
 }
 
+/**
+ * True when a model id looks like a text chat model rather than a TTS,
+ * embedding, image, video or live-audio model. Mirrors
+ * `is_chat_capable_model` in `src-tauri/src/engines/remote.rs`.
+ */
+export function isChatCapableModelId(id: string): boolean {
+  const lower = id.trim().toLowerCase();
+  if (!lower) return false;
+  const tokens = lower.split(/[^a-z0-9]+/).filter(Boolean);
+  const has = (needle: string) => tokens.includes(needle);
+  if (
+    has("tts") ||
+    has("embedding") ||
+    has("embed") ||
+    has("image") ||
+    has("images") ||
+    has("imagen") ||
+    has("veo") ||
+    has("lyria") ||
+    has("aqa") ||
+    has("sora") ||
+    lower.includes("nano-banana") ||
+    lower.includes("native-audio") ||
+    lower.includes("audio-dialog") ||
+    lower.includes("live-api")
+  ) {
+    return false;
+  }
+  if (lower.includes("-live") || lower.startsWith("live-")) return false;
+  return true;
+}
+
 const EMPTY_REMOTE_MODELS: RemoteModelInfo[] = [];
+const chatModelCache = new WeakMap<RemoteModelInfo[], RemoteModelInfo[]>();
+
+function chatModelsOnly(models: RemoteModelInfo[]): RemoteModelInfo[] {
+  if (models.length === 0) return EMPTY_REMOTE_MODELS;
+  const cached = chatModelCache.get(models);
+  if (cached) return cached;
+  const chat = models.filter((model) => isChatCapableModelId(model.id));
+  // Keep the original list when an endpoint offers no chat model at all.
+  const result = chat.length > 0 ? chat : models;
+  chatModelCache.set(models, result);
+  return result;
+}
 
 export function remoteModelsFor(profileId: string | null | undefined): RemoteModelInfo[] {
   if (!profileId) return EMPTY_REMOTE_MODELS;
-  return remoteModelsStore.get()[profileId] ?? EMPTY_REMOTE_MODELS;
+  const models = remoteModelsStore.get()[profileId];
+  return models ? chatModelsOnly(models) : EMPTY_REMOTE_MODELS;
 }
 
 export function subscribeRemoteModels(listener: () => void): () => void {

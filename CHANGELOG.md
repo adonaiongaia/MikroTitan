@@ -4,6 +4,26 @@ All notable changes to MikroTitan are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic versioning. Releases are published under the rolling `MikroTitan` tag; earlier tags (`Studio-for-Janas`, `janas-studio`, `janas-studio-vX.Y.Z`) predate that convention.
 
+## [0.4.0] - 2026-12-29
+
+### Added
+
+- **Google Gemini preset and chat-capable model filtering in Link mode.** The Remote Link profile editor adds a **Google Gemini** provider preset (`https://generativelanguage.googleapis.com/v1beta/openai`) with API Key **Required**. Fetched model lists now hide TTS, embedding, image, video and live-audio models, so providers such as Gemini that list `gemini-2.5-flash-preview-tts` first suggest real chat models. A saved non-chat default is replaced by the first chat model when the profile is tested or connected; Test & Fetch Models shows the note in the result, Connect emits a Remote Link warning banner, and the Link card shows the repaired model and saves it to the profile. The Link card warns when the selected model ID cannot answer chat, and Test & Fetch Models replaces it with the returned chat model. Remote chat and agent HTTP errors add a plain hint when the selected model cannot answer text chat. The capability probe deduplicates routes that collapse on a direct API root.
+
+### Fixed
+
+- **Gemini tool loops keep thought signatures.** Gemini models return a `thought_signature` in `extra_content.google.thought_signature` on each tool call and reject the follow-up request with HTTP 400 `Function call is missing a thought_signature` when the client rebuilds the assistant tool call without it. Chat and Agent Mode now preserve `extra_content` on streamed tool calls and send it back verbatim, and streams that omit tool-call indexes keep parallel calls separate. Earlier builds ran the tool, then showed the error on the follow-up turn.
+- **Remote Link URLs for versioned OpenAI-compatible roots.** The URL builder no longer inserts `/v1` under a base that already serves its routes directly, such as Gemini's `/v1beta/openai`. Connection tests, model discovery, capability probes, chat, agent, Git drafts, gateway upstream, schedules and benchmark calls now reach `/v1beta/openai/models` and `/v1beta/openai/chat/completions` instead of `/v1beta/openai/v1/...`. Ordinary bases (`https://openai.com`, `https://openrouter.ai/api`, Groq's `https://api.groq.com/openai/v1`) and prefix bases (`http://host:8080/api`) keep their existing `/v1` routes.
+- **Link mode no longer auto-selects a non-chat model.** Earlier Link builds saved the first model from Gemini's list (`models/gemini-2.5-flash-preview-tts`) as the profile default, and chat then failed with HTTP 400 `response modalities` or `Multiturn chat is not enabled` errors. Filtering, the saved-model fallback, the Connect warning, the Link card warning and the chat error hint fix that for existing and new profiles. Scheduled Remote Link tasks now accept the repaired chat model instead of failing with a different-model error, and they reuse a running Link only when its endpoint matches the task's profile.
+
+### Changed
+
+- **Version 0.4.0.** All six manifests, the lockfile and the README build examples name 0.4.0.
+
+### Documentation
+
+- **README and CHANGELOG cover the Gemini preset and model filtering.** The Link mode highlights, Quickstart and **Remote Link (Link mode)** section describe the Google Gemini preset, the versioned-root URL rule, hidden non-chat models, the saved-model fallback and the chat error hint.
+
 ## [0.3.9] - 2026-12-28
 
 ### Added

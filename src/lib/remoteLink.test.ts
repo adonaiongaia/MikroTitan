@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  isChatCapableModelId,
   isPrivateOrLocalHost,
   isUnencryptedPublicHttp,
   linkedStatusText,
@@ -9,9 +10,11 @@ import {
   normalizeRemoteProfile,
   presetForBaseUrl,
   remoteHostLabel,
+  remoteModelsFor,
   remotePreset,
   remoteTelemetryMetrics,
   REMOTE_PROVIDER_PRESETS,
+  saveRemoteModels,
 } from "./remoteLink";
 import type { RemoteProfile } from "../types";
 
@@ -46,6 +49,10 @@ describe("Remote provider presets", () => {
     expect(byId.openrouter.requiresApiKey).toBe(true);
     expect(byId.openai.baseUrl).toBe("https://api.openai.com/v1");
     expect(byId.openai.requiresApiKey).toBe(true);
+    expect(byId.gemini.baseUrl).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/openai",
+    );
+    expect(byId.gemini.requiresApiKey).toBe(true);
     expect(byId.custom.baseUrl).toBe("");
     expect(byId.custom.requiresApiKey).toBe(false);
   });
@@ -67,6 +74,10 @@ describe("Remote provider presets", () => {
     expect(presetForBaseUrl("https://openrouter.ai/api/v1").id).toBe(
       "openrouter",
     );
+    expect(
+      presetForBaseUrl("https://generativelanguage.googleapis.com/v1beta/openai")
+        .id,
+    ).toBe("gemini");
     expect(presetForBaseUrl("https://example.test/v1").id).toBe("custom");
     expect(presetForBaseUrl("").id).toBe("custom");
     expect(remotePreset("unknown").id).toBe("custom");
@@ -210,6 +221,46 @@ describe("unencrypted public HTTP warning", () => {
     expect(isPrivateOrLocalHost("192.168.0.10")).toBe(true);
     expect(isPrivateOrLocalHost("8.8.8.8")).toBe(false);
     expect(isPrivateOrLocalHost("openrouter.ai")).toBe(false);
+  });
+});
+
+describe("chat-capable model filtering", () => {
+  it("classifies Gemini TTS, embedding, image and live models as non-chat", () => {
+    for (const id of [
+      "models/gemini-2.5-flash-preview-tts",
+      "models/gemini-2.5-pro-preview-tts",
+      "gemini-3.8-flash-tts",
+      "models/gemini-embedding-001",
+      "text-embedding-3-small",
+      "models/gemini-2.5-flash-image",
+      "nano-banana-pro-preview",
+      "gemini-2.5-flash-live-001",
+    ]) {
+      expect(isChatCapableModelId(id)).toBe(false);
+    }
+    for (const id of [
+      "models/gemini-3.8-flash",
+      "gemma-4-26b-a4b-it",
+      "qwen3",
+      "llama-3.2",
+    ]) {
+      expect(isChatCapableModelId(id)).toBe(true);
+    }
+  });
+
+  it("hides cached non-chat models from the fetched model list", () => {
+    saveRemoteModels("filter-profile", [
+      { id: "models/gemini-2.5-flash-preview-tts", context_length: null },
+      { id: "models/gemini-embedding-001", context_length: null },
+      { id: "models/gemini-3.8-flash", context_length: 1_048_576 },
+    ]);
+    expect(remoteModelsFor("filter-profile").map((model) => model.id)).toEqual(
+      ["models/gemini-3.8-flash"],
+    );
+    // Stable identity keeps useSyncExternalStore snapshots from looping.
+    expect(remoteModelsFor("filter-profile")).toBe(
+      remoteModelsFor("filter-profile"),
+    );
   });
 });
 

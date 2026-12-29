@@ -861,7 +861,7 @@ export function EnginePanel({
                 <button
                   type="button"
                   onClick={onDismissAdapterWarning}
-                  aria-label="Dismiss llama.cpp warning"
+                  aria-label="Dismiss engine warning"
                   className="rounded p-0.5 text-slate-500 transition hover:bg-white/5 hover:text-slate-200"
                 >
                   <X className="h-3 w-3" />

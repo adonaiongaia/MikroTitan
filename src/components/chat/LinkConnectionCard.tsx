@@ -22,6 +22,7 @@ import { cn } from "../../lib/cn";
 import { errorMessage } from "../../lib/format";
 import {
   activeRemoteProfile,
+  isChatCapableModelId,
   linkedStatusText,
   needsRemoteSecurityWarning,
   normalizeRemoteBaseUrl,
@@ -216,6 +217,33 @@ export function LinkConnectionCard({
     await onRefreshSettings();
   };
 
+  // Connect resolves a chat model when the saved default cannot answer chat
+  // (for example a Gemini TTS model). Show that model in the input and save it
+  // so schedules and the next launch use the same model.
+  useEffect(() => {
+    if (!connected || activeInfo?.kind !== "remote" || !activeProfile) return;
+    const saved = activeProfile.default_model?.trim() ?? "";
+    const activeModel = activeInfo.model?.trim() ?? "";
+    if (
+      !saved ||
+      isChatCapableModelId(saved) ||
+      !activeModel ||
+      !isChatCapableModelId(activeModel)
+    ) {
+      return;
+    }
+    setModelDraft(activeModel);
+    void persistProfile({ ...activeProfile, default_model: activeModel }).catch(
+      (err) => setCardError(errorMessage(err)),
+    );
+  }, [
+    connected,
+    activeInfo?.kind,
+    activeInfo?.model,
+    activeProfile?.id,
+    activeProfile?.default_model,
+  ]);
+
   const saveProfile = async () => {
     if (!form) return;
     setFormError(null);
@@ -350,7 +378,9 @@ export function LinkConnectionCard({
       if (testKeyRef.current !== requestKey) return;
       saveRemoteModels(profile.id, models);
       setTestResult({ ...result, models, testKey: requestKey });
-      if (!modelDraft.trim() && result.selected_model) {
+      const draft = modelDraft.trim();
+      const draftIsChat = draft !== "" && isChatCapableModelId(draft);
+      if (!draftIsChat && result.selected_model) {
         setModelDraft(result.selected_model);
         if (profile.default_model !== result.selected_model) {
           try {
@@ -433,6 +463,16 @@ export function LinkConnectionCard({
     connected && activeInfo?.kind === "remote"
       ? activeInfo.model
       : modelDraft.trim() || activeProfile?.default_model || null;
+  const nonChatModel = Boolean(liveModel && !isChatCapableModelId(liveModel));
+  const connectedModelNote =
+    connected &&
+    activeInfo?.kind === "remote" &&
+    activeProfile?.default_model &&
+    !isChatCapableModelId(activeProfile.default_model) &&
+    activeInfo.model &&
+    activeInfo.model !== activeProfile.default_model
+      ? `Connected with "${activeInfo.model}" because the saved model "${activeProfile.default_model}" cannot answer text chat.`
+      : null;
   const endpointHost = remoteHostLabel(
     activeInfo?.kind === "remote" && activeInfo.base_url
       ? activeInfo.base_url
@@ -725,9 +765,32 @@ export function LinkConnectionCard({
               </span>
             </label>
 
+            {nonChatModel ? (
+              <p
+                role="status"
+                className="flex items-start gap-1.5 rounded-lg border border-amber-400/20 bg-amber-400/5 px-2.5 py-2 text-[9.5px] leading-4 text-amber-200/85"
+              >
+                <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                <span>
+                  This model ID is for text-to-speech, embedding, image or live
+                  audio, so it cannot answer chat. Choose a chat model from the
+                  fetched list, or run Test &amp; Fetch Models to pick one.
+                </span>
+              </p>
+            ) : null}
+
             {notice ? (
               <p className="text-[9px] text-slate-400" role="status">
                 {notice}
+              </p>
+            ) : null}
+
+            {connectedModelNote ? (
+              <p
+                role="status"
+                className="rounded-lg border border-amber-400/20 bg-amber-400/5 px-2.5 py-2 text-[9.5px] leading-4 text-amber-200/85"
+              >
+                {connectedModelNote}
               </p>
             ) : null}
           </>
