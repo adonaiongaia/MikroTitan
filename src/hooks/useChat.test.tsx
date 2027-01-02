@@ -361,3 +361,64 @@ describe("useChat per-chat streams", () => {
     );
   });
 });
+
+describe("useChat storage migration", () => {
+  it("moves a legacy active chat to the new key and selects it", async () => {
+    memoryStorage.set("janas.activeSession.v1", JSON.stringify("chat-b"));
+
+    await mount(<Probe />);
+
+    expect(latest?.activeId).toBe("chat-b");
+    expect(memoryStorage.get("mikrotitan.activeSession.v1")).toBe(
+      JSON.stringify("chat-b"),
+    );
+    expect(memoryStorage.has("janas.activeSession.v1")).toBe(false);
+  });
+
+  it("drops a legacy active chat that no longer exists", async () => {
+    memoryStorage.set("janas.activeSession.v1", JSON.stringify("chat-gone"));
+
+    await mount(<Probe />);
+
+    expect(latest?.activeId).toBe("chat-a");
+    expect(memoryStorage.has("janas.activeSession.v1")).toBe(false);
+    expect(memoryStorage.get("mikrotitan.activeSession.v1")).toBe(
+      JSON.stringify("chat-a"),
+    );
+  });
+
+  it("migrates the legacy sessions blob and removes the old keys", async () => {
+    memoryStorage.set(
+      "janas.sessions.v1",
+      JSON.stringify([makeSession("legacy-chat", "Legacy chat")]),
+    );
+
+    await mount(<Probe />);
+
+    expect(apiMocks.chatSessionSave).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "legacy-chat", title: "Legacy chat" }),
+    );
+    expect(latest?.sessions.map((session) => session.id)).toContain(
+      "legacy-chat",
+    );
+    expect(memoryStorage.has("janas.sessions.v1")).toBe(false);
+    expect(memoryStorage.has("mikrotitan.sessions.v1")).toBe(false);
+  });
+
+  it("reads a sessions blob from the new key", async () => {
+    memoryStorage.set(
+      "mikrotitan.sessions.v1",
+      JSON.stringify([makeSession("new-chat", "New chat")]),
+    );
+
+    await mount(<Probe />);
+
+    expect(apiMocks.chatSessionSave).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "new-chat", title: "New chat" }),
+    );
+    expect(latest?.sessions.map((session) => session.id)).toContain(
+      "new-chat",
+    );
+    expect(memoryStorage.has("mikrotitan.sessions.v1")).toBe(false);
+  });
+});

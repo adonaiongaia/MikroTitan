@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
 import {
   ArrowUp,
   BookOpen,
@@ -24,8 +31,28 @@ import {
 import { api } from "../../lib/api";
 import { cn } from "../../lib/cn";
 import { errorMessage, formatCount } from "../../lib/format";
+import {
+  DEFAULT_IMAGE_COMPRESSION,
+  formatImageSavings,
+  prepareDataUrl,
+  prepareImage,
+  type ImageCompressionPreset,
+} from "../../lib/imagePrep";
+import {
+  ATTACHMENT_LIMIT,
+  estimatePdfBatchTokens,
+  parsePdfPageRange,
+  PDF_DEFAULT_DPI,
+  PDF_MAX_PAGES,
+} from "../../lib/pdfVision";
 import { shortcutLabel } from "../../lib/shortcuts";
-import type { AgentHandoffInfo, WhisperStatus } from "../../types";
+import type {
+  AgentHandoffInfo,
+  ChatDraftImage,
+  EngineKind,
+  PdfInfo,
+  WhisperStatus,
+} from "../../types";
 import { Button } from "../ui/Button";
 import { ProgressBar } from "../ui/ProgressBar";
 import { GitBadge } from "./GitDrawer";
@@ -36,10 +63,19 @@ import {
   type ContextBreakdownItem,
 } from "./ContextBreakdownPopover";
 
-export interface ComposerImage {
-  name: string;
+export interface ComposerImage extends ChatDraftImage {
   data_url: string;
-  tokens: number;
+}
+
+export interface ComposerHandle {
+  /** Handle file paths from Tauri's native drag-drop event. */
+  addPaths: (paths: string[]) => void;
+}
+
+interface PendingPdf {
+  path: string;
+  name: string;
+  info: PdfInfo;
 }
 
 /** The pre-flight warning shown when images are queued for a vision model
@@ -108,6 +144,12 @@ interface ComposerProps {
   images: ComposerImage[];
   onAddImages: (images: ComposerImage[]) => void;
   onRemoveImage: (index: number) => void;
+  /** Client-side downscale/compression preset for attached vision images. */
+  imageCompression?: ImageCompressionPreset;
+  /** Active engine kind; Janas-LLM gets a PDF text-extraction notice. */
+  engineKind?: EngineKind;
+  onSwitchToLlama?: () => void;
+  onOpenKnowledge?: () => void;
   projectName: string | null;
   projectTokens: number;
   workspaceRoot: string;
@@ -136,26 +178,36 @@ interface ComposerProps {
   voice: ComposerVoiceProps;
 }
 
-function readImage(file: File): Promise<ComposerImage> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Could not read that image."));
-    reader.onload = () => {
-      const dataUrl = String(reader.result);
-      const image = new Image();
-      image.onload = () => {
-        const tokens =
-          Math.ceil(image.width / 28) * Math.ceil(image.height / 28) + 1;
-        resolve({ name: file.name, data_url: dataUrl, tokens });
-      };
-      image.onerror = () => reject(new Error("That image could not be decoded."));
-      image.src = dataUrl;
-    };
-    reader.readAsDataURL(file);
-  });
+function isPdfFile(file: File): boolean {
+  return (
+    file.type === "application/pdf" ||
+    file.name.toLowerCase().endsWith(".pdf")
+  );
 }
 
-export function Composer({
+function isImageFile(file: File): boolean {
+  return (
+    file.type.startsWith("image/") ||
+    [".png", ".jpg", ".jpeg", ".webp", ".gif"].some((extension) =>
+      file.name.toLowerCase().endsWith(extension),
+    )
+  );
+}
+
+async function stagePdfPath(file: File): Promise<string> {
+  const path = (file as File & { path?: unknown }).path;
+  if (typeof path === "string" && path.trim()) return path;
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+    reader.onload = () => resolve(String(reader.result));
+    reader.readAsDataURL(file);
+  });
+  const staged = await api.stagePdfUpload(file.name, dataUrl);
+  return staged.path;
+}
+
+export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer({
   value,
   onChange,
   onSend,
@@ -182,6 +234,10 @@ export function Composer({
   images,
   onAddImages,
   onRemoveImage,
+  imageCompression = DEFAULT_IMAGE_COMPRESSION,
+  engineKind,
+  onSwitchToLlama,
+  onOpenKnowledge,
   projectName,
   projectTokens,
   workspaceRoot,
@@ -202,7 +258,7 @@ export function Composer({
   ragNotice,
   onDismissRagNotice,
   voice,
-}: ComposerProps) {
+}: ComposerProps, ref) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -210,7 +266,51 @@ export function Composer({
   const [breakdownOpen, setBreakdownOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [voiceBusy, setVoiceBusy] = useState(false);
+  const [pendingPdfs, setPendingPdfs] = useState<PendingPdf[]>([]);
+  const [pdfMode, setPdfMode] = useState<"all" | "first" | "custom">("all");
+  const [pdfFirst, setPdfFirst] = useState(3);
+  const [pdfRange, setPdfRange] = useState("");
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [pdfNotice, setPdfNotice] = useState<{ name: string } | null>(null);
   const recorder = useVoiceRecorder();
+  const compression = imageCompression;
+  const pendingPdf = pendingPdfs[0] ?? null;
+  const remainingSlots = Math.max(0, ATTACHMENT_LIMIT - images.length);
+  const pdfAvailableSlots = Math.min(PDF_MAX_PAGES, remainingSlots);
+  const pdfSelectionSpec = !pendingPdf
+    ? ""
+    : pdfMode === "all"
+      ? "all"
+      : pdfMode === "first"
+        ? `1-${Math.max(1, Math.min(pdfFirst, pendingPdf.info.page_count))}`
+        : pdfRange;
+  let pdfSelectedPages: number[] = [];
+  let pdfSelectionError: string | null = null;
+  if (pendingPdf) {
+    try {
+      pdfSelectedPages = parsePdfPageRange(
+        pdfSelectionSpec,
+        pendingPdf.info.page_count,
+        Math.max(1, pdfAvailableSlots),
+      );
+    } catch (err) {
+      pdfSelectionError = errorMessage(err);
+    }
+  }
+  const pdfEstimatedTokens = pendingPdf
+    ? estimatePdfBatchTokens(pdfSelectedPages.length, compression)
+    : 0;
+
+  useEffect(() => {
+    if (!pendingPdf) return;
+    setPdfMode("all");
+    setPdfFirst(Math.min(3, pendingPdf.info.page_count));
+    setPdfRange("");
+  }, [pendingPdf?.path]);
+
+  useEffect(() => {
+    if (engineKind !== "janas") setPdfNotice(null);
+  }, [engineKind]);
   const holdMode = voice.activation === "hold";
   const handoffSize = handoff
     ? handoff.byte_size >= 1024
@@ -353,23 +453,205 @@ export function Composer({
     }
   };
 
+  const renderPdfPages = async (
+    pdf: PendingPdf,
+    spec: string | null,
+    maxPages: number,
+  ): Promise<ComposerImage[]> => {
+    const pages = await api.renderPdfPagesToImages(
+      pdf.path,
+      spec,
+      PDF_DEFAULT_DPI,
+      maxPages,
+    );
+    return Promise.all(
+      pages.map(async (page) => {
+        const prepared = await prepareDataUrl(
+          page.data_url,
+          `${pdf.name} · p.${page.page}`,
+          compression,
+          { kind: "pdf", file_name: pdf.name, page: page.page },
+        );
+        return prepared as ComposerImage;
+      }),
+    );
+  };
+
+  const addPdfEntries = async (
+    entries: { path: string; name: string }[],
+    baseCount: number,
+  ): Promise<ComposerImage[]> => {
+    const pages: ComposerImage[] = [];
+    for (const { path, name } of entries) {
+      const available = ATTACHMENT_LIMIT - baseCount - pages.length;
+      if (available <= 0) {
+        setLocalError(
+          `The ${ATTACHMENT_LIMIT}-attachment limit is reached. Remove an attachment before adding ${name}.`,
+        );
+        break;
+      }
+      try {
+        const info = await api.inspectPdfInfo(path);
+        if (info.page_count <= 3) {
+          const rendered = await renderPdfPages(
+            { path, name, info },
+            null,
+            Math.min(PDF_MAX_PAGES, available),
+          );
+          pages.push(...rendered);
+          if (info.page_count > rendered.length) {
+            setLocalError(
+              `${name} has ${info.page_count} pages; only ${rendered.length} fit in this turn.`,
+            );
+          }
+        } else {
+          setPendingPdfs((previous) => [
+            ...previous,
+            { path, name, info },
+          ]);
+        }
+      } catch (err) {
+        setLocalError(errorMessage(err));
+      }
+    }
+    return pages;
+  };
+
   const addFiles = async (files: FileList | File[]) => {
     const list = Array.from(files);
     const audio = list.filter(isAudioFile).slice(0, 2);
     if (audio.length) void transcribeAudioFiles(audio);
 
-    const picked = list
-      .filter((file) => file.type.startsWith("image/"))
-      .slice(0, 4 - images.length);
-    if (!picked.length) return;
+    const imageFiles = list.filter(
+      (file) => !isPdfFile(file) && isImageFile(file),
+    );
+    const pdfFiles = list.filter(isPdfFile);
+    if (!imageFiles.length && !pdfFiles.length) return;
+    setLocalError(null);
+    setDragging(false);
+    if (pdfFiles.length && engineKind === "janas") {
+      setPdfNotice({ name: pdfFiles[0].name });
+    }
+    if (remainingSlots <= 0) {
+      setLocalError(
+        `You can attach up to ${ATTACHMENT_LIMIT} images and PDF pages in one turn. Remove an attachment or press Clear all.`,
+      );
+      return;
+    }
+    const pickedImages = imageFiles.slice(0, remainingSlots);
+    if (imageFiles.length > pickedImages.length) {
+      setLocalError(
+        `Only ${pickedImages.length} more image${pickedImages.length === 1 ? "" : "s"} fit in the ${ATTACHMENT_LIMIT}-attachment limit.`,
+      );
+    }
+    const added: ComposerImage[] = [];
+    if (pickedImages.length) {
+      try {
+        const prepared = await Promise.all(
+          pickedImages.map(async (file) => (await prepareImage(file, compression)) as ComposerImage),
+        );
+        added.push(...prepared);
+      } catch (err) {
+        setLocalError(errorMessage(err));
+      }
+    }
+    if (pdfFiles.length && engineKind !== "janas") {
+      const entries: { path: string; name: string }[] = [];
+      for (const pdf of pdfFiles) {
+        try {
+          entries.push({ path: await stagePdfPath(pdf), name: pdf.name });
+        } catch (err) {
+          setLocalError(errorMessage(err));
+        }
+      }
+      added.push(...(await addPdfEntries(entries, images.length + added.length)));
+    }
+    if (added.length) onAddImages([...images, ...added]);
+  };
+
+  const handleRenderPendingPdf = async () => {
+    if (!pendingPdf || pdfBusy || pdfSelectionError || !pdfSelectedPages.length) {
+      return;
+    }
+    if (remainingSlots <= 0) {
+      setLocalError(
+        `The ${ATTACHMENT_LIMIT}-attachment limit is reached. Remove an attachment before rendering PDF pages.`,
+      );
+      return;
+    }
+    setPdfBusy(true);
     setLocalError(null);
     try {
-      const parsed = await Promise.all(picked.map(readImage));
-      onAddImages([...images, ...parsed]);
+      const pages = await renderPdfPages(
+        pendingPdf,
+        pdfMode === "all" ? null : pdfSelectionSpec,
+        Math.max(1, Math.min(PDF_MAX_PAGES, remainingSlots)),
+      );
+      if (pages.length < pdfSelectedPages.length) {
+        setLocalError(
+          `Only ${pages.length} page${pages.length === 1 ? "" : "s"} fit in the remaining attachment slots.`,
+        );
+      }
+      onAddImages([...images, ...pages].slice(0, ATTACHMENT_LIMIT));
+      setPendingPdfs((previous) => previous.slice(1));
     } catch (err) {
       setLocalError(errorMessage(err));
+      setPendingPdfs((previous) => previous.slice(1));
+    } finally {
+      setPdfBusy(false);
     }
   };
+
+  const addDroppedPaths = async (paths: string[]) => {
+    if (!paths.length) return;
+    const baseName = (path: string) =>
+      path.split(/[\\/]/).pop() || "attachment";
+    const isPdfPath = (path: string) => path.toLowerCase().endsWith(".pdf");
+    const isImagePath = (path: string) =>
+      [".png", ".jpg", ".jpeg", ".webp", ".gif"].some((extension) =>
+        path.toLowerCase().endsWith(extension),
+      );
+    const imagePaths = paths.filter(isImagePath);
+    const pdfPaths = paths.filter(isPdfPath);
+    if (!imagePaths.length && !pdfPaths.length) return;
+    setLocalError(null);
+    setDragging(false);
+    if (pdfPaths.length && engineKind === "janas") {
+      setPdfNotice({ name: baseName(pdfPaths[0]) });
+    }
+    if (remainingSlots <= 0) {
+      setLocalError(
+        `You can attach up to ${ATTACHMENT_LIMIT} images and PDF pages in one turn. Remove an attachment or press Clear all.`,
+      );
+      return;
+    }
+    const pickedImages = imagePaths.slice(0, remainingSlots);
+    const added: ComposerImage[] = [];
+    for (const path of pickedImages) {
+      try {
+        const file = await api.readAttachmentFile(path);
+        const prepared = await prepareDataUrl(
+          file.data_url,
+          file.name,
+          compression,
+        );
+        added.push(prepared as ComposerImage);
+      } catch (err) {
+        setLocalError(errorMessage(err));
+      }
+    }
+    if (pdfPaths.length && engineKind !== "janas") {
+      const entries = pdfPaths.map((path) => ({ path, name: baseName(path) }));
+      added.push(...(await addPdfEntries(entries, images.length + added.length)));
+    }
+    if (added.length) onAddImages([...images, ...added]);
+  };
+
+  useImperativeHandle(ref, () => ({
+    addPaths: (paths: string[]) => {
+      void addDroppedPaths(paths);
+    },
+  }));
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -485,6 +767,181 @@ export function Composer({
                   Download an mmproj for this family in Models, then pair it in
                   Library.
                 </p>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {pdfNotice ? (
+          <div className="mb-2 rounded-xl border border-amber-400/25 bg-amber-400/[0.06] px-3.5 py-2.5">
+            <div className="flex items-start gap-2 text-[11px] leading-5 text-amber-100">
+              <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium">
+                  Janas-LLM does not accept --mmproj vision input
+                </p>
+                <p className="text-[10.5px] leading-4 text-amber-200/70">
+                  {pdfNotice.name} was not rendered. Switch to llama.cpp to
+                  inspect PDF pages as images, or open the Knowledge Vault to
+                  extract selectable text from the PDF instead.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPdfNotice(null)}
+                className="text-amber-300/60 transition hover:text-amber-100"
+                aria-label="Dismiss PDF notice"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2 pl-5">
+              {onSwitchToLlama ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => {
+                    setPdfNotice(null);
+                    onSwitchToLlama();
+                  }}
+                >
+                  Switch to llama.cpp
+                </Button>
+              ) : null}
+              {onOpenKnowledge ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setPdfNotice(null);
+                    onOpenKnowledge();
+                  }}
+                >
+                  Open Knowledge Vault
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {pendingPdf ? (
+          <div className="mb-2 rounded-xl border border-acid-400/25 bg-acid-400/[0.05] px-3.5 py-2.5">
+            <div className="flex items-start gap-2">
+              <FileText className="mt-0.5 h-3.5 w-3.5 shrink-0 text-acid-300" />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[11px] font-medium text-acid-100">
+                  {pendingPdf.name}{" "}
+                  <span className="font-normal text-acid-300/70">
+                    · {pendingPdf.info.page_count} pages
+                  </span>
+                </p>
+                {pendingPdf.info.title ? (
+                  <p className="truncate text-[10px] text-slate-500">
+                    {pendingPdf.info.title}
+                  </p>
+                ) : null}
+                {pendingPdf.info.renderer_available === false ? (
+                  <p className="mt-1 text-[10px] leading-4 text-amber-300/85">
+                    PDF rendering needs poppler-utils (pdftoppm). Install it
+                    with <code className="font-mono">sudo apt install poppler-utils</code> and try again.
+                  </p>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingPdfs((previous) => previous.slice(1))}
+                className="text-acid-400/60 transition hover:text-acid-100"
+                aria-label="Cancel PDF page selection"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="mt-2 space-y-1.5 pl-5 text-[10px] text-slate-300">
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="radio"
+                  name="pdf-page-mode"
+                  checked={pdfMode === "all"}
+                  onChange={() => setPdfMode("all")}
+                />
+                All (up to {Math.min(pendingPdf.info.page_count, PDF_MAX_PAGES, Math.max(1, pdfAvailableSlots))} pages)
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="radio"
+                  name="pdf-page-mode"
+                  checked={pdfMode === "first"}
+                  onChange={() => setPdfMode("first")}
+                />
+                First
+                <input
+                  type="number"
+                  min={1}
+                  max={pendingPdf.info.page_count}
+                  value={pdfFirst}
+                  onChange={(event) =>
+                    setPdfFirst(
+                      Math.max(1, Math.min(pendingPdf.info.page_count, Number(event.target.value) || 1)),
+                    )
+                  }
+                  aria-label="Number of first pages"
+                  className="w-14 rounded border border-white/10 bg-ink-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-200"
+                />
+                pages
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="radio"
+                  name="pdf-page-mode"
+                  checked={pdfMode === "custom"}
+                  onChange={() => setPdfMode("custom")}
+                />
+                Custom range
+                <input
+                  value={pdfRange}
+                  onChange={(event) => setPdfRange(event.target.value)}
+                  onFocus={() => setPdfMode("custom")}
+                  placeholder="1-4, 7"
+                  aria-label="PDF page range"
+                  className="min-w-0 flex-1 rounded border border-white/10 bg-ink-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-200 placeholder:text-slate-600"
+                />
+              </label>
+              {pdfSelectionError ? (
+                <p className="text-[10px] leading-4 text-rose-300">{pdfSelectionError}</p>
+              ) : (
+                <p className="text-[10px] leading-4 text-slate-500">
+                  {pdfSelectedPages.length} page{pdfSelectedPages.length === 1 ? "" : "s"} selected · ~
+                  {pdfEstimatedTokens.toLocaleString("en-US")} estimated patch tokens
+                  {remainingSlots <= 0 ? " · attachment limit reached (12)" : ""}
+                </p>
+              )}
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2 pl-5">
+              <Button
+                size="sm"
+                variant="primary"
+                busy={pdfBusy}
+                disabled={
+                  !pdfSelectedPages.length ||
+                  Boolean(pdfSelectionError) ||
+                  remainingSlots <= 0
+                }
+                onClick={() => void handleRenderPendingPdf()}
+              >
+                Render {pdfSelectedPages.length || ""} page
+                {pdfSelectedPages.length === 1 ? "" : "s"}
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setPendingPdfs((previous) => previous.slice(1))}
+              >
+                Cancel
+              </Button>
+              {pendingPdfs.length > 1 ? (
+                <span className="text-[9.5px] text-slate-500">
+                  {pendingPdfs.length - 1} more PDF{pendingPdfs.length - 1 === 1 ? "" : "s"} queued
+                </span>
               ) : null}
             </div>
           </div>
@@ -606,30 +1063,52 @@ export function Composer({
                 </button>
               </span>
             ) : null}
-            {images.map((image, index) => (
-              <span
-                key={`${image.name}-${index}`}
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/5 py-1 pl-1 pr-2 text-[10px] text-slate-300"
-              >
-                <img
-                  src={image.data_url}
-                  alt={image.name}
-                  className="h-5 w-5 rounded object-cover"
-                />
-                {image.name.slice(0, 16)}
-                <span className="font-mono text-[9px] text-slate-600">
-                  {image.tokens} tok
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onRemoveImage(index)}
-                  className="text-slate-500 hover:text-slate-200"
-                  aria-label="Remove image"
+            {images.map((image, index) => {
+              const savings = formatImageSavings(image);
+              return (
+                <span
+                  key={`${image.name}-${index}`}
+                  title={savings}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/5 py-1 pl-1 pr-2 text-[10px] text-slate-300"
                 >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
+                  <img
+                    src={image.data_url}
+                    alt={image.name}
+                    title={savings}
+                    className="h-5 w-5 rounded object-cover"
+                  />
+                  <span className="inline-block max-w-[150px] truncate align-middle" title={image.name}>
+                    {image.name}
+                  </span>
+                  <span
+                    className="shrink-0 font-mono text-[9px] text-slate-600"
+                    title={savings}
+                  >
+                    {image.width && image.height
+                      ? `${image.width}×${image.height} · `
+                      : ""}
+                    ~{image.tokens} tok
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveImage(index)}
+                    className="text-slate-500 hover:text-slate-200"
+                    aria-label={`Remove ${image.name}`}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              );
+            })}
+            {images.length ? (
+              <button
+                type="button"
+                onClick={() => onAddImages([])}
+                className="ml-0.5 rounded-full border border-white/10 px-2 py-1 text-[9.5px] text-slate-500 transition hover:border-white/20 hover:text-slate-200"
+              >
+                Clear all
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -766,7 +1245,7 @@ export function Composer({
               <input
                 ref={fileRef}
                 type="file"
-                accept="image/*,audio/wav,audio/mpeg,audio/ogg,audio/flac,audio/webm,video/webm,.wav,.mp3,.ogg,.flac,.webm"
+                accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,audio/wav,audio/mpeg,audio/ogg,audio/flac,audio/webm,video/webm,.png,.jpg,.jpeg,.webp,.gif,.pdf,.wav,.mp3,.ogg,.flac,.webm"
                 multiple
                 className="hidden"
                 onChange={(event) => {
@@ -778,10 +1257,12 @@ export function Composer({
                 label={
                   agentMode
                     ? "Image attachments are not available in Agent Mode"
-                    : "Attach images or audio"
+                    : images.length >= ATTACHMENT_LIMIT
+                      ? `Attachment limit reached (${ATTACHMENT_LIMIT})`
+                      : `Attach images, PDFs or audio (up to ${ATTACHMENT_LIMIT} attachments)`
                 }
                 onClick={() => fileRef.current?.click()}
-                disabled={images.length >= 4 || agentMode}
+                disabled={images.length >= ATTACHMENT_LIMIT || agentMode}
               >
                 <ImagePlus className="h-3.5 w-3.5" />
               </IconButton>
@@ -1053,7 +1534,7 @@ export function Composer({
       </div>
     </div>
   );
-}
+});
 
 function isAudioFile(file: File): boolean {
   const name = file.name.toLowerCase();

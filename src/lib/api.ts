@@ -70,6 +70,10 @@ import type {
   ModelPresetSource,
   ModelPresetState,
   ModelProfile,
+  LocalAttachment,
+  PdfInfo,
+  PdfPageImage,
+  StagedPdf,
   BundleCheck,
   LibraryModel,
   LibraryDisk,
@@ -274,6 +278,29 @@ export const api = {
     invoke<boolean>("chat_session_delete", { id }),
   chatAssetDataUrl: (asset: string) =>
     invoke<string>("chat_asset_data_url", { asset }),
+  stagePdfUpload: (fileName: string, dataBase64: string) =>
+    invoke<StagedPdf>("stage_pdf_upload", {
+      file_name: fileName,
+      data_base64: dataBase64,
+    }),
+  inspectPdfInfo: (pdfPath: string) =>
+    invoke<PdfInfo>("inspect_pdf_info", { pdf_path: pdfPath }),
+  readAttachmentFile: (path: string) =>
+    invoke<LocalAttachment>("read_attachment_file", {
+      path,
+    }),
+  renderPdfPagesToImages: (
+    pdfPath: string,
+    pageRange?: string | null,
+    dpi?: number | null,
+    maxPages?: number | null,
+  ) =>
+    invoke<PdfPageImage[]>("render_pdf_pages_to_images", {
+      pdf_path: pdfPath,
+      page_range: pageRange ?? null,
+      dpi: dpi ?? null,
+      max_pages: maxPages ?? null,
+    }),
   chatExportSession: (id: string, path: string) =>
     invoke<void>("chat_export_session", { id, path }),
   chatImportSession: (path: string) =>

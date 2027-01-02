@@ -22,7 +22,11 @@ use crate::{
     settings::{AppSettings, SettingsStore},
 };
 
-const USER_AGENT: &str = "Studio-for-Janas/0.1 (+https://github.com/prabanta-dev/janas)";
+const USER_AGENT: &str = concat!(
+    "MikroTitan/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/prabanta-dev/janas)"
+);
 const HF_API: &str = "https://huggingface.co/api/models";
 const HF_RESOLVE: &str = "https://huggingface.co";
 

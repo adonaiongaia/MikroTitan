@@ -105,7 +105,7 @@ import { RagSourceDrawer } from "../knowledge/RagSourceDrawer";
 import { Logo } from "../Logo";
 import { Button } from "../ui/Button";
 import type { AgentActions } from "./AgentTrace";
-import { Composer, type ComposerImage } from "./Composer";
+import { Composer, type ComposerHandle, type ComposerImage } from "./Composer";
 import type {
   ContextBreakdownCategory,
   ContextBreakdownItem,
@@ -424,6 +424,7 @@ export function ChatView({
   const [collectionsError, setCollectionsError] = useState<string | null>(null);
   const [sourceChunk, setSourceChunk] = useState<RagChunk | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<ComposerHandle>(null);
 
   // The pin protects this chat's workspace and its pending undo. Another
   // chat's old checkpoint must not block choosing a folder here, because its
@@ -986,7 +987,15 @@ export function ChatView({
       .then(({ getCurrentWebview }) =>
         getCurrentWebview().onDragDropEvent((event) => {
           if (event.payload.type !== "drop") return;
-          const path = event.payload.paths?.[0];
+          const paths = event.payload.paths ?? [];
+          const attachments = paths.filter((path) =>
+            /\.(png|jpe?g|webp|gif|pdf)$/i.test(path),
+          );
+          if (attachments.length) {
+            composerRef.current?.addPaths(attachments);
+            return;
+          }
+          const path = paths[0];
           if (path) void attachProject(path);
         }),
       )
@@ -1258,6 +1267,7 @@ export function ChatView({
       extras: {
         images?: string[];
         imageTokens?: number;
+        imageAttachments?: ComposerImage[];
         citations?: Citation[];
         extraContext?: string;
       } = {},
@@ -1278,6 +1288,7 @@ export function ChatView({
         contextWindow: contextMax,
         images: extras.images,
         imageTokens: extras.imageTokens,
+        imageAttachments: extras.imageAttachments,
         extraContext: parts.extraContext,
         pinnedContext: parts.pinnedContext,
         pinnedLabels: parts.pinnedLabels,
@@ -1366,6 +1377,7 @@ export function ChatView({
         ...buildOptions(text, {
           images: images.map((image) => image.data_url),
           imageTokens,
+          imageAttachments: images,
           citations,
           extraContext,
         }),
@@ -2163,6 +2175,7 @@ export function ChatView({
         ) : null}
 
         <Composer
+          ref={composerRef}
           value={input}
           onChange={setInput}
           onSend={() => void handleSend()}
@@ -2193,6 +2206,10 @@ export function ChatView({
               images.filter((_, imageIndex) => imageIndex !== index),
             )
           }
+          imageCompression={preferences.imageCompression ?? "balanced"}
+          engineKind={selectedKind}
+          onSwitchToLlama={() => void engine.switchTo("llama")}
+          onOpenKnowledge={onOpenKnowledge}
           projectName={project?.name ?? null}
           projectTokens={project?.tokens ?? 0}
           workspaceRoot={workspaceRoot}

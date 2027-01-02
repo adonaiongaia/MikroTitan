@@ -1851,7 +1851,7 @@ async fn fetch_compat_manifest() -> AppResult<Option<CompatManifest>> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .timeout(COMPAT_TIMEOUT)
-        .user_agent("Studio-for-Janas/0.1")
+        .user_agent(concat!("MikroTitan/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|err| AppError::message(format!("Could not build the manifest client: {err}")))?;
     let response = client
@@ -1890,7 +1890,11 @@ async fn github_json<T: DeserializeOwned>(path: &str) -> AppResult<T> {
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::limited(5))
-        .user_agent("Studio-for-Janas/0.1 (+https://github.com/prabanta-dev/janas)")
+        .user_agent(concat!(
+            "MikroTitan/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/prabanta-dev/janas)"
+        ))
         .build()
         .map_err(|err| AppError::message(format!("Could not build the GitHub client: {err}")))?;
     let response = client

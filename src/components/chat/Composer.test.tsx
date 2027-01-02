@@ -148,6 +148,50 @@ describe("Composer handoff banner", () => {
   });
 });
 
+describe("Composer batch attachments", () => {
+  it("shows PDF page labels, compression savings and Clear all", () => {
+    const html = renderToStaticMarkup(
+      <Composer
+        {...baseProps}
+        images={[
+          {
+            name: "report.pdf · p.1",
+            data_url: "data:image/png;base64,AA==",
+            tokens: 1197,
+            width: 1280,
+            height: 720,
+            original_width: 3840,
+            original_height: 2160,
+            source: { kind: "pdf", file_name: "report.pdf", page: 1 },
+          },
+          {
+            name: "report.pdf · p.2",
+            data_url: "data:image/png;base64,AA==",
+            tokens: 1197,
+            width: 1280,
+            height: 720,
+            original_width: 3840,
+            original_height: 2160,
+            source: { kind: "pdf", file_name: "report.pdf", page: 2 },
+          },
+        ]}
+      />,
+    );
+    expect(html).toContain("report.pdf · p.1");
+    expect(html).toContain("report.pdf · p.2");
+    expect(html).toContain("3840×2160 → 1280×720 · ~1197 tokens");
+    expect(html).toContain("Clear all");
+  });
+
+  it("accepts PDFs and describes the 12-attachment limit", () => {
+    const html = renderToStaticMarkup(
+      <Composer {...baseProps} agentMode={false} />,
+    );
+    expect(html).toContain(".pdf");
+    expect(html).toContain("up to 12 attachments");
+  });
+});
+
 describe("Composer symbols pill", () => {
   it("shows the indexed symbol count beside the workspace path", () => {
     const html = renderToStaticMarkup(

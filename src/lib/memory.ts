@@ -13,6 +13,7 @@ export type { MemoryFact } from "../types";
  * themselves live in the Rust memory bank on disk, not in localStorage.
  */
 const DIMENSIONS = 512;
+const STORAGE_KEY = "mikrotitan.memory.v1";
 const LEGACY_KEY = "janas.memory.v1";
 
 function tokenize(text: string): string[] {
@@ -108,10 +109,21 @@ export function useMemory() {
 
     const migrateLegacy = async () => {
       try {
-        const raw = window.localStorage.getItem(LEGACY_KEY);
-        if (!raw) return;
+        let raw = window.localStorage.getItem(STORAGE_KEY);
+        if (raw === null) {
+          const legacy = window.localStorage.getItem(LEGACY_KEY);
+          if (legacy === null) return;
+          raw = legacy;
+          try {
+            window.localStorage.setItem(STORAGE_KEY, legacy);
+            window.localStorage.removeItem(LEGACY_KEY);
+          } catch {
+            // Keep migrating from the legacy copy when the new key cannot be written.
+          }
+        }
         const parsed: unknown = JSON.parse(raw);
         if (!Array.isArray(parsed)) {
+          window.localStorage.removeItem(STORAGE_KEY);
           window.localStorage.removeItem(LEGACY_KEY);
           return;
         }
@@ -130,7 +142,10 @@ export function useMemory() {
         }
         // Keep the old copy if the disk bank was unavailable, so a later launch
         // can try again instead of losing the user's notes.
-        if (complete) window.localStorage.removeItem(LEGACY_KEY);
+        if (complete) {
+          window.localStorage.removeItem(STORAGE_KEY);
+          window.localStorage.removeItem(LEGACY_KEY);
+        }
       } catch {
         // Leave malformed legacy data untouched.
       }

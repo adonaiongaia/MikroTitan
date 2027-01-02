@@ -23,6 +23,7 @@ function globalPreferences(): EnginePreferences {
     contextPrefetch: 12,
     eviction: "lru",
     internet: false,
+    imageCompression: "balanced",
   };
 }
 

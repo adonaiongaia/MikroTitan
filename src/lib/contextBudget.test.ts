@@ -94,6 +94,34 @@ describe("fitContext with pinned turns", () => {
   });
 });
 
+describe("fitContext with attached images and PDF pages", () => {
+  it("blocks a batch that exceeds the context window with an actionable message", () => {
+    const result = fitContext({
+      contextWindow: 4_096,
+      maxTokens: 1_024,
+      systemPrompt: "You are a careful document reviewer.",
+      messages: [current],
+      imageTokens: 9_200,
+    });
+    expect(result.error).toContain("Attached pages use ~9,200 tokens");
+    expect(result.error).toContain("exceeding your 4,096 context window");
+    expect(result.error).toContain("Select fewer pages");
+    expect(result.error).toContain("Token Saver compression");
+    expect(result.error).toContain("increase Context Size");
+  });
+
+  it("accepts a small image batch inside the window", () => {
+    const result = fitContext({
+      contextWindow: 8_192,
+      maxTokens: 1_024,
+      systemPrompt: "system",
+      messages: [current],
+      imageTokens: 430,
+    });
+    expect(result.error).toBeNull();
+  });
+});
+
 describe("fitContext with pinned attached context", () => {
   it("keeps the pinned block while clipping the unpinned bundle", () => {
     const pinnedContext = `=== src/pinned.rs ===\n${"p".repeat(3_000)}`;

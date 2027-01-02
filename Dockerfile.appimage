@@ -27,6 +27,7 @@ RUN apt-get update \
         librsvg2-dev \
         libayatana-appindicator3-dev \
         patchelf \
+        poppler-utils \
         gstreamer1.0-plugins-base \
         gstreamer1.0-plugins-good \
         gstreamer1.0-alsa \

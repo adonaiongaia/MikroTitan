@@ -530,7 +530,7 @@ pub(crate) fn create_managed_in_dirs(
         None
     };
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=MikroTitan\nExec={} %U\nTryExec={}\nIcon=applications-development\nStartupWMClass=MikroTitan\nX-MikroTitan-Managed=true\n",
+        "[Desktop Entry]\nType=Application\nName=MikroTitan\nExec={} %U\nTryExec={}\nIcon=mikrotitan\nStartupWMClass=MikroTitan\nX-MikroTitan-Managed=true\n",
         quote_path(&current),
         quote_path(&current)
     );
@@ -724,6 +724,7 @@ mod tests {
         let managed = root.join("applications/mikrotitan.desktop");
         let text = fs::read_to_string(&managed).expect("read managed");
         assert!(text.contains("X-MikroTitan-Managed=true"));
+        assert!(text.contains("Icon=mikrotitan"));
         assert!(text.contains(&format!("Exec=\"{}\" %U", current.to_string_lossy())));
 
         let second = create_managed_in_dirs(&current, &dirs).expect("create shortcut again");

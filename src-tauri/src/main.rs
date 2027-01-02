@@ -31,6 +31,7 @@ mod memory;
 mod model_import;
 mod mtp_head;
 mod native_audio;
+mod pdf_vision;
 mod provision;
 mod rag;
 mod sandbox;
@@ -899,11 +900,23 @@ fn resume_download(manager: State<'_, Arc<DownloadManager>>, id: String) -> bool
 }
 
 fn main() {
+    // On Linux the GTK tray backend ignores TrayIcon::tooltip and tray hosts
+    // (GNOME AppIndicator, waybar, …) fall back to g_get_prgname on hover. That
+    // defaults to the Cargo binary name "mikrotitan", so pin it to the
+    // product name (capitalized for the tray hover label) before GTK initializes.
+    #[cfg(target_os = "linux")]
+    webkit2gtk::glib::set_prgname(Some("MikroTitan"));
     if let Err(error) = logging::init() {
         eprintln!("{error}");
         std::process::exit(1);
     }
     let app = tauri::Builder::default()
+        // Must be the first plugin: a second launch hands its arguments to the
+        // running instance and exits, and the running instance restores its
+        // window (also when it was hidden to the tray).
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         // A dedicated scheme is the only way to run generated inline scripts
         // under a strict app CSP: srcdoc inherits `script-src 'self'`.
@@ -1153,6 +1166,10 @@ fn main() {
             chat_session_save,
             chat_session_delete,
             chat_asset_data_url,
+            pdf_vision::inspect_pdf_info,
+            pdf_vision::render_pdf_pages_to_images,
+            pdf_vision::stage_pdf_upload,
+            pdf_vision::read_attachment_file,
             chat_export_session,
             artifact_save_file,
             artifact_register_frame,

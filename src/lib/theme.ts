@@ -41,7 +41,8 @@ export const THEMES: ThemeDefinition[] = [
   },
 ];
 
-export const THEME_STORAGE_KEY = "janas.theme";
+export const THEME_STORAGE_KEY = "mikrotitan.theme";
+const LEGACY_THEME_STORAGE_KEY = "janas.theme";
 export const DEFAULT_THEME: ThemeId = "acid";
 
 export function isThemeId(value: unknown): value is ThemeId {
@@ -51,7 +52,18 @@ export function isThemeId(value: unknown): value is ThemeId {
 export function readTheme(): ThemeId {
   try {
     const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return isThemeId(stored) ? stored : DEFAULT_THEME;
+    if (isThemeId(stored)) return stored;
+    const legacy = window.localStorage.getItem(LEGACY_THEME_STORAGE_KEY);
+    if (isThemeId(legacy)) {
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, legacy);
+        window.localStorage.removeItem(LEGACY_THEME_STORAGE_KEY);
+      } catch {
+        // Storage can be read-only; the migrated theme still applies.
+      }
+      return legacy;
+    }
+    return DEFAULT_THEME;
   } catch {
     return DEFAULT_THEME;
   }

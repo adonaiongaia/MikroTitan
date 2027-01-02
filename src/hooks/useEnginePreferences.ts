@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from "react";
 
 import { usePersistentState } from "./usePersistentState";
+import { isImageCompressionPreset } from "../lib/imagePrep";
 import type { EnginePreferences } from "../types";
 
 export const DEFAULT_ENGINE_PREFERENCES: EnginePreferences = {
@@ -15,6 +16,7 @@ export const DEFAULT_ENGINE_PREFERENCES: EnginePreferences = {
   contextPrefetch: 12,
   eviction: "lru",
   internet: false,
+  imageCompression: "balanced",
 };
 
 /** The sampling and request-shaping knobs, kept per machine rather than per
@@ -32,6 +34,16 @@ export function useEnginePreferences() {
       setPreferences((previous) => ({ ...previous, topK: 40 }));
     }
   }, [preferences.topK, setPreferences]);
+
+  // v2 files written before image compression existed keep the safe default.
+  useEffect(() => {
+    if (!isImageCompressionPreset(preferences.imageCompression)) {
+      setPreferences((previous) => ({
+        ...previous,
+        imageCompression: "balanced",
+      }));
+    }
+  }, [preferences.imageCompression, setPreferences]);
 
   const update = useCallback(
     <K extends keyof EnginePreferences>(key: K, value: EnginePreferences[K]) => {

@@ -192,6 +192,22 @@ export function fitContext(input: FitContextInput): FitContextResult {
   const pinnedTotal = pinnedPriorCost + pinnedContextCost;
 
   const essentials = systemCost + currentCost + pinnedTotal;
+  const rawBudget = contextWindow - reserve - overhead;
+  if (imageTokens > 0 && imageTokens + essentials > rawBudget) {
+    const total = imageTokens + essentials;
+    return {
+      systemPrompt: system,
+      pinnedContext,
+      messages: [...pinnedPrior, current],
+      promptTokens: essentials,
+      budgetTokens: promptBudget,
+      outputReserve: reserve,
+      pinnedTokens: pinnedTotal,
+      trimmedMessages: prior.length - pinnedPrior.length,
+      trimmedChars: 0,
+      error: `Attached pages use ~${imageTokens.toLocaleString("en-US")} tokens; with the system prompt and this message the request needs ~${total.toLocaleString("en-US")} tokens, exceeding your ${contextWindow.toLocaleString("en-US")} context window. Select fewer pages, switch to Token Saver compression, or increase Context Size.`,
+    };
+  }
   if (essentials > promptBudget) {
     const labels = (input.pinnedLabels ?? []).filter(Boolean).slice(0, 6);
     const named = labels.length

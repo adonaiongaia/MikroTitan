@@ -56,7 +56,7 @@ PACKAGE_VERSION="$(node -p 'require("./package.json").version')"
 PACKAGE_LOCK_VERSION="$(node -p 'require("./package-lock.json").version')"
 PACKAGE_LOCK_ROOT_VERSION="$(node -p 'require("./package-lock.json").packages[""].version')"
 CARGO_VERSION="$(awk '/^\[package\]/{package=1} package && /^version[[:space:]]*=[[:space:]]*"/{gsub(/"/,"",$3); print $3; exit}' src-tauri/Cargo.toml)"
-CARGO_LOCK_VERSION="$(awk '/^name = "janas-studio"$/{package=1} package && /^version[[:space:]]*=[[:space:]]*"/{gsub(/"/,"",$3); print $3; exit}' src-tauri/Cargo.lock)"
+CARGO_LOCK_VERSION="$(awk '/^name = "mikrotitan"$/{package=1} package && /^version[[:space:]]*=[[:space:]]*"/{gsub(/"/,"",$3); print $3; exit}' src-tauri/Cargo.lock)"
 VERSION="$TAURI_VERSION"
 VERSIONS=(
   "package.json:$PACKAGE_VERSION"

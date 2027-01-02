@@ -603,7 +603,7 @@ async fn resolve_release(
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent("Studio-for-Janas/0.1")
+        .user_agent(concat!("MikroTitan/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|err| AppError::message(format!("Could not build the release client: {err}")))?;
     let response = client
@@ -1090,7 +1090,7 @@ async fn download_with_progress(
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(30 * 60))
         .redirect(reqwest::redirect::Policy::limited(10))
-        .user_agent("Studio-for-Janas/0.1")
+        .user_agent(concat!("MikroTitan/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|err| AppError::message(format!("Could not build the HTTP client: {err}")))?;
     let response = client.get(url).send().await.map_err(|err| {

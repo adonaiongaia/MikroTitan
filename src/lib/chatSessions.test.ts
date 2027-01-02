@@ -119,6 +119,47 @@ describe("normalizeSession", () => {
     expect(normalizeSession(session([]))?.system_prompt).toBeUndefined();
   });
 
+  it("preserves image metadata on stored messages", () => {
+    const normalized = normalizeSession({
+      ...session([
+        {
+          ...message("u1", "user", "look at this", 1),
+          images: [
+            {
+              name: "report.pdf · p.2",
+              asset: "assets/chat/shot.webp",
+              tokens: 48,
+              width: 900,
+              height: 1200,
+              original_width: 1800,
+              original_height: 2400,
+              bytes: 1234,
+              original_bytes: 5678,
+              mime: "image/webp",
+              source: { kind: "pdf", file_name: "report.pdf", page: 2 },
+            },
+          ],
+        },
+      ]),
+    });
+    expect(normalized?.messages[0].images).toEqual([
+      {
+        name: "report.pdf · p.2",
+        data_url: undefined,
+        asset: "assets/chat/shot.webp",
+        tokens: 48,
+        width: 900,
+        height: 1200,
+        original_width: 1800,
+        original_height: 2400,
+        bytes: 1234,
+        original_bytes: 5678,
+        mime: "image/webp",
+        source: { kind: "pdf", file_name: "report.pdf", page: 2 },
+      },
+    ]);
+  });
+
   it("keeps an empty MCP scope distinct from all servers", () => {
     const normalized = normalizeSession({
       ...session([]),

@@ -852,6 +852,18 @@ export interface PinnedContextItem {
   added_at: number;
 }
 
+export interface ChatImageMeta {
+  width?: number;
+  height?: number;
+  original_width?: number;
+  original_height?: number;
+  bytes?: number;
+  original_bytes?: number;
+  mime?: string;
+  /** Present when the image is a rendered PDF page. */
+  source?: { kind: "pdf"; file_name: string; page: number } | null;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -859,7 +871,7 @@ export interface ChatMessage {
   reasoning: string;
   created_at: number;
   citations?: Citation[];
-  images?: Array<{
+  images?: Array<ChatImageMeta & {
     name: string;
     /** Present on freshly attached images; absent after a reload. */
     data_url?: string;
@@ -877,11 +889,36 @@ export interface ChatMessage {
   active_child_id?: string | null;
 }
 
-export interface ChatDraftImage {
+export interface ChatDraftImage extends ChatImageMeta {
   name: string;
   data_url?: string;
   asset?: string;
   tokens: number;
+}
+
+export interface PdfInfo {
+  page_count: number;
+  title: string | null;
+  renderer_available: boolean;
+}
+
+export interface PdfPageImage {
+  page: number;
+  data_url: string;
+  width: number;
+  height: number;
+  bytes: number;
+  dpi: number;
+}
+
+export interface StagedPdf {
+  path: string;
+  name: string;
+}
+
+export interface LocalAttachment {
+  name: string;
+  data_url: string;
 }
 
 export interface ChatDraft {
@@ -1335,6 +1372,12 @@ export interface EnginePreferences {
   contextPrefetch: number;
   eviction: "lru" | "lfu";
   internet: boolean;
+  /** Client-side downscale/compression preset for attached vision images. */
+  imageCompression:
+    | "balanced"
+    | "token-saver"
+    | "high-detail"
+    | "original";
 }
 
 export interface WebPageResult {

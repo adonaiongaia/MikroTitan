@@ -350,7 +350,7 @@ export function normalizeAgentTrace(value: unknown): AgentTrace | undefined {
   };
 }
 
-function normalizeDraftImage(value: unknown): ChatDraftImage | null {
+function normalizeImage(value: unknown): ChatDraftImage | null {
   if (!value || typeof value !== "object") return null;
   const image = value as Partial<ChatDraftImage>;
   if (
@@ -359,12 +359,34 @@ function normalizeDraftImage(value: unknown): ChatDraftImage | null {
   ) {
     return null;
   }
+  const source =
+    image.source &&
+    typeof image.source === "object" &&
+    image.source.kind === "pdf" &&
+    typeof image.source.file_name === "string" &&
+    typeof image.source.page === "number"
+      ? {
+          kind: "pdf" as const,
+          file_name: image.source.file_name,
+          page: image.source.page,
+        }
+      : undefined;
+  const numberOrUndefined = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value) ? value : undefined;
   return {
     name: typeof image.name === "string" ? image.name : "image",
     data_url:
       typeof image.data_url === "string" ? image.data_url : undefined,
     asset: typeof image.asset === "string" ? image.asset : undefined,
     tokens: typeof image.tokens === "number" ? image.tokens : 0,
+    width: numberOrUndefined(image.width),
+    height: numberOrUndefined(image.height),
+    original_width: numberOrUndefined(image.original_width),
+    original_height: numberOrUndefined(image.original_height),
+    bytes: numberOrUndefined(image.bytes),
+    original_bytes: numberOrUndefined(image.original_bytes),
+    mime: typeof image.mime === "string" ? image.mime : undefined,
+    source: source ?? null,
   };
 }
 
@@ -373,9 +395,9 @@ export function normalizeDraft(value: unknown): ChatDraft | undefined {
   const draft = value as Partial<ChatDraft>;
   const images = Array.isArray(draft.images)
     ? draft.images
-        .map(normalizeDraftImage)
+        .map(normalizeImage)
         .filter((image): image is ChatDraftImage => image !== null)
-        .slice(0, 4)
+        .slice(0, 12)
     : [];
   return {
     text: typeof draft.text === "string" ? draft.text : "",
@@ -415,18 +437,8 @@ export function normalizeMessage(value: unknown): ChatMessage | null {
     : [];
   const images = rawImages.length
     ? rawImages
-        .filter(
-          (image): image is Record<string, unknown> =>
-            Boolean(image) && typeof image === "object",
-        )
-        .map((image) => ({
-          name: typeof image.name === "string" ? image.name : "image",
-          data_url:
-            typeof image.data_url === "string" ? image.data_url : undefined,
-          asset: typeof image.asset === "string" ? image.asset : undefined,
-          tokens: typeof image.tokens === "number" ? image.tokens : 0,
-        }))
-        .filter((image) => Boolean(image.data_url || image.asset))
+        .map(normalizeImage)
+        .filter((image): image is ChatDraftImage => image !== null)
     : undefined;
   return {
     id: typeof message.id === "string" ? message.id : uid(),

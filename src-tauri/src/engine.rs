@@ -882,15 +882,10 @@ impl EngineManager {
                 .rev()
                 .find(|message| message["role"] == "user")
             {
-                let text = last["content"].as_str().unwrap_or_default().to_string();
-                let mut parts = vec![serde_json::json!({ "type": "text", "text": text })];
-                for image in &request.images {
-                    parts.push(serde_json::json!({
-                        "type": "image_url",
-                        "image_url": { "url": image }
-                    }));
-                }
-                last["content"] = serde_json::Value::Array(parts);
+                last["content"] = user_content_with_images(
+                    last["content"].as_str().unwrap_or_default(),
+                    &request.images,
+                );
             }
         }
 
@@ -2493,6 +2488,23 @@ pub(crate) fn context_limit_from_error(body: &str) -> Option<u32> {
 /// A pre-send error when the system prompt, pinned attached context and pinned
 /// turns alone exceed the prompt budget. Naming the pinned items is deliberate:
 /// the turn must not be sent with them silently dropped.
+/// Build the OpenAI-style content array for the final user turn. Multi-image
+/// batches keep the exact attachment order so the model can refer to "page 1",
+/// "image 2", and so on.
+fn user_content_with_images(text: &str, images: &[String]) -> serde_json::Value {
+    if images.is_empty() {
+        return serde_json::Value::String(text.to_string());
+    }
+    let mut parts = vec![serde_json::json!({ "type": "text", "text": text })];
+    for image in images {
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": image }
+        }));
+    }
+    serde_json::Value::Array(parts)
+}
+
 fn message_role(message: &serde_json::Value) -> &str {
     message
         .get("role")
@@ -3321,6 +3333,25 @@ mod tests {
             }
         })];
         assert!(fit_mcp_tools(None, &mut small, &[], 0, 8_192, 8_192).is_none());
+    }
+
+    #[test]
+    fn multi_image_content_keeps_exact_attachment_order() {
+        let content = user_content_with_images(
+            "Compare these pages",
+            &[
+                "data:image/png;base64,page1".into(),
+                "data:image/png;base64,page2".into(),
+                "data:image/jpeg;base64,image3".into(),
+            ],
+        );
+        let parts = content.as_array().expect("content array");
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,page1");
+        assert_eq!(parts[2]["image_url"]["url"], "data:image/png;base64,page2");
+        assert_eq!(parts[3]["image_url"]["url"], "data:image/jpeg;base64,image3");
+        assert_eq!(user_content_with_images("plain", &[]) , serde_json::json!("plain"));
     }
 
     #[test]

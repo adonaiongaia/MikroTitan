@@ -66,7 +66,9 @@ import { ragSettingsFor } from "../lib/rag";
 
 /** Pre-disk-store history. Read once for migration and then removed. */
 const LEGACY_STORAGE_KEY = "janas.sessions.v1";
-const ACTIVE_KEY = "janas.activeSession.v1";
+const SESSIONS_STORAGE_KEY = "mikrotitan.sessions.v1";
+const ACTIVE_KEY = "mikrotitan.activeSession.v1";
+const LEGACY_ACTIVE_KEY = "janas.activeSession.v1";
 
 export interface SendOptions {
   systemPrompt: string;
@@ -82,6 +84,8 @@ export interface SendOptions {
   contextWindow: number;
   imageTokens?: number;
   images?: string[];
+  /** Attachment metadata matching `images` by index (names, page labels, tokens). */
+  imageAttachments?: ChatDraftImage[];
   extraContext?: string;
   /** Pinned project/memory context; never trimmed by the budget. */
   pinnedContext?: string;
@@ -210,7 +214,9 @@ function undoSummary(result: AgentUndoResult): string {
 /** The old localStorage blob, read once so existing chats survive the move. */
 function readLegacySessions(): ChatSession[] {
   try {
-    const raw = window.localStorage.getItem(LEGACY_STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(SESSIONS_STORAGE_KEY) ??
+      window.localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -228,6 +234,20 @@ function loadActive(sessions: ChatSession[]): string {
     if (stored) {
       const id = JSON.parse(stored) as string;
       if (sessions.some((session) => session.id === id)) return id;
+    }
+    const legacy = window.localStorage.getItem(LEGACY_ACTIVE_KEY);
+    if (legacy) {
+      const id = JSON.parse(legacy) as string;
+      if (sessions.some((session) => session.id === id)) {
+        try {
+          window.localStorage.setItem(ACTIVE_KEY, JSON.stringify(id));
+          window.localStorage.removeItem(LEGACY_ACTIVE_KEY);
+        } catch {
+          // The selected chat still applies when storage is read-only.
+        }
+        return id;
+      }
+      window.localStorage.removeItem(LEGACY_ACTIVE_KEY);
     }
   } catch {
     // fall through to the first session
@@ -341,6 +361,7 @@ export function useChat() {
         }
         if (complete) {
           try {
+            window.localStorage.removeItem(SESSIONS_STORAGE_KEY);
             window.localStorage.removeItem(LEGACY_STORAGE_KEY);
           } catch {
             // ignore
@@ -1235,11 +1256,22 @@ export function useChat() {
         reasoning: "",
         created_at: now,
         images: options.images?.length
-          ? options.images.map((dataUrl, index) => ({
-              name: `image-${index + 1}`,
-              data_url: dataUrl,
-              tokens: 0,
-            }))
+          ? options.images.map((dataUrl, index) => {
+              const meta = options.imageAttachments?.[index];
+              return {
+                name: meta?.name ?? `image-${index + 1}`,
+                data_url: dataUrl,
+                tokens: meta?.tokens ?? 0,
+                width: meta?.width,
+                height: meta?.height,
+                original_width: meta?.original_width,
+                original_height: meta?.original_height,
+                bytes: meta?.bytes,
+                original_bytes: meta?.original_bytes,
+                mime: meta?.mime,
+                source: meta?.source ?? null,
+              };
+            })
           : undefined,
       };
       const assistantMessage: ChatMessage = {

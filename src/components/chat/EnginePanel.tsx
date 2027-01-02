@@ -45,6 +45,10 @@ import {
   SAMPLING_KEYS,
 } from "../../lib/modelSampling";
 import {
+  compressionPreset,
+  IMAGE_COMPRESSION_PRESETS,
+} from "../../lib/imagePrep";
+import {
   adapterWarningView,
   fallbackLabel,
 } from "../../lib/llamaHardening";
@@ -1363,6 +1367,31 @@ export function EnginePanel({
             Eviction applies to the studio's local memory index (recalled facts).
             The engine keeps its own worker cache.
           </p>
+          <label className="block space-y-1">
+            <span className="block text-[10px] text-slate-500">
+              Image compression
+            </span>
+            <select
+              value={preferences.imageCompression ?? "balanced"}
+              onChange={(event) =>
+                onUpdate(
+                  "imageCompression",
+                  event.target.value as EnginePreferences["imageCompression"],
+                )
+              }
+              className="field !px-2 !py-1.5 text-[10.5px]"
+            >
+              {IMAGE_COMPRESSION_PRESETS.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.name}
+                </option>
+              ))}
+            </select>
+            <span className="block text-[9px] leading-4 text-slate-600">
+              {compressionPreset(preferences.imageCompression).description}{" "}
+              Applied to images and rendered PDF pages before they are attached.
+            </span>
+          </label>
         </section>
 
         <section className="space-y-2">
